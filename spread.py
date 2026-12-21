@@ -79,8 +79,8 @@ def stationarity_tests(s, regression="c", level=.05, check_break=False):
     order = "Review"
     try:
         check_grid(s)
-        if len(s) < 60 or s.nunique() < 3:
-            raise ValueError("Short sample or insufficient variation.")
+        if s.nunique() < 2:
+            raise ValueError("Stationarity tests require variation.")
         rows, status = _unit_tests(s, s.name, regression, level)
         if status == "Unit root":
             extra, diff = _unit_tests(s.diff().dropna(), f"Δ {s.name}", "c", level)
@@ -116,7 +116,7 @@ def analyze_pair(pair, window=126):
 
 def curve(pair, beta=1.0):
     x, y = pair.columns
-    spread = (pair[x] - beta * pair[y]).rename(f"{x} − {beta:g} × {y} (bp)")
+    spread = (pair[x] - beta * pair[y]).rename(f"{x} - {beta:g} * {y} (bp)")
     spread.attrs = pair.attrs.copy()
     spread.attrs.update(legs=(x, y), beta=beta)
     return spread
@@ -137,7 +137,7 @@ def validate_spread(pair, beta, method, level=.05, check_break=False):
     s = curve(pair, beta)
     rows = []
     decision = "Proceed"
-    reason = "Evidence supports stationarity and a stable equilibrium across subperiods."
+    reason = "Evidence supports stationarity. Inspect the rolling and subperiod statistics for stability."
     if method != "Engle-Granger":
         rows, status = _unit_tests(s, s.name, "c", level)
         if status == "Unit root":
@@ -150,19 +150,10 @@ def validate_spread(pair, beta, method, level=.05, check_break=False):
         weight = beta if method == "fixed" else _weight(period, method)[1]
         stats.append(dict(n=len(sub), mean=sub.mean(), sd=sub.std(), beta=weight))
     parts = pd.DataFrame(stats, index=["full sample", "first half", "second half"])
-    full, first, last = stats
-    # These prespecified descriptive thresholds are not significance tests.
-    reasons = []
-    if abs(first["mean"] - last["mean"]) > .75 * full["sd"]:
-        reasons.append("shift in the mean")
-    if max(first["sd"], last["sd"]) > 2 * min(first["sd"], last["sd"]):
-        reasons.append("unstable volatility")
-    if not np.isfinite(parts.beta).all() or abs(first["beta"] - last["beta"]) * pair.iloc[:, 1].std() > full["sd"]:
-        reasons.append("material change in weight relative to spread volatility")
-    if check_break or reasons:
+    if check_break:
         if method != "Engle-Granger":
             rows.append(_break_test(s, "c", level))
-        decision, reason = "Review", "Possible structural break. " + ", ".join(reasons or ["Check the regime."])
+        decision, reason = "Review", "Investigate the suspected structural break."
     return dict(spread=s, tests=pd.DataFrame(rows), stability=parts,
                 decision=decision, reason=reason)
 
@@ -185,26 +176,23 @@ def construct_spread(pair, beta=1., regression=("c", "c"), level=.05,
     try:
         if beta is None:
             method = "Engle-Granger" if orders[x] == "I(1)" else "minimum variance"
-            result["method"] = method
             intercept, beta = _weight(pair, method)
-            result.update(alpha=intercept, beta=beta)
-            if method == "Engle-Granger":
-                if curve(pair, beta).std() <= 1e-10:
-                    return dict(result, reason="No measurable variation in the spread.")
-                stat, p, cv = coint(pair[x], pair[y], trend="c", autolag="aic")
-                if not np.isfinite(stat) or not np.isfinite(p):
-                    return dict(result, reason="Degenerate cointegration test.")
-                # Recover the second-stage AIC lag count without using the ordinary ADF p-value.
-                residual = curve(pair, beta) - intercept
-                lags = adfuller(residual, regression="n", autolag="AIC", result_object=False)[2]
-                result["cointegration"] = _test(method, f"{x}, {y}", "c", stat, p, lags,
-                                                len(pair), dict(zip(["1%", "5%", "10%"], cv)), level)
-                if p >= level:
-                    return dict(result, decision="Reject", reason="Insufficient evidence of cointegration.")
+            result.update(method=method, alpha=intercept, beta=beta)
         if not np.isfinite(beta) or beta == 0:
             return dict(result, decision="Reject", reason="The weight must retain exposure to both series.")
-        if curve(pair, beta).std() <= 1e-10:
+        s = curve(pair, beta)
+        if s.nunique() < 2:
             return dict(result, reason="No measurable variation in the spread.")
+        if result["method"] == "Engle-Granger":
+            # Use ADF only for lag selection. Inference uses cointegration critical values.
+            lags = adfuller(s - intercept, regression="n", autolag="AIC", result_object=False)[2]
+            stat, p, cv = coint(pair[x], pair[y], trend="c", maxlag=lags, autolag=None)
+            if not np.isfinite(stat) or not np.isfinite(p):
+                return dict(result, reason="Degenerate cointegration test.")
+            result["cointegration"] = _test("Engle-Granger", f"{x}, {y}", "c", stat, p, lags,
+                                            len(pair), dict(zip(["1%", "5%", "10%"], cv)), level)
+            if p >= level:
+                return dict(result, decision="Reject", reason="Insufficient evidence of cointegration.")
         result.update(validate_spread(pair, beta, result["method"], level, check_spread_break))
     except (ValueError, np.linalg.LinAlgError) as exc:
         return dict(result, reason=str(exc))

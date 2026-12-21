@@ -3,6 +3,3 @@ pandas
 scipy
 statsmodels>=0.15,<0.16
 matplotlib
-ipykernel
-nbclient
-nbformat

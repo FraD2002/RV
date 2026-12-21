@@ -1,20 +1,5 @@
 import numpy as np
 import pandas as pd
-from scipy.signal import lfilter
-
-
-def synthetic_pair(seed=42, *, continuation_seed=None):
-    """Synthetic Monday–Friday sessions with no holidays."""
-    rng = np.random.default_rng(seed)
-    changes = rng.normal(size=(2, 4000))
-    if continuation_seed is not None:
-        # Keep the original development sample. Branch before the old test period.
-        fresh = np.random.default_rng(continuation_seed).normal(size=(2, 1000))
-        changes = np.column_stack([changes[:, :3500], fresh])
-    dates = pd.bdate_range("2010-01-01", periods=changes.shape[1])
-    short = 200 + changes[0].cumsum()
-    slope = 50 + lfilter([2], [1, -.92], changes[1])
-    return pd.DataFrame({"10Y": short + slope, "2Y": short}, index=dates)
 
 
 def check_grid(series):
@@ -93,22 +78,3 @@ def load_pair(source, x="10Y", y="2Y", unit="bp", sessions=None, *,
     if len(pair) != len(calendar) or report["off-calendar dates excluded"]:
         raise ValueError(f"Incomplete calendar or data: {report}")
     return pair
-
-
-def split(pair, validation_start, test_start, *, comparison_start=None):
-    boundaries = [validation_start, test_start]
-    if comparison_start is not None:
-        boundaries.insert(0, comparison_start)
-    dates = pd.to_datetime(boundaries)
-    calendar = pd.DatetimeIndex(pair.attrs.get("sessions", pair.index))
-    cuts = np.r_[0, pair.index.searchsorted(dates), len(pair)]
-    session_cuts = np.r_[0, calendar.searchsorted(dates), len(calendar)]
-    if np.any(np.diff(cuts) <= 0):
-        raise ValueError("Each chronological window needs observations.")
-    periods = []
-    for i in range(len(cuts)-1):
-        period = pair.iloc[cuts[i]:cuts[i+1]]
-        sessions = calendar[session_cuts[i]:session_cuts[i+1]]
-        period.attrs.update(sessions=tuple(sessions), incomplete=not period.index.equals(sessions))
-        periods.append(period)
-    return tuple(periods)
