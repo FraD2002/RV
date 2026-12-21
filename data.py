@@ -41,6 +41,8 @@ def load_pair(source, x="10Y", y="2Y", unit="bp", sessions=None, *,
         calendar = pd.bdate_range(start or pair.index[0], end or pair.index[-1])
     else:
         calendar = pd.DatetimeIndex(sessions)
+        if calendar.hasnans or not calendar.equals(calendar.normalize()):
+            raise ValueError("The session calendar needs valid dates without times.")
         if not calendar.is_monotonic_increasing or not calendar.is_unique:
             raise ValueError("Calendar dates must be sorted and unique.")
         calendar = calendar[calendar.slice_indexer(start, end)]

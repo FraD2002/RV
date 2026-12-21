@@ -1,10 +1,13 @@
 import unittest
+from unittest.mock import patch
 
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.stats import lognorm, norm
-from statsmodels.datasets import danish_data
+from statsmodels.datasets import danish_data, macrodata
 
+import main
 from data import load_pair
 from mean_reversion import SDE, bootstrap, buckets, fit, passage, simulate
 from spread import curve
@@ -72,3 +75,86 @@ class ChapterTwoChecks(unittest.TestCase):
             self.assertEqual(list(trades.reason), ["target", "time"])
             np.testing.assert_allclose(trades.turnover, [2, 1])
             np.testing.assert_allclose(trades.net, [.8, -.1])
+
+
+class WorkflowChecks(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        data = macrodata.load_pandas().data
+        data.index = pd.PeriodIndex.from_fields(year=data.year.astype(int), quarter=data.quarter.astype(int),
+                                                freq="Q").to_timestamp()
+        cls.rates = data[["infl", "realint"]]
+
+    def test_short_charts_and_missing_session(self):
+        data = danish_data.load_pandas().data
+        quarterly = data.index
+        screen = main.run_diagnostics(data, "ibo", "ide", "decimal", quarterly)
+        self.assertEqual(screen["decision"], "Review")
+        charts, errors = main.screening_charts(screen)
+        self.assertFalse(errors)
+        for key in ("X", "Y", "pair"):
+            self.addCleanup(plt.close, charts[key])
+            charts[key].canvas.draw()
+        self.assertTrue(np.isfinite(charts["pair"].axes[0].lines[0].get_ydata()).any())
+        incomplete = main.run_diagnostics(data.iloc[1:], "ibo", "ide", "decimal", quarterly)
+        self.assertEqual(incomplete["report"]["missing sessions"], [quarterly[0]])
+        self.assertIsNone(incomplete["empirical"])
+
+    def test_stage_order(self):
+        spec = main.SDE(lambda x, p: p["b"], lambda x, p: 500., {"b": 0.})
+        for decision in ("Review", "Reject"):
+            with patch("main.construct_spread", return_value={"decision": decision}) as construct:
+                screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
+            construct.assert_called_once()
+            self.assertIsNone(screen["empirical"])
+            with self.assertRaises(ValueError):
+                main.fit_model(screen, spec)
+        screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
+        self.addCleanup(plt.close, screen["figure"])
+        self.assertEqual(screen["decision"], "Proceed")
+        with self.assertRaises(ValueError):
+            main.fit_model(screen, None)
+        fitted = main.fit_model(screen, spec)
+        self.addCleanup(plt.close, fitted["figure"])
+        with self.assertRaises(ValueError):
+            main.run_analysis(fitted, "forecast", horizons=[1])
+        fitted["accepted"] = True
+        result = main.run_analysis(fitted, "passage", steps=2, level=0., count=20, seed=7)
+        self.assertEqual(result["table"].iloc[0].time, 2.)
+
+    def test_dashboard_inputs_and_failed_refit(self):
+        from streamlit.testing.v1 import AppTest
+
+        def click(label):
+            next(b for b in app.button if b.label == label).click().run()
+            self.assertFalse(app.exception)
+
+        data = self.rates.to_csv(index_label="date").encode()
+        app = AppTest.from_file("app.py", default_timeout=30).run()
+        app.file_uploader[0].upload("rates.csv", data, "text/csv").run()
+        app.file_uploader[1].upload("sessions.csv", data, "text/csv").run()
+        for box in app.selectbox:
+            if box.label in ("X unit", "Y unit"):
+                box.select("percent")
+        state = app.session_state
+        with patch("streamlit.pyplot"):
+            click("Run diagnostics")
+            self.assertEqual(state["screen"]["decision"], "Proceed")
+            self.assertNotIn("Fit model", [b.label for b in app.button])
+            spec = main.SDE(lambda x, p: p["b"], lambda x, p: 500., {"b": 0.})
+            with patch("main.build_model", return_value=spec):
+                app.run()
+                click("Fit model")
+                click("Accept fit")
+                click("Run analysis")
+                self.assertIn("output", state)
+                with patch("main.fit", side_effect=ValueError("Invalid coefficients")):
+                    click("Fit model")
+                self.assertTrue(app.error)
+                self.assertNotIn("fitted", state)
+                self.assertNotIn("output", state)
+                self.assertNotIn("Run analysis", [b.label for b in app.button])
+            replacement = self.rates.iloc[1:].to_csv(index_label="date").encode()
+            app.file_uploader[0].upload("rates.csv", replacement, "text/csv").run()
+            self.assertFalse(app.exception)
+            self.assertNotIn("screen", state)

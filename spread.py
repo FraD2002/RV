@@ -14,15 +14,34 @@ from data import check_grid
 
 # A. Univariate analysis
 
+def _chart_window(n, window):
+    """Keep more than one rolling estimate when the requested window spans the sample."""
+    if n < 3 or window < 2:
+        raise ValueError("Rolling charts need at least three observations and a window of two or more.")
+    return window if window < n else max(2, n // 2)
+
+
+def _correlograms(axes, values, lags, label):
+    lags = min(lags, (len(values)-1)//2)
+    if lags < 1 or values.nunique() < 2:
+        for ax in axes:
+            ax.set_axis_off()
+            ax.set_title(f"{label} needs more varying observations.")
+        return
+    title = f"{label} · {lags} lags"
+    plot_acf(values, ax=axes[0], lags=lags, title="ACF · " + title)
+    plot_pacf(values, ax=axes[1], lags=lags, method="ywm", title="PACF · " + title)
+
+
 def analyze_series(s, window=126, lags=30):
     check_grid(s)
+    window = _chart_window(len(s), window)
     change = s.diff().dropna()
     fig, axes = plt.subplots(3, 3, figsize=(13, 7), layout="constrained")
-    fig.suptitle(f"{s.name} · {window}-session window · {lags} lags")
+    fig.suptitle(f"{s.name} · {window}-session window")
     for row, values, label in zip(axes, [s, change], ["Level", "First difference"]):
         values.plot(ax=row[0], title=label + " (bp)", lw=.8)
-        plot_acf(values, ax=row[1], lags=lags, title="ACF · " + label)
-        plot_pacf(values, ax=row[2], lags=lags, method="ywm", title="PACF · " + label)
+        _correlograms(row[1:], values, lags, label)
     s.rolling(window).mean().plot(ax=axes[0, 0], label="Rolling mean", legend=True)
     s.rolling(window).std().plot(ax=axes[2, 0], title="Rolling standard deviation (bp)")
     axes[2, 1].hist(change, bins=40)
@@ -60,7 +79,7 @@ def _unit_tests(s, sample, regression, level):
         warnings.simplefilter("ignore", InterpolationWarning)
         kp = kpss(s, regression=regression, nlags="auto", result_object=False)
     rows = [_test("ADF", sample, regression, *adf[:5], level),
-            _test("KPSS", sample, regression, *kp[:3], len(s), kp[3], level)]
+            _test("KPSS", sample, regression, kp[0], kp[1], kp[2], len(s), kp[3], level)]
     result = classify(rows[0]["reject"], rows[1]["reject"], regression)
     return rows, result
 
@@ -95,23 +114,29 @@ def stationarity_tests(s, regression="c", level=.05, check_break=False):
         if check_break:
             rows.append(_break_test(s, regression, level))
             order, reason = "Review", "Investigate the possible break before estimating the weight."
-    except (ValueError, np.linalg.LinAlgError) as exc:
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
         order, reason = "Review", str(exc)
     return dict(order=order, reason=reason, tests=pd.DataFrame(rows))
 
 
 # B. Pair analysis
 
-def analyze_pair(pair, window=126):
+def analyze_pair(pair, window=126, *, return_figure=False):
     check_grid(pair)
     x, y = pair.columns
     change = pair.diff().dropna()
+    window = _chart_window(len(change), window)
     rolling = change[x].rolling(window).corr(change[y])
     fig, axes = plt.subplots(1, 2, figsize=(10, 3), layout="constrained")
-    rolling.plot(ax=axes[0], title=f"Correlation of first differences · {window} sessions")
+    if rolling.notna().any():
+        rolling.plot(ax=axes[0], title=f"Correlation of first differences · {window} sessions")
+    else:
+        axes[0].set_title(f"No variation in one leg's changes over {window} sessions")
+        axes[0].set_axis_off()
     axes[1].scatter(change[y], change[x], alpha=.25, s=6)
     axes[1].set(xlabel=f"Δ {y} (bp)", ylabel=f"Δ {x} (bp)")
-    return pd.Series({"levels": pair[x].corr(pair[y]), "differences": change[x].corr(change[y])})
+    correlations = pd.Series({"levels": pair[x].corr(pair[y]), "differences": change[x].corr(change[y])})
+    return (correlations, fig) if return_figure else correlations
 
 
 def curve(pair, beta=1.0):
@@ -181,6 +206,7 @@ def construct_spread(pair, beta=1., regression=("c", "c"), level=.05,
         if not np.isfinite(beta) or beta == 0:
             return dict(result, decision="Reject", reason="The weight must retain exposure to both series.")
         s = curve(pair, beta)
+        result["spread"] = s
         if s.nunique() < 2:
             return dict(result, reason="No measurable variation in the spread.")
         if result["method"] == "Engle-Granger":
@@ -194,16 +220,16 @@ def construct_spread(pair, beta=1., regression=("c", "c"), level=.05,
             if p >= level:
                 return dict(result, decision="Reject", reason="Insufficient evidence of cointegration.")
         result.update(validate_spread(pair, beta, result["method"], level, check_spread_break))
-    except (ValueError, np.linalg.LinAlgError) as exc:
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
         return dict(result, reason=str(exc))
     return result
 
 
 def plot_spread(s, window=126, lags=30):
+    window = _chart_window(len(s), window)
     fig, axes = plt.subplots(2, 2, figsize=(11, 5), layout="constrained")
     s.plot(ax=axes[0, 0], alpha=.6, title=s.name)
     s.rolling(window).mean().plot(ax=axes[0, 0], label=f"{window}-session mean", legend=True)
     s.rolling(window).std().plot(ax=axes[0, 1], title="Rolling standard deviation (bp)")
-    plot_acf(s, ax=axes[1, 0], lags=lags)
-    plot_pacf(s, ax=axes[1, 1], lags=lags, method="ywm")
+    _correlograms(axes[1], s, lags, "Spread")
     return fig

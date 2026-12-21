@@ -25,6 +25,7 @@ class SDE:
     dt: float = 1.
     transition: Callable | None = None
     bounds: dict | None = None
+    description: str = ""
 
     def __post_init__(self):
         if not np.isfinite(self.dt) or self.dt <= 0:
@@ -197,33 +198,3 @@ def passage(paths, level, dt=1.):
         raise ValueError("A common start, finite barrier and positive time step are required.")
     hit = paths >= level if level >= start else paths <= level
     return np.where(hit.any(axis=1), hit.argmax(axis=1)*dt, np.inf)
-
-
-if __name__ == "__main__":
-    import argparse
-    from data import load_pair
-    from spread import construct_spread
-
-    parser = argparse.ArgumentParser(description="Screen a dated CSV and plot empirical spread diagnostics.")
-    parser.add_argument("csv", help="CSV with date and two yield columns")
-    parser.add_argument("x")
-    parser.add_argument("y")
-    parser.add_argument("--unit", choices=["bp", "percent", "decimal"], default="bp")
-    parser.add_argument("--beta", type=float, default=1.)
-    parser.add_argument("--estimate-beta", action="store_true")
-    parser.add_argument("--bins", type=int, default=12)
-    parser.add_argument("--dt", type=float, default=1., help="Time per observed session")
-    parser.add_argument("--calendar", help="CSV with an ordered date column for expected sessions")
-    args = parser.parse_args()
-    calendar = pd.read_csv(args.calendar)["date"] if args.calendar else None
-    pair, report = load_pair(args.csv, args.x, args.y, args.unit, calendar, return_report=True)
-    for check, dates in report.items():
-        if dates:
-            print(check, *dates)
-    result = construct_spread(pair, None if args.estimate_beta else args.beta)
-    print(result["decision"], result["reason"])
-    if result["decision"] == "Proceed":
-        print(result["spread"].name)
-        table, figure = diagnose(result["spread"], args.bins, dt=args.dt)
-        print(table.to_string())
-        plt.show()
