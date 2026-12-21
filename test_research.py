@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import matplotlib.pyplot as plt
@@ -7,6 +9,7 @@ import pandas as pd
 from scipy.stats import lognorm, norm
 from statsmodels.datasets import danish_data, macrodata
 
+import data
 import main
 from data import load_pair
 from mean_reversion import SDE, bootstrap, buckets, fit, passage, simulate
@@ -96,8 +99,10 @@ class WorkflowChecks(unittest.TestCase):
             self.addCleanup(plt.close, charts[key])
             charts[key].canvas.draw()
         self.assertTrue(np.isfinite(charts["pair"].axes[0].lines[0].get_ydata()).any())
-        incomplete = main.run_diagnostics(data.iloc[1:], "ibo", "ide", "decimal", quarterly)
-        self.assertEqual(incomplete["report"]["missing sessions"], [quarterly[0]])
+        with patch("main.construct_spread") as screen_pair:
+            incomplete = main.run_diagnostics(data.drop(quarterly[1]), "ibo", "ide", "decimal", quarterly)
+            screen_pair.assert_not_called()
+        self.assertEqual(incomplete["report"]["missing sessions"], [quarterly[1]])
         self.assertIsNone(incomplete["empirical"])
 
     def test_stage_order(self):
@@ -131,6 +136,7 @@ class WorkflowChecks(unittest.TestCase):
 
         data = self.rates.to_csv(index_label="date").encode()
         app = AppTest.from_file("app.py", default_timeout=30).run()
+        app.radio(key="mode").set_value("Upload files").run()
         app.file_uploader[0].upload("rates.csv", data, "text/csv").run()
         app.file_uploader[1].upload("sessions.csv", data, "text/csv").run()
         for box in app.selectbox:
@@ -155,6 +161,120 @@ class WorkflowChecks(unittest.TestCase):
                 self.assertNotIn("output", state)
                 self.assertNotIn("Run analysis", [b.label for b in app.button])
             replacement = self.rates.iloc[1:].to_csv(index_label="date").encode()
-            app.file_uploader[0].upload("rates.csv", replacement, "text/csv").run()
+            app.file_uploader[0].clear().upload("rates.csv", replacement, "text/csv").run()
             self.assertFalse(app.exception)
             self.assertNotIn("screen", state)
+
+
+class ImportChecks(unittest.TestCase):
+    def test_raw_exports(self):
+        raw = 'metadata\n13/02/2025;1,20;2,30\n14/02/2025;0;-1,25'.encode("utf-8-sig")
+        file = data.parse_csv(raw, skip=1)
+        self.assertEqual(list(file.labels.values()), ["Series 1", "Series 2"])
+        self.assertEqual(file.dates.iloc[0], pd.Timestamp("2025-02-13"))
+        np.testing.assert_allclose(file.values, [[1.2, 2.3], [0, -1.25]])
+        quoted = 'Café|Date|Café\n"1,234.50"|12/23/2020|0'.encode("cp1252")
+        file = data.parse_csv(quoted, encoding="cp1252")
+        self.assertEqual(file.values.iloc[0, 0], 1234.5)
+        self.assertEqual(file.settings["date_column"], 1)
+        self.assertEqual(len(set(file.labels.values())), 2)
+        ambiguous = b'date,a,b\n03/04/2025,"1,234",3'
+        self.assertEqual(set(data.parse_csv(ambiguous).issues), {0, 1})
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            load_pair(ambiguous, "a", "b", return_report=True)
+        chosen = data.parse_csv(ambiguous, date_format="Month first", thousands=",")
+        self.assertEqual(chosen.values.iloc[0, 0], 1234.)
+        self.assertEqual(chosen.dates.iloc[0], pd.Timestamp("2025-03-04"))
+        with self.assertRaises(ValueError):
+            data.read_calendar(b"date\n2025-01-02\n2025-01-02")
+
+    def test_union_before_calendar(self):
+        x = b"date\ta\n2025-01-01\t0\n2025-01-02\t1\n2025-01-02\t-2\n2025-01-03\tNA\n2025-01-06\tinf\n2025-01-08\t3\n"
+        y = b"date,b\n2025-01-08,1\n2025-01-06,bad\n2025-01-03,2\n2025-01-02,0.12\n"
+        pair, report = load_pair(x, "a", "b", ("percent", "decimal"), y_source=y, return_report=True)
+        self.assertEqual(report["counts"], {"both": 2, "only X": 0, "only Y": 1, "neither": 1})
+        self.assertEqual(report["absent from both"], [pd.Timestamp("2025-01-07")])
+        self.assertEqual(len(report["earlier rows excluded"]), 1)
+        np.testing.assert_allclose(pair.iloc[0], [-200, 1200])
+        self.assertEqual(set(report["details"].Reason), {"Infinite quote", "Missing quote",
+                                                        "Malformed quote", "Conflicting duplicate"})
+        self.assertEqual(report["details"].query("Reason == 'Conflicting duplicate'").Row.iloc[0], 3)
+        with self.assertRaises(ValueError):
+            load_pair(x, "a", "a", y_source=x)
+        disjoint = b"date,b\n2023-02-03,3"
+        empty, report = load_pair(x, "a", "b", y_source=disjoint, return_report=True)
+        self.assertTrue(empty.empty)
+        self.assertIn("No overlap", report["issues"][0])
+
+    def test_split_sources_and_clock(self):
+        rates = danish_data.load_pandas().data[["ibo", "ide"]]
+        combined = rates.to_csv(index_label="date").encode()
+        left = rates.ibo.to_csv(index_label="date").encode()
+        right = rates.ide.iloc[::-1].to_csv(index_label="date").encode()
+        expected = load_pair(combined, "ibo", "ide", "decimal", rates.index)
+        pair = load_pair(left, "ibo", "ide", "decimal", rates.index, y_source=right)
+        pd.testing.assert_frame_equal(pair, expected)
+        with self.assertRaisesRegex(ValueError, "confirm"):
+            load_pair(combined, "ibo", "ide", clock="common")
+        joint = load_pair(combined, "ibo", "ide", "decimal", clock="common", confirmed=True)
+        pd.testing.assert_frame_equal(joint, pair)
+        data.check_grid(joint)
+        with self.assertRaises(ValueError):
+            data.check_grid(joint.drop(joint.index[5]))
+        with self.assertRaisesRegex(ValueError, "Incompatible"):
+            load_pair(rates, "ibo", "ide", y_source=rates.iloc[::4], clock="common", confirmed=True)
+
+    def test_local_refresh_and_upload_parity(self):
+        from streamlit.testing.v1 import AppTest
+
+        raw = danish_data.load_pandas().data[["ibo", "ide"]]
+        original = raw.to_csv(index_label="date").encode()
+        calendar = raw[[]].to_csv(index_label="date").encode()
+        with TemporaryDirectory() as tmp, patch.object(data, "RAW_DIR", Path(tmp) / "raw"), patch("streamlit.pyplot"):
+            root = data.RAW_DIR
+            self.assertEqual(data.local_files(), [])
+            root.mkdir()
+            self.assertEqual(data.local_files(), [])
+            with self.assertRaises(ValueError):
+                data.read_local("../prices.csv")
+            path = root / "rates.csv"
+            path.write_bytes(original)
+            app = AppTest.from_file("app.py", default_timeout=45).run()
+            state = app.session_state
+
+            def click(label):
+                next(b for b in app.button if b.label == label).click().run()
+                self.assertFalse(app.exception)
+
+            self.assertEqual(app.radio(key="mode").value, "Local data")
+            app.multiselect(key="library").select(path.name).run()
+            app.file_uploader(key="calendar_csv").upload("dates.csv", calendar, "text/csv").run()
+            click("Run diagnostics")
+            local = state["screen"]
+            self.assertEqual(path.read_bytes(), original)
+            other = root / "short.csv"
+            other.write_bytes(raw.iloc[1:].to_csv(index_label="date").encode())
+            with patch("main.construct_spread") as screen:
+                click("Refresh data")
+                app.multiselect(key="library").select(other.name).run()
+                self.assertIs(state["screen"], local)
+                other.write_bytes(b"bad")
+                click("Refresh data")
+                self.assertIs(state["screen"], local)
+                path.write_bytes(original + b"\n")
+                click("Refresh data")
+                self.assertNotIn("screen", state)
+                path.unlink()
+                click("Refresh data")
+                self.assertNotIn(path.name, app.multiselect(key="library").options)
+                screen.assert_not_called()
+            app.radio(key="mode").set_value("Upload files").run()
+            app.file_uploader(key="uploads").upload(path.name, original, "text/csv").run()
+            click("Run diagnostics")
+            uploaded = state["screen"]
+            pd.testing.assert_frame_equal(uploaded["pair"], local["pair"])
+            self.assertEqual(uploaded["report"]["counts"], local["report"]["counts"])
+            self.assertEqual(uploaded["decision"], local["decision"])
+            app.radio(key="mode").set_value("Local data").run()
+            self.assertNotIn("screen", state)
+            self.assertEqual(list(root.iterdir()), [other])

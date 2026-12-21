@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from data import load_pair
+from data import check_grid, load_pair, read_calendar
 from mean_reversion import SDE, bootstrap, diagnose, fit, forecasts, passage, simulate
 from spread import analyze_pair, analyze_series, construct_spread, plot_spread
 from strategy import compare_rules, horizon_risk
@@ -22,13 +22,25 @@ def build_model(dt) -> SDE | None:
 
 
 def run_diagnostics(source, x, y, unit="bp", sessions=None, *, start=None, end=None,
-                    beta=1., bins=12, dt=1., regression=("c", "c"), level=.05,
-                    breaks=(), check_spread_break=False):
-    """Screen once. Retain the cleaning and test evidence even on an incomplete grid."""
-    pair, report = load_pair(source, x, y, unit, sessions, start=start, end=end, return_report=True)
-    screen = construct_spread(pair, beta, regression, level, breaks, check_spread_break)
+                    y_source=None, clock="session", confirmed=False, **settings):
+    pair, report = load_pair(source, x, y, unit, sessions, start=start, end=end, y_source=y_source,
+                             clock=clock, confirmed=confirmed, return_report=True)
+    return screen_pair(pair, report, **settings)
+
+
+def screen_pair(pair, report, *, beta=1., bins=12, dt=1., regression=("c", "c"), level=.05,
+                breaks=(), check_spread_break=False):
+    """Screen exactly the reviewed data. Never run tests on an unresolved clock or grid."""
+    calendar = "Common observations" if pair.attrs["clock"] == "common" else report["calendar"]
+    try:
+        check_grid(pair)
+    except ValueError as exc:
+        screen = dict(decision="Review", reason=" ".join(report["issues"]) or str(exc),
+                      beta=beta, method="pending", spread=None)
+    else:
+        screen = construct_spread(pair, beta, regression, level, breaks, check_spread_break)
     screen.update(pair=pair, report=report, bins=bins, dt=dt, empirical=None, figure=None,
-                  calendar="Monday to Friday" if sessions is None else "Supplied calendar")
+                  calendar=calendar)
     if screen["decision"] == "Proceed":
         try:
             screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=dt)
@@ -116,7 +128,7 @@ def run_analysis(fitted, analysis, *, horizons=None, steps=None, level=None, **o
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Screen a dated CSV and plot empirical spread diagnostics.")
-    parser.add_argument("csv", help="CSV with date and two yield columns")
+    parser.add_argument("csv", help="CSV with dates and at least two yield columns")
     parser.add_argument("x")
     parser.add_argument("y")
     parser.add_argument("--unit", choices=["bp", "percent", "decimal"], default="bp")
@@ -127,15 +139,20 @@ def main(argv=None):
     parser.add_argument("--calendar", help="CSV with an ordered date column for expected sessions")
     args = parser.parse_args(argv)
     try:
-        calendar = pd.read_csv(args.calendar)["date"] if args.calendar else None
+        calendar = read_calendar(args.calendar) if args.calendar else None
         screen = run_diagnostics(args.csv, args.x, args.y, args.unit, calendar,
                                  beta=None if args.estimate_beta else args.beta, bins=args.bins, dt=args.dt)
     except (OSError, KeyError, ValueError, ArithmeticError) as exc:
         parser.error(f"Check the CSV columns, dates and calendar. {exc}")
     print(screen["decision"], screen["reason"])
-    for check, dates in screen["report"].items():
-        if dates:
-            print(check, *dates)
+    report = screen["report"]
+    print(report["examples"].to_string(index=False))
+    print(len(screen["pair"]), "paired observations", report["counts"])
+    for check, dates in report.items():
+        if isinstance(dates, list) and dates and check != "issues":
+            print(check, len(dates))
+    if not report["details"].empty:
+        print(report["details"].to_string(index=False))
     if "diagnostic_error" in screen:
         parser.error(screen["diagnostic_error"])
     if screen["figure"] is not None:
