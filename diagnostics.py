@@ -1,4 +1,4 @@
-"""Histories, bucket diagnostics, model comparisons and estimation precision."""
+"""Histories, bucket diagnostics, fitted OU curves and estimation precision."""
 
 from decimal import Decimal
 from math import ceil
@@ -125,37 +125,65 @@ def _whiskers(rows):
     return style, lower, upper
 
 
-def estimates(series, table, paired, selected=None, fits=None):
-    """Compare one-step changes on the same scales for every fitted model."""
+def _limits(figure, values, from_zero=False):
+    """Include the visible segments and error bars that ECharts ignores when scaling."""
+    figure["grid"]["right"] = 60
+    low, high = np.min(values), np.max(values)
+    margin = .06 * (high - low or abs(high))
+    if margin:
+        figure["yAxis"].update(min=0 if from_zero else low - margin, max=high + margin,
+                               axisLabel=dict(showMinLabel=from_zero, showMaxLabel=False))
+    elif from_zero:
+        figure["yAxis"]["min"] = 0
+
+
+def estimates(series, table, paired, fit=None, steps=False, annual=None):
+    """Show one-step changes or the annual OU coefficients on the same starting range."""
     name = "spread" if paired else series.name
     bounds = [table.lower.iloc[0], table.upper.iloc[-1]]
-    grid = np.linspace(*bounds, 201)
-    curves = {key: models.moments(fit, grid) if key == 1 else models.pmle_moments(fit, grid)
-              for key, fit in (fits or {}).items()}
     axis = dict(type="value", name=fill(f"Level of {name} ({series.attrs['unit']})", width=34),
                 nameLocation="middle", nameGap=34, scale=True, min=bounds[0], max=bounds[1])
+    blue = dict(z=1, lineStyle=dict(color="#2563eb", width=1.5, opacity=1))
+    line = dict(type="line", showSymbol=False, **blue)
+    if annual is not None:
+        drift, diffusion = models.coefficients(annual, bounds)
+        levels = pd.Index(bounds, name="level")
+        unit = change_unit(series)
+        f = chart(pd.Series(drift, levels, name="drift"), axis, f"Drift ({unit} per year)", line)
+        g = chart(pd.Series(diffusion, levels, name="diffusion"), axis, f"Diffusion ({unit} per √year)", line)
+        f["series"][0]["markLine"] = zero_line()
+        _limits(f, [0, *drift])
+        _limits(g, diffusion)
+        yield f, "The fitted drift is zero at the long-run mean."
+        yield g, "Instantaneous volatility is constant across starting levels."
+        return
+
+    moments = models.moments(fit, bounds) if fit is not None else None
     change = change_label(series, name)
     diamond = dict(type="scatter", symbol="diamond", symbolSize=10, itemStyle=dict(color="#454545"),
                    label=dict(show=True, position="right", distance=3, offset=[0, -9], formatter="n={@count}",
                               color="#454545", textBorderColor="white", textBorderWidth=3),
                    labelLayout=dict(hideOverlap=True))
-    line = dict(silent=True, z=1, lineStyle=dict(color="#2563eb", width=1.5, opacity=1))
     for i, (field, prefix) in enumerate([("drift", "Average"), ("diffusion", "Standard deviation of")]):
         label = f"{prefix} {change[0].lower() + change[1:]}"
         supported = table.dropna(subset=[field])
         figure = chart(supported[[field, "count"]], axis, label, diamond)
-        figure["grid"]["right"] = 60
-        if selected in curves:
-            points = [[x, y] for x, y in zip(grid, curves[selected][i])]
-            figure["series"].append(dict(type="line", showSymbol=False, data=points, **line))
-        elif selected == "Nonparametric" and not supported.empty:
+        extent = [[0], supported[field]]
+        if moments is not None:
+            points = [[x, y] for x, y in zip(bounds, moments[i])]
+            figure["series"].append(dict(silent=True, data=points, **line))
+            extent.append(moments[i])
+        elif steps and not supported.empty:
             rows = supported[["lower", "upper", field]].itertuples(index=False)
             segments = [dict(coords=[[a, y], [b, y]]) for a, b, y in rows]
-            figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments, **line))
+            figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments, silent=True, **blue))
 
-        extent = [[0], supported[field], *(pair[i] for pair in curves.values())]
-        caption = f"First-order nonparametric estimate of the {field} coefficient."
         if field == "drift":
+            caption = "Each diamond pools changes starting in one interval."
+            if fit is not None:
+                caption += " The line shows the model value at each starting level."
+            elif steps:
+                caption = "Steps and diamonds use the same observations. Their agreement gives no independent evidence of fit."
             figure["series"][0]["markLine"] = zero_line()
             rows = table[table["count"] >= 2]
             if not rows.empty:
@@ -163,20 +191,13 @@ def estimates(series, table, paired, selected=None, fits=None):
                 figure["series"].append(bars)
                 extent.extend((lower, upper))
                 caption += f" Whiskers show {bars['name']}. Serial dependence can affect this approximation."
-        elif len(table) > 1:
-            counts = table["count"]
-            caption += f" Lowest bucket · n={counts.iloc[0]:,}. Highest bucket · n={counts.iloc[-1]:,}."
+        else:
+            caption = "Each standard deviation requires at least two observations."
+            if len(table) > 1:
+                counts = table["count"]
+                caption += f" Lowest bucket · n={counts.iloc[0]:,}. Highest bucket · n={counts.iloc[-1]:,}."
 
-        # ECharts does not include line segments in the automatic axis limits.
-        values = np.concatenate(extent)
-        finite = values[np.isfinite(values)]
-        low, high = finite.min(), finite.max()
-        margin = (high - low) * .06
-        if margin:
-            figure["yAxis"].update(min=low - margin if i == 0 else 0, max=high + margin,
-                                   axisLabel=dict(showMinLabel=i == 1, showMaxLabel=False))
-        elif field == "diffusion":
-            figure["yAxis"]["min"] = 0
+        _limits(figure, np.concatenate(extent), from_zero=field == "diffusion")
         yield figure, caption
 
 
