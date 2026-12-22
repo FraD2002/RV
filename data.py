@@ -16,7 +16,6 @@ from pandas.util import hash_pandas_object
 
 RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
 FACTORS = {"bp": 1, "percent": 100, "decimal": 10000}
-VOL_FACTORS = {f"{unit}/√year": factor for unit, factor in FACTORS.items()}
 MISSING = {"", "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "."}
 DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
@@ -140,12 +139,12 @@ def _numbers(column, decimal, thousands):
         text = text.mask(grouped, text.str.replace(thousands, "", regex=False))
     if decimal == ",":
         text = text.mask(text.str.contains(".", regex=False)).str.replace(",", ".", regex=False)
-    return pd.to_numeric(text, errors="coerce").astype(float), decimal, issue
+    return pd.to_numeric(text, errors="coerce").astype(float), issue
 
 
 def parse_csv(source, name=None, *, delimiter=None, header=None, date_column=None, date_format=None,
-              decimal=None, thousands=None, skip=0, encoding="utf-8-sig"):
-    """Read paths or in-memory bytes. An ambiguous interpretation is for preview only."""
+              decimal=None, thousands=None, skip=0, encoding="utf-8-sig", parse_values=True):
+    """Keep raw fields for selection. A full numerical preview can include ambiguous values."""
     if isinstance(source, (str, Path)):
         path = Path(source)
         name, source = name or path.name, path.read_bytes()
@@ -168,21 +167,22 @@ def parse_csv(source, name=None, *, delimiter=None, header=None, date_column=Non
         raise ValueError("No data rows. Check header and skipped lines.")
     dates, fmt, warning = _dates(raw[date_column], date_format)
     issues = {date_column: warning} if warning else {}
-    labels, values, marks = {}, {}, {}
+    labels, values = {}, {}
     for i, pos in enumerate(raw.columns.drop(date_column), 1):
         label = headings.get(pos) or f"Series {i}"
         labels[pos] = label if label not in labels.values() else f"{label} ({i})"
-        values[pos], marks[pos], warning = _numbers(raw[pos], decimal, thousands)
-        if warning:
-            issues[pos] = warning
+        if parse_values:
+            values[pos], warning = _numbers(raw[pos], decimal, thousands)
+            if warning:
+                issues[pos] = warning
     settings = dict(delimiter=sep, header=header, date_column=date_column, date_format=fmt,
-                    decimals=marks, skip=skip, encoding=encoding, thousands=thousands)
+                    decimal=decimal, skip=skip, encoding=encoding, thousands=thousands)
     return CSVFile(name or "CSV", sha256(source).hexdigest(), raw, dates, pd.DataFrame(values),
                    labels, settings, issues)
 
 
 def read_calendar(source):
-    parsed = source if isinstance(source, CSVFile) else parse_csv(source)
+    parsed = source if isinstance(source, CSVFile) else parse_csv(source, parse_values=False)
     pos = parsed.settings["date_column"]
     if pos in parsed.issues:
         raise ValueError(parsed.issues[pos])
@@ -243,7 +243,13 @@ def _leg(source, column):
     for key in (date_pos, pos):
         if key in source.issues:
             raise ValueError(f"{source.name} · column {key+1}. {source.issues[key]}")
-    leg = pd.DataFrame(dict(date=source.dates, raw=source.raw[pos], value=source.values[pos],
+    if pos not in source.values:
+        values, issue = _numbers(source.raw[pos], source.settings["decimal"], source.settings["thousands"])
+        if issue:
+            raise ValueError(f"{source.name} · column {pos+1}. {issue}")
+    else:
+        values = source.values[pos]
+    leg = pd.DataFrame(dict(date=source.dates, raw=source.raw[pos], value=values,
                             original_date=source.raw[date_pos]))
     return leg, source.labels[pos], source.name, (source.digest, pos)
 
@@ -371,11 +377,11 @@ def _align(legs, sessions, start, end, clock, confirmed, report):
     return joint, expected
 
 
-def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None,
+def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None, to_bp=False,
               start=None, end=None, clock=None, confirmed=True, return_report=False):
-    """Clean one supplied quote or align two quotes, with one conversion per active column."""
+    """Normalize curve yields to bp. Preserve a supplied series unless conversion is requested."""
     def read(raw):
-        return raw if isinstance(raw, (CSVFile, pd.DataFrame)) else parse_csv(raw)
+        return raw if isinstance(raw, (CSVFile, pd.DataFrame)) else parse_csv(raw, parse_values=False)
 
     if clock is None:
         clock = "common" if sessions is None else "session"
@@ -397,15 +403,13 @@ def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None,
         unit = (unit,) * len(selected)
     elif isinstance(unit, dict):
         unit = tuple(unit.get(column) for column in (x, y) if column is not None)
-    if not isinstance(unit, (tuple, list)) or len(unit) != len(selected):
+    if (not isinstance(unit, (tuple, list)) or len(unit) != len(selected)
+            or not all(isinstance(u, str) and u.strip() for u in unit)):
         raise ValueError("Specify a unit for each selected quote.")
-    if all(u in FACTORS for u in unit):
-        factors, output = FACTORS, "bp"
-    elif all(u in VOL_FACTORS for u in unit):
-        factors, output = VOL_FACTORS, "bp/√year"
-    else:
-        raise ValueError("Choose compatible rate units (bp, percent, decimal) or normal volatilities "
-                         "per √year. Black implied volatility requires a separate conversion.")
+    convert = y is not None or to_bp
+    if convert and not all(u in FACTORS for u in unit):
+        raise ValueError("To convert yields to bp, choose bp, percent or decimal for each yield.")
+    output = "bp" if convert else unit[0]
     invalid = dict.fromkeys(file for raw, _, file, _ in selected if raw.date.isna().any())
     issues = [f"{file} has invalid dates. Check the row details." for file in invalid]
     details, legs, examples = [], [], []
@@ -413,11 +417,12 @@ def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None,
     report: dict = dict(issues=issues, counts={}, interval=None, gaps=pd.Series(dtype=int), expected_count=0,
                         calendar=calendar)
     for side, (raw, _, file, _), name, scale in zip(sides, selected, names, unit):
-        leg = _clean(raw, name, file, factors[scale], details)
+        leg = _clean(raw, name, file, FACTORS[scale] if convert else 1, details)
         legs.append(leg)
         stale, suspect = _flags(leg.value)
         report[f"Series {side} unchanged for 5 observations"] = stale
-        report[f"{side} possible scale errors"] = suspect
+        if output == "bp":
+            report[f"{side} possible scale errors"] = suspect
     pair, expected = _align([leg.value for leg in legs], sessions, start, end, clock, confirmed, report)
     pair.columns = names
     for side, leg, (_, _, file, _), name, scale in zip(sides, legs, selected, names, unit):
@@ -425,7 +430,7 @@ def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None,
         examples.append(dict(Series=f"Series {side}", File=file, Column=name, Unit=scale,
                              Date=day, Original=leg.at[day, "raw"] if day is not None else None,
                              normalized=leg.at[day, "value"] if day is not None else None))
-    report["examples"] = pd.DataFrame(examples).rename(columns={"normalized": output})
+    report["examples"] = pd.DataFrame(examples).rename(columns={"normalized": f"Value ({output})"})
     rows = pd.concat(details, ignore_index=True) if details else pd.DataFrame(columns=["Reason", "File", "Row", "Date"])
     report["details"] = rows
     duplicates = rows[rows.Reason.isin(["Conflicting duplicate", "Duplicate"])]

@@ -1,454 +1,219 @@
-"""Analyst-selected coefficients, starting values and mathematical checks for Chapter 2."""
+"""Curve-spread dynamics fitted in observation time and reported in model time."""
 
-import ast
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 
 import numpy as np
-from numpy.polynomial import Polynomial
-from scipy.optimize import brentq
-from scipy.stats import ncx2, norm
+from scipy.optimize import minimize
 
-from mean_reversion import SDE, check_parameters, check_states, coefficient
-
-
-DEGREES = {"Constant": 0, "Linear": 1, "Quadratic": 2, "Cubic": 3}
-DRIFTS = {"Constant": "a0", "Linear": "kappa * (mu - x)", "Quadratic": "a0 + a1*x + a2*x**2",
-          "Cubic": "a0 + a1*x + a2*x**2 + a3*x**3", "Custom": ""}
-DIFFUSIONS = {"Constant": "sigma", "Square root": "sigma * sqrt(x)", "Proportional": "sigma * x",
-              "Power": "sigma * x**gamma", "Quadratic variance": "sqrt(sigma0**2 + q*(x - m)**2)",
-              "Custom": ""}
-EXAMPLE = "sqrt(sigma0**2 + q * (x - mu)**2)"
-FLOOR = 1e-10
-POWER_LIMIT = 12
-FUNCTIONS = dict(sqrt=np.sqrt, exp=np.exp, log=np.log, abs=np.abs, tanh=np.tanh)
-OPERATORS = {ast.Add: (np.add, "+"), ast.Sub: (np.subtract, "-"), ast.Mult: (np.multiply, r"\,"),
-             ast.Div: (np.divide, "/"), ast.Pow: (np.power, "^")}
-
-
-class Formula:
-    """Parse once. The same restricted syntax tree supplies the equation and numerical operations."""
-
-    def __init__(self, source):
-        self.source = source.strip()
-        self.names = []
-        if not self.source:
-            raise ValueError("Enter a formula.")
-        if len(self.source) > 240 or not self.source.isascii() or "#" in self.source:
-            raise ValueError("Use up to 240 plain ASCII characters without comments.")
-        depth = 0
-        for char in self.source:
-            depth += (char == "(") - (char == ")")
-            if depth > 16:
-                raise ValueError("Use at most 16 nested parentheses.")
-        try:
-            self.tree = ast.parse(self.source, mode="eval").body
-        except (SyntaxError, RecursionError, ValueError) as exc:
-            raise ValueError(f"Check the syntax of {self.source}.") from exc
-        self.operations = 0
-        self.has_x = False
-        self.latex = self._describe(self.tree)
-
-    def __str__(self):
-        return self.source
-
-    def _describe(self, node, depth=0):
-        def child(n):
-            return self._describe(n, depth+1)
-
-        if depth > 16 or self.operations > 40:
-            raise ValueError(f"Reduce nesting or operations in {self.source}.")
-        if isinstance(node, ast.Constant) and type(node.value) in (float, int) and np.isfinite(float(node.value)):
-            literal = str(node.value)
-            if "e" in literal:
-                mantissa, power = literal.split("e")
-                return rf"({mantissa}\times 10^{{{int(power)}}})"
-            return literal
-        if isinstance(node, ast.Name) and node.id not in FUNCTIONS and not node.id.startswith("_"):
-            name = node.id
-            if name == "x":
-                self.has_x = True
-                return "S_t"
-            if name not in self.names:
-                self.names.append(name)
-            if name in ("mu", "kappa", "gamma", "sigma", "sigma0"):
-                return "\\" + name.replace("0", "_0")
-            if name in ("a0", "a1", "a2", "a3"):
-                return "a_" + name[1]
-            return r"\mathrm{" + name.replace("_", r"\_") + "}"
-        self.operations += 1
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            return ("+" if isinstance(node.op, ast.UAdd) else "-") + child(node.operand)
-        if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
-            left, right = child(node.left), child(node.right)
-            if isinstance(node.op, ast.Div):
-                return rf"\frac{{{left}}}{{{right}}}"
-            if isinstance(node.op, ast.Pow):
-                if isinstance(node.right, ast.Constant) and abs(node.right.value) > POWER_LIMIT:
-                    raise ValueError(f"Exponents must be between −{POWER_LIMIT} and {POWER_LIMIT}.")
-                return rf"{{({left})}}^{{{right}}}"
-            return rf"({left} {OPERATORS[type(node.op)][1]} {right})"
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FUNCTIONS
-                and len(node.args) == 1 and not node.keywords):
-            arg = child(node.args[0])
-            return rf"\sqrt{{{arg}}}" if node.func.id == "sqrt" else rf"\operatorname{{{node.func.id}}}({arg})"
-        raise ValueError(f"Unsupported syntax in {self.source}. Use real numbers, names and the listed operations.")
-
-    def __call__(self, x, params):
-        x = np.asarray(x, dtype=float)
-
-        def calculate(node):
-            if isinstance(node, ast.Constant):
-                return float(node.value)
-            if isinstance(node, ast.Name):
-                return x if node.id == "x" else float(params[node.id])
-            if isinstance(node, ast.UnaryOp):
-                value = calculate(node.operand)
-                return value if isinstance(node.op, ast.UAdd) else np.negative(value)
-            if isinstance(node, ast.Call):
-                result = FUNCTIONS[node.func.id](calculate(node.args[0]))
-            else:
-                a, b = calculate(node.left), calculate(node.right)
-                if isinstance(node.op, ast.Pow) and np.any(np.abs(b) > POWER_LIMIT):
-                    raise ValueError(f"Exponent {np.ravel(b)[np.argmax(np.abs(b))]:g} in {self.source} "
-                                     f"exceeds the range [−{POWER_LIMIT}, {POWER_LIMIT}].")
-                result = OPERATORS[type(node.op)][0](a, b)
-            invalid = ~np.isfinite(result)
-            if np.any(invalid):
-                point = x[invalid][0] if np.ndim(invalid) else x.flat[0]
-                raise ValueError(f"{self.source} is undefined at x = {point:g}. Check domains, division and overflow.")
-            return result
-
-        with np.errstate(all="ignore"):
-            return calculate(self.tree)
-
-
-def _ou_factors(k, h):
-    """Fraction of the equilibrium gap closed and variance per unit of σ²."""
-    return -np.expm1(-k*h), -np.expm1(-2*k*h)/(2*k)
-
-
-def ou(x, h, p):
-    fraction, variance = _ou_factors(p["kappa"], h)
-    return norm(x + (p["mu"]-x)*fraction, p["sigma"]*np.sqrt(variance))
-
-
-def cir(x, h, p):
-    k, mu, sigma = p["kappa"], p["mu"], p["sigma"]
-    c = sigma**2*(-np.expm1(-k*h))/(4*k)
-    return ncx2(df=4*k*mu/sigma**2, nc=x*np.exp(-k*h)/c, scale=c)
-
-
-def brownian(x, h, p):
-    return norm(x + p["a0"]*h, p["sigma"]*np.sqrt(h))
-
-
-EXACT = {("Linear", "Constant"): ou, ("Linear", "Square root"): cir,
-         ("Constant", "Constant"): brownian}
-MLE = "Exact conditional MLE"
-PMLE = "Gaussian PMLE (short-step approximation)"
-
-
-def parameter_names(components):
-    """Drift first, counting parameters shared by both functions once."""
-    return list(dict.fromkeys(name for part in components if part for name in part.names))
+OU = "Ornstein–Uhlenbeck"
+QUADRATIC = "Linear drift + quadratic variance"
+CUBIC = "Cubic drift + constant volatility"
+EMPIRICAL = "Nonparametric"
+CHOICES = {
+    OU: "Look for roughly linear restoring drift and nearly flat volatility.",
+    QUADRATIC: "Look for linear restoring drift and higher volatility at the extremes.",
+    CUBIC: "Look for stronger reversion far from the centre and nearly flat volatility.",
+    EMPIRICAL: "Consider other persistent shapes when every interval has enough observations.",
+}
 
 
 @dataclass(frozen=True)
-class Specification:
-    drift: str | None = None
-    diffusion: str | None = None
-    dt: float = 1.
-    initial: dict = field(default_factory=dict)
-    bounds: dict = field(default_factory=dict)
-    drift_formula: str = ""
-    diffusion_formula: str = ""
-    domain: str = "real"
+class Model:
+    kind: str
+    dt: float
+    params: dict
+    edges: np.ndarray | None = None
+    drift: np.ndarray | None = None
+    diffusion: np.ndarray | None = None
+    warnings: tuple = ()
 
-    @property
-    def forms(self):
-        return self.drift, self.diffusion
-
-    @property
-    def space(self):
-        if self.domain not in ("real", "positive"):
-            raise ValueError("Use the real line or the positive half-line.")
-        if self.diffusion in ("Square root", "Proportional", "Power"):
-            return "positive"
-        return self.domain if "Custom" in self.forms else "real"
-
-    def component(self, kind, errors=None):
-        """During editing, keep the other component usable after a parse error."""
-        form, choices, custom = ((self.drift, DRIFTS, self.drift_formula) if kind == "Drift" else
-                                 (self.diffusion, DIFFUSIONS, self.diffusion_formula))
-        if form is None and errors is not None:
-            return None
-        try:
-            if form not in choices:
-                raise ValueError(f"Choose a {kind.lower()} function.")
-            return Formula(choices[form] or custom)
-        except ValueError as exc:
-            if errors is None:
-                raise
-            errors.append(f"{kind} · {exc}")
-
-    def components(self, errors=None):
-        return self.component("Drift", errors), self.component("Diffusion", errors)
-
-    @property
-    def names(self):
-        return parameter_names(self.components())
-
-    def limits(self, name):
-        # Extend the built-in restrictions only to the documented custom examples.
-        linear = self.drift == "Custom" and self.drift_formula.replace(" ", "") == "kappa*(mu-x)"
-        quadratic = self.diffusion == "Custom" and self.diffusion_formula.replace(" ", "") == EXAMPLE.replace(" ", "")
-        if name == "gamma" and self.diffusion == "Power":
-            return -float(POWER_LIMIT), float(POWER_LIMIT)
-        positive = ((name == "kappa" and (self.drift == "Linear" or linear)) or
-                    (name == "mu" and self.forms == ("Linear", "Square root")) or
-                    (name == "sigma" and self.diffusion in ("Constant", "Square root", "Proportional", "Power")) or
-                    (name in ("sigma0", "q") and (self.diffusion == "Quadratic variance" or quadratic)))
-        return (FLOOR if positive else None), None
-
-    def parameters(self, names):
-        initial, bounds = {}, {}
-        for name in names:
-            initial[name] = self.initial.get(name)
-            minimum, maximum = self.limits(name)
-            low, high = self.bounds.get(name, (None, None))
-            if minimum is not None and low is not None and low < minimum:
-                raise ValueError(f"The minimum lower bound for {name} is {minimum:g}.")
-            if maximum is not None and high is not None and high > maximum:
-                raise ValueError(f"The maximum upper bound for {name} is {maximum:g}.")
-            bounds[name] = (minimum if low is None else low, maximum if high is None else high)
-        check_parameters(initial, bounds)
-        return initial, bounds
+    def __post_init__(self):
+        if not np.isfinite(self.dt) or self.dt <= 0:
+            raise ValueError("Time per observation must be positive and finite.")
+        if self.kind == EMPIRICAL:
+            if (self.edges is None or self.drift is None or self.diffusion is None
+                    or self.edges.ndim != 1 or self.drift.ndim != 1 or not self.drift.size
+                    or not np.all(np.diff(self.edges) > 0) or len(self.edges) != len(self.drift)+1
+                    or self.drift.shape != self.diffusion.shape or not np.all(self.diffusion > 0)
+                    or not np.isfinite(np.r_[self.edges, self.drift, self.diffusion]).all()):
+                raise ValueError("Provide ordered boundaries, finite drifts and positive volatility in each interval.")
+            return
+        p = self.params
+        k = p.get("kappa", -1)
+        c = p.get("c", -1) if self.kind == CUBIC else 0
+        if (self.kind not in (OU, QUADRATIC, CUBIC) or "mu" not in p or k < 0 or c < 0 or k+c <= 0
+                or p.get("sigma0" if self.kind == QUADRATIC else "sigma", 0) <= 0
+                or (self.kind == QUADRATIC and (p.get("q", -1) < 0 or (p["q"] > 0 and "m" not in p)))
+                or not np.isfinite(list(p.values())).all()):
+            raise ValueError("The model requires finite parameters, restoring drift and positive volatility.")
 
 
-def build_model(spec, components=None):
-    drift, diffusion = components or spec.components()
-    names = parameter_names((drift, diffusion))
-    if (spec.initial.keys() | spec.bounds.keys()) - set(names):
-        raise ValueError("Remove parameters absent from the equation.")
-    initial, bounds = spec.parameters(names)
-    return SDE(drift, diffusion, initial, spec.dt, EXACT.get(spec.forms), bounds,
-               f"Drift {drift}, diffusion {diffusion}", spec.space, spec.forms)
+def interval(edges, x):
+    """Right-closed intervals with open tails, including every starting level."""
+    return np.searchsorted(edges[1:-1], x, side="left")
 
 
-def suggest(spec, spread, table, drift=None):
-    """Count-weighted grouped regression for starts only. Never fit a likelihood to the groups."""
-    h = spec.dt
-    starts, notes = {}, []
-    degree = DEGREES.get(spec.drift)
-    if degree is not None:
-        groups = table.loc[table["size"] > 0]
-        x, y = groups.start_mean.to_numpy(), groups.drift.to_numpy()
-        weights = np.sqrt(groups["size"].to_numpy())
-        scale = np.ptp(x) or 1.
-        centered = (x-x.mean())/scale
-        design = np.vander(centered, degree+1, increasing=True)*weights[:, None]
-        coef, _, rank, singular = np.linalg.lstsq(design, y*weights, rcond=None)
-        if rank < degree+1 or singular[-1] <= np.sqrt(np.finfo(float).eps)*singular[0]:
-            notes.append("Too few distinct starting levels for a reliable weighted regression.")
-        else:
-            poly = Polynomial(coef)(Polynomial([-x.mean()/scale, 1/scale]))
-            if degree == 1:
-                b = coef[1]/scale
-                if b >= -np.finfo(float).eps**.5 * max(abs(y).max(), 1.)/scale or 1+h*b <= 0:
-                    notes.append("No mean-reverting start. The slope must be clearly negative with 0 < 1 + h b < 1.")
-                else:
-                    starts.update(mu=-poly(0)/b, kappa=-np.log1p(h*b)/h)
-            else:
-                starts.update({f"a{i}": poly.coef[i] if i < len(poly.coef) else 0. for i in range(degree+1)})
-                if degree > 1:
-                    notes.append("The grouped polynomial regression gives only a local approximation.")
-    if "Custom" in spec.forms:
-        notes.append("Enter custom parameters using your own assumptions.")
-    if spec.diffusion == "Constant":
-        f = drift or (spec.component("Drift") if spec.drift else None)
-        p = spec.initial | starts
-        if f is None or any(p.get(name) is None for name in f.names):
-            notes.append("Specify the proposed drift first to estimate residual volatility.")
-        else:
-            values = spread.to_numpy()
-            if spec.drift == "Linear":
-                k = p["kappa"]
-                if k <= 0:
-                    raise ValueError("Use positive kappa for an OU volatility suggestion.")
-                fraction, variance_factor = _ou_factors(k, h)
-                drift_step = fraction/k
-                notes.append("Volatility uses the exact OU one-step residual variance.")
-            else:
-                drift_step = variance_factor = h
-                notes.append("Volatility uses the short-step approximation with residuals divided by √h.")
-            residuals = np.diff(values) - f(values[:-1], p)*drift_step
-            sd = residuals.std(ddof=1) if len(residuals) > 1 else np.nan
-            if np.isfinite(sd) and sd > 0:
-                starts["sigma"] = sd/np.sqrt(variance_factor)
-            else:
-                notes.append("The residual standard deviation is unavailable or zero.")
-    return starts, notes
+def _ou_variance(k, h):
+    """Variance per unit of squared volatility, including the zero-speed limit."""
+    return -np.expm1(-2*k*h)/(2*k) if k else h
 
 
-def grids(spread, domain):
-    values = check_states(spread.to_numpy(), domain)
-    lo, hi = values.min(), values.max()
-    margin = (hi-lo)/2
-    if domain == "positive":
-        wider = np.linspace(lo/2, hi+margin, 801)
-    else:
-        radius = max(abs(lo), abs(hi))+margin
-        wider = np.linspace(-radius, radius, 801)
-        wider[400] = 0.
-    return np.linspace(lo, hi, 401), wider
-
-
-def _roots(model, grid, values):
-    """Polynomial roots, or a numerical search for zero crossings on the wider grid."""
-    form = model.forms[0]
+def _moments(model, x, h):
     p = model.params
-    if form == "Linear":
-        return [p["mu"]], [p["mu"]*p["kappa"], -p["kappa"]]
-    if form in DEGREES:
-        poly = Polynomial([p[f"a{i}"] for i in range(DEGREES[form]+1)]).trim()
-        return [v.real for v in poly.roots() if np.isreal(v)], poly.coef
-    if isinstance(model.drift, Formula) and not model.drift.has_x:
-        return [], [values[0]]
-    if np.ptp(values) == 0:
-        return [], None
-    roots = list(grid[values == 0])
-    for i in np.flatnonzero(np.sign(values[1:])*np.sign(values[:-1]) < 0):
-        root = brentq(lambda x: float(model.drift(x, p)), grid[i], grid[i+1])
-        if np.isclose(model.drift(root, p), 0):
-            roots.append(root)
-    return roots, None
+    if model.kind == EMPIRICAL:
+        if np.any(h != model.dt):
+            raise ValueError("Use one full observation for the interval model.")
+        j = interval(model.edges, x)
+        return x + h*model.drift[j], h*model.diffusion[j]**2
+    z, k = x-p["mu"], p["kappa"]
+    if model.kind == OU:
+        return x + z*np.expm1(-k*h), p["sigma"]**2 * _ou_variance(k, h)
+    if model.kind == QUADRATIC:
+        return x - h*k*z, h*(p["sigma0"]**2 + p["q"]*(x-p.get("m", 0))**2)
+    return x - h*z*(k+p["c"]*z**2), h*p["sigma"]**2
 
 
-def assess(model, spread):
-    """Separate analytical restrictions from evidence on a finite grid."""
-    grid, wider = grids(spread, model.domain)
-    model.coefficients(spread.to_numpy())
-    model.coefficients(grid)
-    try:
-        f, _ = model.coefficients(wider)
-    except (ValueError, ArithmeticError) as exc:
-        raise ValueError(f"Extrapolation check failed. {exc}") from exc
-    return assess_drift(model, grid, wider, f, spread.attrs.get("unit", "quote units"))
+def moments(model, x, steps=1):
+    """Conditional level mean and variance for the likelihood and forecast check."""
+    steps = np.asarray(steps)
+    if (steps.dtype.kind not in "iu" or np.any(steps < 1)
+            or (model.kind != OU and np.any(steps != 1))):
+        raise ValueError("Only OU has a multi-step transition law. Use positive observation counts.")
+    mean, variance = np.broadcast_arrays(*_moments(model, np.asarray(x, dtype=float), steps*model.dt))
+    if not np.isfinite([mean, variance]).all() or np.any(variance <= 0):
+        raise ValueError("The conditional mean or variance is invalid.")
+    return mean, variance
 
 
-def assess_drift(model, grid, wider, f, unit="quote units"):
-    """Use coefficients already checked on the sample and both grids."""
+def advance(model, x, noise, h):
+    """Advance with standard normal shocks. Split cubic drift around a linear Gaussian step."""
+    if model.kind != CUBIC:
+        mean, var = _moments(model, x, h)
+        return mean + np.sqrt(var)*noise
     p = model.params
-    drift, diffusion = model.forms
-    positive = model.domain == "positive"
-    facts = [f"Checked all observations and a finite grid from {wider[0]:.6g} to {wider[-1]:.6g} {unit}."]
-    warnings, blocks = [], []
-    roots, poly = _roots(model, wider, f)
-    roots = sorted({r for r in roots if not positive or r > 0})
-    restoring = []
-    for i, root in enumerate(roots):
-        delta = 1e-5*max(1., abs(root))
-        if positive:
-            delta = min(delta, root/2)
-        for neighbor in roots[max(0, i-1):i+2]:
-            if neighbor != root:
-                delta = min(delta, abs(root-neighbor)/3)
-        left, right = model.coefficients(np.array([root-delta, root+delta]))[0]
-        if left > 0 > right:
-            restoring.append(root)
-            kind = "locally restoring"
-        else:
-            kind = "repelling" if left < 0 < right else "inconclusive"
-        facts.append(f"Drift zero at {root:.6g} {unit} is {kind}.")
-        if not grid[0] <= root <= grid[-1]:
-            warnings.append(f"The root at {root:.6g} {unit} is outside the sample.")
-    if len(roots) > 1:
-        warnings.append("Multiple equilibria. Review the relevant region and both tails.")
-    if poly is None and np.ptp(f) == 0:
-        blocks.append("Constant drift over the checked range. No restoring equilibrium was identified.")
-    elif poly is not None and len(poly) == 1:
-        blocks.append("Constant drift has no unique restoring equilibrium. Use this fit for comparison only.")
-    elif poly is not None and not positive and drift != "Linear":
-        if len(poly) % 2:
-            blocks.append("Even-degree drift points in the same direction in both tails on the real line.")
-        elif poly[-1] > 0:
-            blocks.append("Drift points outward in both tails. The specification lacks mean reversion.")
-        else:
-            facts.append("The leading coefficient gives inward drift in both tails.")
-    elif drift == "Linear":
-        facts.append("Positive kappa directs drift toward mu.")
+    k, mu, half = p["kappa"], p["mu"], np.sqrt(p["c"]*h)
+    z = x-mu
+    z = np.exp(-k*h)*z/np.hypot(1., half*z) + p["sigma"]*np.sqrt(_ou_variance(k, h))*noise
+    return mu + z/np.hypot(1., half*z)
+
+
+def log_likelihood(values, model):
+    values = np.asarray(values, dtype=float)
+    mean, var = moments(model, values[:-1])
+    return -.5*np.sum(np.log(2*np.pi*var) + (values[1:]-mean)**2/var)
+
+
+def _fit_ou(x, y, h):
+    """Conditional AR(1) MLE with an intercept and positive innovation variance."""
+    u, v = x-x[0], y-y[0]
+    center = u.mean()
+    u -= center
+    v -= v.mean()
+    if np.linalg.matrix_rank(np.column_stack((u, v))) < 2:
+        raise ValueError("OU estimation needs varying starting levels and nonzero innovation variance.")
+    slope = (u @ v) / (u @ u)
+    if not 0 < slope < 1:
+        raise ValueError(f"No interior OU estimate. The AR(1) slope {slope:g} must lie strictly between 0 and 1.")
+    k = -np.log(slope)/h
+    mu = x[0] + (center + (y-x).mean()/(1-slope))
+    variance = np.mean((v-slope*u)**2)
+    return dict(kappa=k, mu=mu, sigma=np.sqrt(variance/_ou_variance(k, h)))
+
+
+def _optimum(objective, starts, bounds):
+    """Require convergence at the best short-step likelihood found across starts."""
+    results = [minimize(objective, start, jac=True, method="L-BFGS-B", bounds=bounds,
+                        options={"ftol": 1e-13, "gtol": 1e-9, "maxls": 40}) for start in starts]
+    best = min(results, key=lambda r: r.fun if np.isfinite(r.fun) else np.inf)
+    if not best.success or not np.isfinite(best.fun) or not np.isfinite(best.jac).all():
+        raise ValueError("The approximate likelihood did not converge.")
+    # A small change in loss can also signal a flat or ill-conditioned search.
+    projected = [min(0., g) if x == lo else g for x, g, (lo, _) in zip(best.x, best.jac, bounds)]
+    if np.max(np.abs(projected)) >= 1e-5:
+        raise ValueError("The approximate likelihood did not converge to a stable estimate.")
+    return best.x
+
+
+def _pmle(levels, changes, kind, h, warnings):
+    """Scale starting levels and changes separately. Fit one observed step, then undo both scales."""
+    center, scale, move = levels.mean(), levels.std(), changes.std()
+    x, y = (levels-center)/scale, changes/move
+    slope = max(0., -np.mean(x*y))
+    quartiles = np.quantile(x, [.25, .75])
+    positive, free = (0., None), (None, None)
+    if kind == CUBIC:
+        # Profiling out constant variance reduces Gaussian PMLE to nonlinear least squares.
+        def cubic(theta):
+            a, b, u = theta
+            z = x-u
+            residual = y + z*(a+b*z**2)
+            grad = [residual*z, residual*z*z*z, -residual*(a+3*b*z**2)]
+            return .5*np.mean(residual**2), np.mean(grad, axis=1)
+
+        starts = [(slope, 0., y.mean()/slope if slope else 0.)] + [(0., .1, u) for u in quartiles]
+        a, b, u = _optimum(cubic, starts, [positive, positive, free])
+        z = x-u
+        variance = np.mean((y + z*(a+b*z**2))**2)
+        if variance <= np.finfo(float).eps:
+            raise ValueError("The cubic residual variance is indistinguishable from zero.")
+        jac = np.column_stack((z, z**3, a+3*b*z**2))
+        if a == 0 or b == 0:
+            warnings.append("Boundary estimate. " + ("κ is zero." if a == 0 else "c is zero. Consider OU."))
+        params = dict(kappa=a*move/(scale*h), mu=center+u*scale,
+                      c=b*move/(scale**3*h), sigma=move*np.sqrt(variance/h))
     else:
-        if f[0] <= 0 or f[-1] >= 0:
-            warnings.append("Drift does not point inward at both ends of the checked range.")
-        else:
-            facts.append("Drift points inward at both ends of the checked range.")
-        if poly is not None and poly[-1] > 0:
-            blocks.append("The polynomial drift points outward in the upper tail.")
-    if not restoring and not blocks:
-        if poly is not None:
-            blocks.append("No restoring equilibrium in the domain.")
-        elif roots and f[0] < 0 < f[-1]:
-            blocks.append("Only non-restoring roots and outward drift were found. Reconsider the specification.")
-        else:
-            warnings.append("The numerical search found no restoring root. Check the equation outside this range.")
-    if poly is None:
-        warnings.append("A numerical search can miss roots and cannot establish tail behavior.")
-    if model.forms == ("Linear", "Constant"):
-        facts.append(f"OU has stationary SD {p['sigma']/np.sqrt(2*p['kappa']):.6g} {unit}. "
-                     "Finite-horizon risk depends on the horizon.")
-    elif model.forms == ("Linear", "Square root"):
-        facts.append("CIR has a stationary gamma law for positive parameters.")
-        if 2*p["kappa"]*p["mu"] < p["sigma"]**2:
-            blocks.append("CIR can reach zero because 2κμ < σ². A stationary law still exists, "
-                          "but this implementation requires strictly positive paths.")
-        else:
-            facts.append("Zero is inaccessible from a positive start because 2κμ ≥ σ².")
-    elif model.forms == ("Linear", "Quadratic variance"):
-        facts.append("Positive kappa gives an invariant law. Finite stationary variance requires 2κ > q.")
-        if 2*p["kappa"] <= p["q"]:
-            warnings.append("The stationary second moment is infinite. Interpret finite-horizon risk separately.")
-    elif model.forms == ("Linear", "Proportional") and p["mu"] > 0:
-        facts.append("Positive equilibrium and speed give an invariant law on the positive half-line.")
-        if 2*p["kappa"] <= p["sigma"]**2:
-            warnings.append("Stationary variance is infinite because 2κ ≤ σ².")
-    elif drift == "Cubic" and p["a3"] < 0 and diffusion == "Constant":
-        facts.append("Inward cubic drift with constant diffusion gives an integrable stationary density. "
-                     "Euler simulation can still be unstable.")
-    elif not blocks:
-        warnings.append("Stationarity has not been established for this specification.")
-    if positive and model.forms not in (("Linear", "Square root"), ("Linear", "Proportional")):
-        accessible = False
-        if drift in DEGREES and diffusion in ("Square root", "Power"):
-            zero_drift = p["kappa"]*p["mu"] if drift == "Linear" else p["a0"]
-            power = .5 if diffusion == "Square root" else p["gamma"]
-            accessible = power < .5 or (power == .5 and 2*zero_drift < p["sigma"]**2)
-        if accessible:
-            blocks.append("Zero is accessible with this diffusion and regular drift. Boundary handling is unsupported.")
-        else:
-            warnings.append("Behavior at zero is unverified. Check that the process cannot leave its domain.")
-    return dict(facts=facts, warnings=warnings, blocks=blocks, roots=roots, restoring=restoring)
+        # Fit an intercept independently of the volatility minimum.
+        def quadratic(theta):
+            intercept, a, v, b, u = theta
+            z = x-u
+            residual = y-intercept+a*x
+            variance = v+b*z**2
+            score = residual/variance
+            dv = .5*(1/variance-score**2)
+            grad = [-score, score*x, dv, dv*z**2, -2*b*z*dv]
+            return .5*np.mean(np.log(variance) + residual*score), np.mean(grad, axis=1)
+
+        base = y.mean(), slope
+        variance = np.var(y+slope*x)
+        floor = np.finfo(float).eps
+        if variance <= floor:
+            raise ValueError("The linear residual variance is indistinguishable from zero.")
+        starts = [(*base, variance, 0., 0.)] + [(*base, .8*variance, .2*variance, u) for u in quartiles]
+        intercept, a, v, b, u = _optimum(quadratic, starts, [free, positive, (floor, None), positive, free])
+        if a <= 0 or v <= floor:
+            raise ValueError("No interior estimate of positive linear reversion and minimum volatility.")
+        params = dict(kappa=a*move/(scale*h), mu=center+scale*intercept/a,
+                      sigma0=move*np.sqrt(v/h), q=b*(move/scale)**2/h)
+        if b == 0:
+            warnings.append("Constant-volatility limit. The minimum location m is unidentified. Consider OU.")
+            return params
+        params["m"] = center+u*scale
+        jac = np.column_stack((np.ones_like(x), (x-u)**2, -2*b*(x-u)))
+        if params["q"] >= 2*params["kappa"]:
+            warnings.append("Stationary variance is infinite because 2κ ≤ q.")
+        if not x.min() <= u <= x.max():
+            warnings.append("The estimated volatility minimum is outside the observed starting range.")
+    if np.linalg.matrix_rank(jac, rtol=np.sqrt(np.finfo(float).eps)) < 3:
+        warnings.append("Weak identification. The sample barely distinguishes some parameter changes.")
+    return params
 
 
-def estimation_warnings(model, spread):
-    """Flag binding constraints and local rank loss in the conditional moments."""
-    messages, columns = [], []
-    x = spread.to_numpy()[:-1]
-    a, b = model.coefficients(x)
-    for name, value in model.params.items():
-        low, high = (model.bounds or {}).get(name, (None, None))
-        if any(b is not None and np.isclose(value, b, atol=1e-10, rtol=1e-6) for b in (low, high)):
-            messages.append(f"{name} is at a bound. Check sensitivity to bounds and initial values.")
-        delta = np.sqrt(np.finfo(float).eps)*max(abs(value), 1.)
-        if high is not None and value+delta > high:
-            delta = -delta
-        try:
-            other = replace(model, params=model.params | {name: value+delta})
-            c, d = other.coefficients(x)
-            column = np.r_[(c-a)*np.sqrt(model.dt)/b, (d-b)/b]
-            scale = np.linalg.norm(column)
-            columns.append(column/scale if scale else column)
-        except (ValueError, ArithmeticError):
-            messages.append(f"Could not assess local sensitivity to {name}.")
-    if columns and np.linalg.matrix_rank(columns, rtol=np.sqrt(np.finfo(float).eps)) < len(columns):
-        messages.append("Weak identification. The local coefficient changes do not distinguish all parameters.")
-    return messages
+def fit_parametric(values, kind, dt):
+    values = np.asarray(values, dtype=float)
+    required = {OU: 3, QUADRATIC: 5, CUBIC: 4}.get(kind)
+    if not required or not np.isfinite(dt) or dt <= 0:
+        raise ValueError("Choose a parametric model and a positive time step.")
+    if values.ndim != 1 or len(values) <= required or not np.isfinite(values).all():
+        raise ValueError(f"Provide at least {required} consecutive finite changes.")
+    x, y = values[:-1], values[1:]
+    warnings = []
+    if kind == OU:
+        params = _fit_ou(x, y, dt)
+    else:
+        if np.unique(x).size < 3 or np.ptp(y-x) == 0:
+            raise ValueError("Estimation needs three distinct starting levels and varying changes.")
+        warnings.append("Gaussian short-step PMLE is approximate and can be biased with coarse sampling.")
+        params = _pmle(x, y-x, kind, dt, warnings)
+    if not x.min() <= params["mu"] <= x.max():
+        warnings.append("The estimated long-run mean is outside the observed starting range.")
+    return Model(kind, dt, params, warnings=tuple(warnings))
