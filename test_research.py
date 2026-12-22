@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -11,9 +12,10 @@ from statsmodels.datasets import danish_data, macrodata
 
 import data
 import main
+import models
 import spread
 from data import load_pair
-from mean_reversion import SDE, bootstrap, buckets, fit, passage, simulate
+from mean_reversion import SDE, bootstrap, buckets, fit, mixture_moments, passage, refinement, simulate
 from spread import curve
 from strategy import execute_paths, horizon_risk
 
@@ -80,6 +82,120 @@ class ChapterTwoChecks(unittest.TestCase):
             np.testing.assert_allclose(trades.turnover, [2, 1])
             np.testing.assert_allclose(trades.net, [.8, -.1])
 
+    def test_exact_transitions_and_small_steps(self):
+        cases = [
+            ("Constant", 12.35, dict(kappa=16.5, mu=1.046, sigma=28.25), 7/365, 9.283676197, 11.340664274),
+            ("Square root", 20., dict(kappa=.1, mu=10., sigma=1.), 1., 19.048374180, 17.674128842),
+        ]
+        for diffusion, x, params, h, mean, variance in cases:
+            model = models.build_model(models.Specification("Linear", diffusion, h, params))
+            for start in [x, np.array([x, x])]:
+                law = model.conditional(start)
+                np.testing.assert_allclose(law.mean(), mean, atol=6e-10, rtol=0)
+                np.testing.assert_allclose(law.var(), variance, atol=6e-10, rtol=0)
+            tiny = 1e-8
+            f, g = model.coefficients(x)
+            law = model.transition(x, tiny, params)
+            np.testing.assert_allclose((law.mean()-x)/tiny, f, rtol=2e-6)
+            np.testing.assert_allclose(law.var()/tiny, g**2, rtol=2e-6)
+            np.testing.assert_allclose(simulate(model, x, 3, 10, 4), simulate(model, x, 3, 10, 4))
+        spec = models.Specification("Constant", "Constant", .5, dict(a0=-2., sigma=4.))
+        law = models.build_model(spec).conditional(3.)
+        self.assertAlmostEqual(law.mean(), 2.)
+        self.assertAlmostEqual(law.var(), 8.)
+        spec = models.Specification("Linear", "Square root", .25, dict(kappa=.4, mu=1100., sigma=5.))
+        model = models.build_model(spec)
+        self.assertIs(fit(self.pair.ibo, model).transition, models.cir)
+        self.assertEqual(bootstrap(self.pair.ibo, model, count=3, seed=3)[1], 0)
+        unsafe = replace(model, params=dict(kappa=.1, mu=2., sigma=1.))
+        self.assertTrue(models.assess(unsafe, self.pair.ibo)["blocks"])
+        with self.assertRaisesRegex(ValueError, "reach zero"):
+            simulate(unsafe, 10., 1)
+
+    def test_intervals_mixture_and_suggestions(self):
+        s = pd.Series([0., 1., 4.])
+        table = buckets(s, [-1., 2., 3.])
+        mean, var = mixture_moments(s.to_numpy()[:-1], [1., 3.], [4., 4.], table)
+        self.assertEqual((mean[0], var[0]), (2., 5.))
+        self.assertTrue(np.isnan(mean[1]) and np.isnan(var[1]))
+        self.assertEqual(table["size"].tolist(), [2, 0])
+        self.assertTrue(table.iloc[1][["drift", "diffusion", "drift_se", "diffusion_se"]].isna().all())
+        single = buckets(s, [-1., .5, 2.])
+        self.assertTrue(single.diffusion.isna().all() and single.diffusion_se.isna().all())
+        self.assertEqual(single.start_mean.tolist(), [0., 1.])
+        for form in ("Quadratic", "Cubic"):
+            values, notes = models.suggest(models.Specification(form), s, single)
+            self.assertTrue(notes)
+            self.assertFalse(values)
+        for slope in (0., .1, -1.):
+            flat = single.assign(drift=slope*single.start_mean)
+            starts, notes = models.suggest(models.Specification("Linear"), s, flat)
+            self.assertTrue(notes)
+            self.assertNotIn("kappa", starts)
+        local = single.assign(drift=1.-.5*single.start_mean)
+        starts, _ = models.suggest(models.Specification("Linear", dt=.25), s, local)
+        self.assertAlmostEqual(starts["kappa"], -np.log(.875)/.25)
+        self.assertAlmostEqual(starts["mu"], 2.)
+
+    def test_custom_equation_and_restrictions(self):
+        spec = models.Specification("Custom", "Custom", drift_formula="kappa * (mu - x)",
+                                    diffusion_formula=models.EXAMPLE, initial=dict(kappa=.2, mu=2., sigma0=1., q=.5))
+        self.assertEqual(spec.names, ["kappa", "mu", "sigma0", "q"])
+        model = models.build_model(spec)
+        self.assertIsNone(model.transition)
+        x = np.array([1., 2., 3.])
+        np.testing.assert_allclose(model.coefficients(x), [[.2, 0., -.2], np.sqrt([1.5, 1., 1.5])])
+        self.assertIn("Stationarity has not been established", " ".join(models.assess(model, pd.Series(x))["warnings"]))
+        fixed = models.build_model(replace(spec, drift_formula="1-x", diffusion_formula="3", initial={}))
+        np.testing.assert_equal(fixed.coefficients(x)[1], [3., 3., 3.])
+        for formula in ("__import__('os')", "open('test')", "x.real", "x[0]", "lambda: x", "[x for x in x]",
+                        "abs", "sqrt(x, x)", "1j", "True", "1e400", "x**50", "x**(6+9)", "1/(x-2)",
+                        "log(-x)", "exp(1000)", "x+"*50+"1", "("*17+"x"+")"*17, "x"*241):
+            with self.subTest(formula=formula), self.assertRaises(ValueError):
+                models.Formula(formula)(x, {})
+        for params in ({"kappa": None}, {"kappa": np.nan}, {"sigma0": 0.}, {"q": -1.}):
+            with self.assertRaises(ValueError):
+                models.build_model(replace(spec, initial=spec.initial | params))
+        for bounds in [(np.nan, None), (0., .1), (2., 2.), (3., 2.)]:
+            with self.assertRaises(ValueError):
+                models.build_model(replace(spec, bounds={"mu": bounds}))
+        with self.assertRaisesRegex(ValueError, "positive"):
+            models.build_model(replace(spec, diffusion_formula="x-2", initial={"mu": 2., "kappa": .2})).coefficients(x)
+        signed = pd.Series([10., 20., -1.])
+        positive = models.build_model(models.Specification("Linear", "Square root",
+                                                          initial=dict(kappa=.2, mu=2., sigma=1.)))
+        with self.assertRaisesRegex(ValueError, "positive"):
+            fit(signed, positive)
+        cubic = models.build_model(models.Specification("Cubic", "Constant",
+                                                       initial=dict(a0=0., a1=1., a2=0., a3=-1., sigma=1.)))
+        checks = models.assess(cubic, signed)
+        np.testing.assert_allclose(checks["restoring"], [-1., 1.])
+        self.assertIn("Multiple equilibria", " ".join(checks["warnings"]))
+
+    def test_simulation_accuracy_and_failed_refits(self):
+        model = SDE(lambda x, p: -x, lambda x, p: 1., {"b": 1.})
+        result = refinement(model, 1., 3, 3000, 7, 32)
+        pd.testing.assert_frame_equal(result, refinement(model, 1., 3, 3000, 7, 32))
+        with self.assertRaisesRegex(ValueError, "withheld"):
+            refinement(model, 1., 3, 3000, 7, 1)
+        unsafe = replace(model, drift=lambda x, p: -10., domain="positive")
+        with self.assertRaisesRegex(ValueError, "positive"):
+            simulate(unsafe, 1., 1, 2, 7)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            simulate(replace(unsafe, transition=lambda x, h, p: norm(-10., .01)), 1., 1, 2, 7)
+        with patch("mean_reversion.fit", side_effect=[model, ValueError("failed"), model]):
+            summary, failed = bootstrap(self.pair.ibo, model, count=3, seed=3)
+            self.assertEqual(failed, 1)
+            self.assertEqual(summary.loc["b", "fit"], 1.)
+
+    def test_scaled_bound_roundoff(self):
+        scale = 351.6025714480275
+        self.assertLess(models.FLOOR / scale * scale, models.FLOOR)
+        drift = SDE(lambda x, p: p["a"], lambda x, p: 1., {"a": scale},
+                    bounds={"a": (models.FLOOR, None)})
+        constrained = fit(pd.Series([2., 1.]), drift)
+        self.assertAlmostEqual(constrained.params["a"], models.FLOOR, places=12)
+
 
 class WorkflowChecks(unittest.TestCase):
     @classmethod
@@ -109,66 +225,216 @@ class WorkflowChecks(unittest.TestCase):
         self.assertIsNone(incomplete["empirical"])
 
     def test_stage_order(self):
-        spec = main.SDE(lambda x, p: p["b"], lambda x, p: 500., {"b": 0.})
+        spec = models.Specification("Linear", "Constant", initial=dict(kappa=.5, mu=250., sigma=600.))
         for decision in ("Review", "Reject"):
             with patch("main.construct_spread", return_value={"decision": decision}) as construct:
                 screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
             construct.assert_called_once()
             self.assertIsNone(screen["empirical"])
             with self.assertRaises(ValueError):
-                main.fit_model(screen, spec)
+                main.fit_model(screen, spec, reviewed=True)
         screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
         self.addCleanup(plt.close, screen["figure"])
         self.assertEqual(screen["decision"], "Proceed")
         with self.assertRaises(ValueError):
             main.fit_model(screen, None)
-        fitted = main.fit_model(screen, spec)
-        self.addCleanup(plt.close, fitted["figure"])
+        with self.assertRaisesRegex(ValueError, "stability"):
+            main.fit_model(screen, spec)
+        fitted = main.fit_model(screen, spec, reviewed=True)
         with self.assertRaises(ValueError):
             main.run_analysis(fitted, "forecast", horizons=[1])
-        fitted["accepted"] = True
+        main.accept_fit(fitted)
         result = main.run_analysis(fitted, "passage", steps=2, level=0., count=20, seed=7)
         self.assertEqual(result["table"].iloc[0].time, 2.)
+        fitted["model"].params["mu"] += 1
+        with self.assertRaises(ValueError):
+            main.run_analysis(fitted, "forecast", horizons=[1])
+        constant = SDE(lambda x, p: p["b"], lambda x, p: 500., {"b": 0.})
+        comparison = main.fit_model(screen, constant, reviewed=True)
+        with self.assertRaisesRegex(ValueError, "Constant drift"):
+            main.accept_fit(comparison, reviewed=True)
+        comparison["accepted"] = True
+        screen["approval"] = comparison["identity"]
+        with self.assertRaisesRegex(ValueError, "Constant drift"):
+            main.run_analysis(comparison, "forecast", horizons=[1])
 
-    def test_dashboard_inputs_and_failed_refit(self):
+    def test_likelihood_uses_all_transitions_independent_of_intervals(self):
+        screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
+        self.addCleanup(plt.close, screen["figure"])
+        values = screen["spread"].to_numpy()
+        x, y = values[:-1], values[1:]
+        for form in ("Linear", "Custom"):
+            spec = models.Specification(form, "Constant", drift_formula="kappa * (mu - x)",
+                                        initial=dict(kappa=.5, mu=250., sigma=600.))
+            fitted = main.fit_model(screen, spec, reviewed=True)
+            self.assertEqual(len(fitted["errors"]), len(values)-1)
+            p = fitted["model"].params
+            if form == "Linear":
+                r = np.exp(-p["kappa"])
+                mean = p["mu"]+(x-p["mu"])*r
+                sd = p["sigma"]*np.sqrt((1-r*r)/(2*p["kappa"]))
+            else:
+                mean = x+p["kappa"]*(p["mu"]-x)
+                sd = p["sigma"]
+            self.assertAlmostEqual(fitted["loglike"], norm.logpdf(y, mean, sd).sum())
+            np.testing.assert_allclose(fitted["errors"], (y-mean)/sd)
+            main.regroup(screen, screen["bins"]+3)
+            self.addCleanup(plt.close, screen["figure"])
+            self.assertEqual(main.fit_model(screen, spec, reviewed=True)["loglike"], fitted["loglike"])
+
+    def dashboard(self):
         from streamlit.testing.v1 import AppTest
-
-        def click(label):
-            next(b for b in app.button if b.label == label).click().run()
-            self.assertFalse(app.exception)
-
-        data = self.rates.to_csv(index_label="date").encode()
-        app = AppTest.from_file("app.py", default_timeout=30).run()
+        content = self.rates.to_csv(index_label="date").encode()
+        app = AppTest.from_file("app.py", default_timeout=60).run()
         app.radio(key="mode").set_value("Upload files").run()
-        app.file_uploader[0].upload("rates.csv", data, "text/csv").run()
-        app.file_uploader[1].upload("sessions.csv", data, "text/csv").run()
+        app.file_uploader[0].upload("rates.csv", content, "text/csv").run()
+        app.file_uploader[1].upload("sessions.csv", content, "text/csv").run()
         for box in app.selectbox:
             if box.label in ("X unit", "Y unit"):
                 box.select("percent")
+        return app
+
+    def click(self, app, label):
+        button = next(b for b in app.button if b.label == label)
+        self.assertFalse(button.disabled)
+        button.click().run()
+        self.assertFalse(app.exception)
+
+    def test_dashboard_stopping_decisions(self):
+        with patch("streamlit.pyplot"), patch("main.fit") as estimate:
+            for decision in ("Reject", "Review", "Diagnostic error"):
+                app = self.dashboard()
+                if decision == "Review":
+                    next(b for b in app.checkbox if b.label.startswith("I chose")).check()
+                if decision == "Reject":
+                    raw = danish_data.load_pandas().data[["ibo", "ide"]].to_csv(index_label="date").encode()
+                    app.file_uploader[0].clear().upload("rates.csv", raw, "text/csv")
+                    app.file_uploader[1].clear().upload("sessions.csv", raw, "text/csv").run()
+                with patch("main.diagnose", side_effect=ValueError("Unavailable")):
+                    self.click(app, "Run diagnostics")
+                screen = app.session_state["screen"]
+                if decision == "Diagnostic error":
+                    self.assertIn("diagnostic_error", screen)
+                else:
+                    self.assertEqual(screen["decision"], decision)
+                self.assertNotIn("Drift function", [b.label for b in app.selectbox])
+            estimate.assert_not_called()
+
+    def test_dashboard_inputs_and_failed_refit(self):
+        app = self.dashboard()
         state = app.session_state
-        with patch("streamlit.pyplot"):
+
+        def click(label):
+            self.click(app, label)
+
+        def set_initial(**values):
+            for name, value in values.items():
+                app.number_input(key="draft:initial:"+name).set_value(value)
+            app.run()
+            return state["preview"]["curve"]
+
+        def estimate():
+            app.checkbox(key="equilibrium_review").check().run()
+            click("Fit model")
+
+        with patch("streamlit.pyplot"), patch("main.fit", wraps=fit) as fit_calls, patch("main.simulate") as simulation:
             click("Run diagnostics")
             self.assertEqual(state["screen"]["decision"], "Proceed")
+            original = state["screen"]["empirical"].copy()
+            for key in ("draft:drift", "draft:diffusion"):
+                self.assertIsNone(app.selectbox(key=key).value)
+            app.selectbox(key="draft:drift").select("Linear").run()
+            _, grid, f, g = set_initial(kappa=.5, mu=200.)
+            self.assertIsNone(g)
+            np.testing.assert_allclose(f, .5*(200-grid))
+            np.testing.assert_allclose(set_initial(mu=250.)[2], .5*(250-grid))
+            np.testing.assert_allclose(set_initial(kappa=.6)[2], .6*(250-grid))
+            app.selectbox(key="draft:diffusion").select("Constant").run()
+            first = set_initial(sigma=500.)
+            second = set_initial(sigma=550.)
+            np.testing.assert_array_equal(first[2], second[2])
+            np.testing.assert_allclose(second[3], 550.)
+            pd.testing.assert_frame_equal(original, state["screen"]["empirical"])
+            click("Suggest initial values")
+            fit_calls.assert_not_called()
+            simulation.assert_not_called()
+            estimate()
+            app.run()
+            fit_calls.assert_called_once()
+            self.assertNotIn("output", state)
+            self.assertEqual(len(state["history"]), 1)
+            saved = state["history"][1]["params"].copy()
+            self.assertEqual(len(saved), 3)
+            self.assertEqual(state["fitted"]["method"], models.MLE)
+            click("Accept fit")
+            click("Run analysis")
+            self.assertEqual(state["output"]["fit_id"], 1)
+            click("Edit a copy")
+            self.assertNotIn("output", state)
+            app.selectbox(key="draft:diffusion").select("Quadratic variance").run()
+            set_initial(sigma0=320., q=.2, m=100.)
+            estimate()
+            self.assertEqual(len(state["history"][2]["params"]), 5)
+            self.assertEqual(state["fitted"]["method"], models.PMLE)
+            app.multiselect(key="compare_ids").set_value([1, 2]).run()
+            self.assertEqual(len(state["history"]), 2)
+            self.assertNotIn("winner", str(app.markdown).lower())
+            click("Modify model")
+            app.selectbox(key="draft:diffusion").select("Custom").run()
+            app.text_input(key="draft:diffusion_formula").set_value(models.EXAMPLE).run()
+            set_initial(sigma0=320., q=.2)
+            self.assertEqual(len(state["draft"].names), 4)
+            estimate()
+            app.checkbox(key="risk_review").check().run()
+            click("Accept fit")
+            self.assertNotIn("output", state)
+            next(n for n in app.number_input if n.label == "Euler substeps").set_value(16).run()
+            click("Run analysis")
+            self.assertIsNotNone(state["output"]["accuracy"])
+            app.text_input(key="draft:diffusion_formula").set_value(models.EXAMPLE.replace("q *", "2*q *")).run()
+            self.assertNotIn("fitted", state)
+            self.assertNotIn("output", state)
+            app.text_input(key="draft:diffusion_formula").set_value("x.real").run()
+            self.assertTrue(app.error)
             self.assertNotIn("Fit model", [b.label for b in app.button])
-            spec = main.SDE(lambda x, p: p["b"], lambda x, p: 500., {"b": 0.})
-            with patch("main.build_model", return_value=spec):
-                app.run()
-                self.assertNotIn("Fit model", [b.label for b in app.button])
-                app.checkbox(key="equilibrium_review").check().run()
-                click("Fit model")
-                click("Accept fit")
-                click("Run analysis")
-                self.assertIn("output", state)
-                with patch("main.fit", side_effect=ValueError("Invalid coefficients")):
-                    click("Fit model")
-                self.assertTrue(app.error)
-                self.assertNotIn("fitted", state)
-                self.assertNotIn("output", state)
-                self.assertNotIn("Run analysis", [b.label for b in app.button])
+            app.selectbox(key="history_id").select(1).run()
+            click("Edit a copy")
+            with patch("main.fit", side_effect=ValueError("Invalid coefficients")):
+                estimate()
+            self.assertTrue(app.error)
+            self.assertEqual(len(state["history"]), 3)
+            self.assertNotIn("fitted", state)
+            click("Restore fit")
+            self.assertFalse(state["fitted"]["accepted"])
+            click("Accept fit")
+            click("Run analysis")
+            app.selectbox(key="history_id").select(2).run()
+            click("View")
+            self.assertEqual(state["output"]["fit_id"], 1)
+            with patch("main.screen_pair") as screen:
+                next(n for n in app.number_input if n.label == "Chart lags").set_value(10).run()
+                self.assertTrue(state["fitted"]["accepted"])
+                next(n for n in app.number_input if n.label.startswith("Number of intervals")).set_value(9).run()
+                screen.assert_not_called()
+            self.assertEqual(len(state["fitted"]["table"]), 9)
+            self.assertFalse(state["fitted"]["accepted"])
+            self.assertNotIn("output", state)
+            self.assertEqual(state["history"][1]["params"], saved)
+            self.assertEqual(fit_calls.call_count, 3)
+            click("Accept fit")
+            app.selectbox(key="history_id").select(1).run()
+            click("Delete")
+            self.assertNotIn("fitted", state)
+            self.assertNotIn(1, state["history"])
+            click("Restore fit")
+            click("Return to diagnostics")
+            self.assertEqual(len(state["history"]), 2)
+            self.assertNotIn("fitted", state)
             replacement = self.rates.iloc[1:].to_csv(index_label="date").encode()
             app.file_uploader[0].clear().upload("rates.csv", replacement, "text/csv").run()
             self.assertFalse(app.exception)
             self.assertNotIn("screen", state)
+            self.assertNotIn("history", state)
 
 
 class StatisticalChecks(unittest.TestCase):

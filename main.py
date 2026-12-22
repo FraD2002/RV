@@ -1,24 +1,19 @@
 """Chapter 2 workflow shared by the command line and the dashboard."""
 
 import argparse
+from copy import deepcopy
+from dataclasses import replace
+from uuid import uuid4
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
 from data import check_grid, date_checks, load_pair, read_calendar
-from mean_reversion import SDE, bootstrap, diagnose, fit, forecasts, passage, simulate
+import models
+from mean_reversion import SDE, bootstrap, diagnose, fit, forecasts, passage, refinement, simulate, validation
 from spread import analyze_pair, analyze_series, construct_spread, plot_spread, test_tables
 from strategy import compare_rules, horizon_risk
-
-
-def build_model(dt) -> SDE | None:
-    """Analyst specification. Replace None with one SDE after reviewing diagnostics.
-
-    Supply drift(x, params), diffusion(x, params), initial params, dt and a description.
-    Include bounds and an exact transition(x, h, params) when available.
-    """
-    return None
 
 
 def run_diagnostics(source, x, y, unit="bp", sessions=None, *, start=None, end=None,
@@ -41,13 +36,8 @@ def screen_pair(pair, report, *, beta=1., bins=12, dt=1., regression=("c", "c"),
     else:
         screen = construct_spread(pair, beta, regression, level, breaks, check_spread_break,
                                   sensitivity=sensitivity, prespecified=prespecified)
-    screen.update(pair=pair, report=report, bins=bins, dt=dt, empirical=None, figure=None,
-                  calendar=calendar, level=level)
-    if screen["decision"] == "Proceed":
-        try:
-            screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=dt)
-        except (ValueError, TypeError, ArithmeticError, RuntimeError, IndexError) as exc:
-            screen["diagnostic_error"] = str(exc)
+    screen.update(pair=pair, report=report, dt=dt, calendar=calendar, level=level, sample=uuid4().hex)
+    regroup(screen, bins)
     return screen
 
 
@@ -73,25 +63,156 @@ def screening_charts(screen, window=126, lags=30):
     return charts, errors
 
 
-def fit_model(screen, model):
-    """A completed fit still needs analyst approval."""
-    if not screen or screen["decision"] != "Proceed" or screen["empirical"] is None:
+def regroup(screen, bins):
+    """Changing interval boundaries affects the displays and review, never the likelihood."""
+    screen.update(bins=bins, empirical=None, figure=None, approval=None)
+    screen.pop("diagnostic_error", None)
+    if screen["decision"] == "Proceed":
+        try:
+            screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=screen["dt"])
+        except (ValueError, TypeError, ArithmeticError, RuntimeError, IndexError) as exc:
+            screen["diagnostic_error"] = str(exc)
+
+
+def require_diagnostics(screen, dt):
+    if (not screen or screen["decision"] != "Proceed" or screen["empirical"] is None
+            or screen.get("report", {}).get("issues")):
         raise ValueError("Complete the spread screen and diagnostics before fitting.")
-    if not isinstance(model, SDE) or model.dt != screen["dt"]:
-        raise ValueError("Supply an SDE with the same time step as the diagnostics.")
+    if dt != screen["dt"]:
+        raise ValueError("Use the same time step as the diagnostics.")
+    check_grid(screen["spread"])
+
+
+def preview(screen, spec):
+    """Return each valid initial curve even when the other side is incomplete."""
+    require_diagnostics(screen, spec.dt)
     spread = screen["spread"]
-    fitted = fit(spread, model)
-    fitted.coefficients(spread.to_numpy())
-    table, figure = diagnose(spread, screen["bins"], dt=screen["dt"], model=fitted)
-    method = "Exact conditional MLE" if fitted.transition is not None else "Short-step Gaussian PMLE"
-    return dict(model=fitted, method=method, spread=spread, table=table, figure=figure, accepted=False)
+    grid, wider = models.grids(spread, spec.space)
+    curves, errors = [], []
+    for kind, selection in zip(("Drift", "Diffusion"), spec.forms):
+        curve = None
+        if selection:
+            try:
+                function = spec.component(kind)
+                params, _ = spec.parameters(function.names)
+                models.coefficient(function, spread.to_numpy(), params, kind)
+                curve = models.coefficient(function, grid, params, kind)
+                models.coefficient(function, wider, params, kind)
+            except (ValueError, ArithmeticError) as exc:
+                errors.append(f"{kind} · {exc}")
+        curves.append(curve)
+    checks = None
+    if all(spec.forms) and not errors:
+        model = models.build_model(spec)
+        checks = models.assess(model, spread)
+        curves = model.coefficients(grid)
+    return dict(curve=("Initial", grid, *curves), errors=errors, checks=checks)
+
+
+def _identity(fitted):
+    model, screen = fitted["model"], fitted["screen"]
+    return (fitted["id"], repr(fitted["spec"]), model.drift, model.diffusion, model.transition, model.dt, model.domain,
+            model.forms, tuple(model.params.items()), tuple((model.bounds or {}).items()),
+            screen["beta"], screen["bins"], screen["dt"], fitted["spread"].name,
+            screen["sample"], fitted["spread"].to_numpy().tobytes())
+
+
+def _review(screen, model, fit_id, spec, loglike, warnings):
+    spread = screen["spread"]
+    checks = models.assess(model, spread)
+    checks["warnings"].extend(warnings)
+    table, errors = validation(spread, model, screen["empirical"])
+    method = models.MLE if model.transition is not None else models.PMLE
+    fitted = dict(id=fit_id, screen=screen, model=model, spec=spec, spread=spread.copy(), method=method,
+                  loglike=loglike, checks=checks, table=table, errors=errors, accepted=False,
+                  warnings=warnings)
+    fitted["identity"] = _identity(fitted)
+    return fitted
+
+
+def fit_model(screen, model, *, reviewed=False, fit_id=None):
+    """Estimate once after stability review. Keep trusted Python SDEs usable directly."""
+    if not isinstance(model, (models.Specification, SDE)):
+        raise ValueError("Supply a model specification or an SDE.")
+    require_diagnostics(screen, model.dt)
+    screen["approval"] = None
+    if not reviewed:
+        raise ValueError("Resolve data and equilibrium stability concerns before estimating.")
+    spec = deepcopy(model) if isinstance(model, models.Specification) else None
+    initial = models.build_model(spec) if spec is not None else deepcopy(model)
+    spread = screen["spread"]
+    models.assess(initial, spread)
+    fitted = fit(spread, initial)
+    values = spread.to_numpy()
+    loglike = float(np.sum(fitted.conditional(values[:-1]).logpdf(values[1:])))
+    if not np.isfinite(loglike):
+        raise ValueError("Nonfinite fitted likelihood. Check the equation and bounds.")
+    return _review(screen, fitted, fit_id, spec, loglike, models.estimation_warnings(fitted, spread))
+
+
+def save_fit(fitted, label=""):
+    """History stores definitions and numerical results, never widgets, charts or paths."""
+    errors = fitted["errors"]
+    return deepcopy(dict(id=fitted["id"], label=label, spec=fitted["spec"], method=fitted["method"],
+                         params=fitted["model"].params, loglike=fitted["loglike"],
+                         mean=errors.mean(), sd=errors.std(), checks=fitted["checks"],
+                         warnings=fitted["warnings"], sample=fitted["screen"]["sample"]))
+
+
+def stored_model(screen, record):
+    require_diagnostics(screen, record["spec"].dt)
+    if screen["sample"] != record["sample"]:
+        raise ValueError("This fit belongs to another analysis.")
+    return replace(models.build_model(record["spec"]), params=record["params"].copy())
+
+
+def restore_fit(screen, record):
+    model = stored_model(screen, record)
+    screen["approval"] = None
+    return _review(screen, model, record["id"], deepcopy(record["spec"]), record["loglike"], record["warnings"])
+
+
+def _check_fit(fitted):
+    screen, model = fitted["screen"], fitted["model"]
+    require_diagnostics(screen, model.dt)
+    if (fitted["identity"] != _identity(fitted) or not fitted["spread"].equals(screen["spread"])
+            or fitted["spread"].attrs != screen["spread"].attrs):
+        raise ValueError("The sample, intervals or fit changed. Review the current fit again.")
+    checks = models.assess(model, fitted["spread"])
+    if checks["blocks"]:
+        raise ValueError(" ".join(checks["blocks"]))
+
+
+def accept_fit(fitted, *, reviewed=False):
+    """Only one reviewed fit per analysis can authorize conditional calculations."""
+    _check_fit(fitted)
+    if fitted["checks"]["warnings"] and not reviewed:
+        raise ValueError("Review the unresolved mathematical and numerical warnings before acceptance.")
+    fitted["screen"]["approval"] = fitted["identity"]
+    fitted["accepted"] = True
 
 
 def run_analysis(fitted, analysis, *, horizons=None, steps=None, level=None, **options):
-    """Set fitted['accepted'] to True only after reviewing this fit's overlays."""
-    if not fitted or not fitted.get("accepted"):
+    if (not fitted or not fitted.get("accepted")
+            or fitted["screen"].get("approval") != fitted["identity"]):
         raise ValueError("Review and accept the current fit before running an analysis.")
+    _check_fit(fitted)
     model, spread = fitted["model"], fitted["spread"]
+    accuracy = None
+    if model.transition is None:
+        n = len(spread)-1 if analysis == "bootstrap" else max(horizons) if horizons is not None else steps
+        start = spread.iloc[0] if analysis == "bootstrap" else spread.iloc[-1]
+        substeps = options.get("substeps", 1)
+        if options.get("seed") is None:
+            options["seed"] = 42
+        accuracy = refinement(model, start, n, options.get("count", 200 if analysis == "bootstrap" else 10000),
+                              options["seed"], substeps)
+        options["substeps"] = 2*substeps
+    output = _calculate(model, spread, analysis, horizons, steps, level, options)
+    return dict(output, accuracy=accuracy, fit_id=fitted["id"])
+
+
+def _calculate(model, spread, analysis, horizons, steps, level, options):
     start = spread.iloc[-1]
     if analysis == "bootstrap":
         table, failed = bootstrap(spread, model, **options)
@@ -209,7 +330,7 @@ def main(argv=None):
                         help="Confirm one step per date with both values, even when calendar gaps vary")
     parser.add_argument("--sensitivity", action="store_true",
                         help="Also report KPSS with the legacy bandwidth when both tests reject")
-    parser.add_argument("--bins", type=int, default=12, help="Number of intervals for the initial spread level")
+    parser.add_argument("--bins", type=int, default=12, help="Number of intervals for the starting spread")
     parser.add_argument("--dt", type=float, default=1., help="Time per observation for the SDE only (default 1)")
     parser.add_argument("--calendar", help="Optional CSV listing expected observation dates in order. Default is every weekday.")
     args = parser.parse_args(argv)
