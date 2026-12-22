@@ -209,9 +209,9 @@ class WorkflowChecks(unittest.TestCase):
         data = danish_data.load_pandas().data
         quarterly = data.index
         screen = main.run_diagnostics(data, "ibo", "ide", "decimal", quarterly)
-        # A prespecified spread has its own evidence even when its components are unresolved.
-        self.assertEqual(screen["decision"], "Reject")
-        self.assertEqual(list(screen["tests"].test), ["ADF", "KPSS"])
+        self.assertEqual(screen["decision"], "Review")
+        self.assertIsNone(screen["spread"])
+        self.assertTrue(screen["tests"].empty)
         charts, errors = main.screening_charts(screen)
         self.assertFalse(errors)
         for key in ("X", "Y", "pair"):
@@ -305,13 +305,16 @@ class WorkflowChecks(unittest.TestCase):
             for decision in ("Reject", "Review", "Diagnostic error"):
                 app = self.dashboard()
                 if decision == "Review":
-                    next(b for b in app.checkbox if b.label.startswith("I chose")).check()
-                if decision == "Reject":
                     raw = danish_data.load_pandas().data[["ibo", "ide"]].to_csv(index_label="date").encode()
                     app.file_uploader[0].clear().upload("rates.csv", raw, "text/csv")
                     app.file_uploader[1].clear().upload("sessions.csv", raw, "text/csv").run()
-                with patch("main.buckets", side_effect=ValueError("Unavailable")):
-                    self.click(app, "Run diagnostics")
+                if decision == "Reject":
+                    with patch("spread.classify", side_effect=["I(0)", "Unit root", "I(0)"]):
+                        self.click(app, "Run diagnostics")
+                else:
+                    with patch("main.buckets", side_effect=ValueError("Unavailable")):
+                        self.click(app, "Run diagnostics")
+                self.assertNotIn("Inspect model", [b.label for b in app.button])
                 screen = app.session_state["screen"]
                 if decision == "Diagnostic error":
                     self.assertIn("diagnostic_error", screen)
@@ -319,6 +322,33 @@ class WorkflowChecks(unittest.TestCase):
                     self.assertEqual(screen["decision"], decision)
                 self.assertNotIn("Drift function", [b.label for b in app.selectbox])
             estimate.assert_not_called()
+
+    def test_prespecified_inputs_and_details(self):
+        with patch("streamlit.pyplot"), patch("spread.stationarity_tests", wraps=spread.stationarity_tests) as tests:
+            app = self.dashboard()
+            state = app.session_state
+            app.run()
+            tests.assert_not_called()
+            self.assertNotIn("Estimate β", [c.label for c in app.checkbox])
+            self.assertNotIn("screen", state)
+            app.checkbox(key="comparable").uncheck().run()
+            app.number_input(key="beta").set_value(.9).run()
+            self.assertNotIn("Run diagnostics", [b.label for b in app.button])
+            app.text_input(key="basis").set_value("Relative contract size").run()
+            app.checkbox(key="after").check().run()
+            self.click(app, "Run diagnostics")
+            screen = state["screen"]
+            self.assertEqual(screen["decision"], "Review")
+            self.assertIn("exploratory", screen["reason"])
+            self.assertIsNone(screen["empirical"])
+            self.assertEqual(tests.call_count, 3)
+            app.toggle(key="details").set_value(True).run()
+            app.checkbox(key="acf_X").check().run()
+            app.toggle(key="details").set_value(False).run()
+            self.assertEqual(tests.call_count, 3)
+            self.click(app, "Edit inputs")
+            app.number_input(key="beta").set_value(.8).run()
+            self.assertNotIn("screen", state)
 
     def test_preview_parses_each_component_once(self):
         screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index, plot=False)
@@ -344,6 +374,8 @@ class WorkflowChecks(unittest.TestCase):
                 patch("mean_reversion.diagnostic_figure") as empirical:
             self.click(app, "Run diagnostics")
             self.assertEqual(state["screen"]["decision"], "Proceed")
+            self.assertEqual(draw.call_count, 1)
+            draw.reset_mock()
             chart.assert_called_once()
             self.assertTrue(any("chart error" in w.value for w in app.warning))
             series.assert_not_called()
@@ -395,6 +427,13 @@ class WorkflowChecks(unittest.TestCase):
             click("Run diagnostics")
             self.assertEqual(state["screen"]["decision"], "Proceed")
             self.assertEqual(len(state["screen"]["pair"]), 203)
+            self.assertEqual(state["screen"]["orders"], {"infl": "I(0)", "realint": "I(0)"})
+            self.assertEqual(state["screen"]["beta"], 1.)
+            self.assertEqual(state["screen"]["method"], "fixed")
+            summary = app.dataframe[0].value
+            self.assertEqual(list(summary.columns), ["Series", "ADF level p", "KPSS level p", "ADF Δ p", "KPSS Δ p", "Order"])
+            self.assertTrue(summary["ADF Δ p"].eq("—").all())
+            self.assertEqual(summary.loc[1, "KPSS level p"], "p > 0.10")
             self.assertNotIn("draft:drift", state)
             click("Inspect model")
             original = state["screen"]["empirical"].copy()
@@ -493,6 +532,7 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual(state["outputs"]["forecast"]["fit_id"], 1)
             with patch("main.screen_pair") as screen:
                 click("Return to diagnostics")
+                app.toggle(key="details").set_value(True).run()
                 next(b for b in app.selectbox if b.label == "More evidence").select("X").run()
                 app.checkbox(key="acf_X").check().run()
                 next(n for n in app.number_input if n.label == "Lags").set_value(10).run()
@@ -557,6 +597,19 @@ class StatisticalChecks(unittest.TestCase):
         self.assertEqual(result["status"], "Conflicting")
         self.assertEqual(result["order"], "Review")
 
+    def test_matched_terms_and_automatic_lags(self):
+        with patch("spread.adfuller", wraps=spread.adfuller) as adf, patch("spread.kpss", wraps=spread.kpss) as kp, \
+                patch("spread.classify", side_effect=["Unit root", "Conflicting"]):
+            evidence = spread.stationarity_tests(self.pair.ibo, "ct", sensitivity=True)
+        self.assertEqual([(c.kwargs["regression"], c.kwargs["autolag"]) for c in adf.call_args_list],
+                         [("ct", "AIC"), ("c", "AIC")])
+        self.assertEqual([(c.kwargs["regression"], c.kwargs["nlags"]) for c in kp.call_args_list],
+                         [("ct", "auto"), ("c", "auto"), ("c", "legacy")])
+        rows = evidence["tests"]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(spread.series_table({"ibo": evidence}).iloc[0]["KPSS Δ p"], spread.format_p(rows.iloc[3]))
+        self.assertEqual(list(spread.spread_table(rows.iloc[2:])["Test"]), ["ADF", "KPSS"])
+
     def test_lags_bounds_and_break(self):
         s = self.pair.ibo
         result = spread.stationarity_tests(s, check_break=True)
@@ -572,6 +625,10 @@ class StatisticalChecks(unittest.TestCase):
         self.assertIn("break", tests.iloc[-1].H1)
         self.assertIn("candidate", result["reason"])
         self.assertEqual(spread.format_p({"p_value": 0.}), "p < 0.001")
+        for p, reject in [(.04999, True), (.05001, False)]:
+            row = spread._test("ADF", "X", "c", -2.86, p, 0, 55, {"5%": -2.86}, .05)
+            self.assertEqual(spread.format_p(row), "p = 0.0500")
+            self.assertEqual(row["reject"], reject)
         for stat, p, expected, reject in [(1., .01, "p < 0.01", True), (.1, .10, "p > 0.10", False)]:
             row = spread._test("KPSS", "X", "c", stat, p, 2, 55, {"1%": .739, "10%": .347}, p)
             self.assertEqual(spread.format_p(row), expected)
@@ -588,46 +645,119 @@ class StatisticalChecks(unittest.TestCase):
         self.assertIn("Undefined bandwidth", result["tests"].iloc[1].error)
 
     def test_weight_decisions(self):
-        for first, second in [("Review", "I(0)"), ("I(0)", "I(1)")]:
-            evidence = [dict(order=order, status=order) for order in (first, second)]
-            with patch("spread.stationarity_tests", side_effect=evidence), patch("spread._weight") as weight:
-                result = spread.construct_spread(self.pair, None)
-                weight.assert_not_called()
-                self.assertIsNone(result["spread"])
-            positive = dict(status="I(0)", tests=pd.DataFrame(), residuals={})
-            with patch("spread.stationarity_tests", side_effect=[*evidence, positive]):
-                result = spread.construct_spread(self.pair, 1.)
-            self.assertIsNotNone(result["spread"])
-            self.assertEqual(result["decision"], "Proceed" if first == "Review" else "Reject")
+        for first, second, decision in (("Review", "I(0)", "Review"), ("I(1)", "Review", "Review"),
+                                        ("I(0)", "I(1)", "Reject"), ("I(1)", "I(0)", "Reject")):
+            for beta in (None, 1.):
+                evidence = [dict(order=order, status=order) for order in (first, second)]
+                with self.subTest(first=first, second=second, beta=beta), \
+                        patch("spread.stationarity_tests", side_effect=evidence) as tests, \
+                        patch("spread._weight") as weight, patch("spread.validate_spread") as validate, \
+                        patch("spread.curve") as build:
+                    result = spread.construct_spread(self.pair, beta)
+                    self.assertEqual(tests.call_count, 2)
+                    self.assertEqual(result["decision"], decision)
+                    self.assertIsNone(result["spread"])
+                    self.assertTrue(result["tests"].empty)
+                    weight.assert_not_called()
+                    validate.assert_not_called()
+                    build.assert_not_called()
         for concern in ({"check_spread_break": True}, {"prespecified": False}, {"breaks": ("ibo",)}):
             with patch("spread._unit_tests", return_value=([], "I(0)", None)):
                 result = spread.construct_spread(self.pair, 1., **concern)
             self.assertEqual(result["decision"], "Review")
 
+    def test_trend_and_unavailable_tests_block_combinations(self):
+        with patch("spread._unit_tests", side_effect=[([], "Trend allowed", None), ([], "I(0)", None)]) as tests:
+            result = spread.construct_spread(self.pair, 1., ("ct", "c"))
+        self.assertEqual(tests.call_count, 2)
+        self.assertEqual(result["decision"], "Review")
+        self.assertIsNone(result["spread"])
+        self.assertIn("ibo", result["reason"])
+        summary = spread.series_table(result["diagnostics"])
+        self.assertEqual(summary.iloc[0]["Order"], "Stationarity plausible around a trend")
+        with patch("spread.kpss", side_effect=ValueError("Undefined bandwidth")):
+            result = spread.construct_spread(self.pair)
+        self.assertIsNone(result["spread"])
+        self.assertIn("Undefined bandwidth", result["reason"])
+        summary = spread.series_table(result["diagnostics"])
+        self.assertTrue(summary["KPSS level p"].eq("Unavailable").all())
+        self.assertTrue(summary["KPSS Δ p"].eq("—").all())
+
     def test_weights_and_stability(self):
         pair = self.pair
         changes = pair.diff().dropna()
         expected = changes.ibo.cov(changes.ide) / changes.ide.var()
-        with patch("spread._unit_tests", return_value=([], "I(0)", None)):
-            result = spread.construct_spread(pair, None)
-        self.assertEqual(result["method"], "minimum variance")
-        self.assertAlmostEqual(result["beta"], expected)
-        parts = result["stability"]
-        self.assertTrue(parts.beta.eq(expected).all())
-        self.assertAlmostEqual(parts.iloc[1]["mean"], result["spread"].iloc[:len(pair)//2].mean())
-        self.assertIn("comparison_beta", parts)
-        with patch("spread.stationarity_tests", return_value=dict(order="I(1)", status="Unit root")):
-            with patch("spread.adfuller", side_effect=AssertionError("Ordinary residual ADF")):
-                result = spread.construct_spread(pair, None)
+        self.assertAlmostEqual(spread.minimum_variance_weight(pair), expected)
+        with self.assertRaises(ValueError):
+            spread.minimum_variance_weight(pair.assign(ide=0.))
+        with patch("spread._unit_tests", return_value=([], "I(0)", None)), \
+                patch("spread._weight") as weight, patch("spread.coint") as coint:
+            for override in (None, .8):
+                result = spread.construct_spread(pair, override)
+                self.assertEqual(result["method"], "fixed")
+                self.assertEqual(result["beta"], 1. if override is None else override)
+                self.assertEqual(result["decision"], "Proceed")
+                parts = result["stability"]
+                self.assertTrue(parts.beta.eq(result["beta"]).all())
+                self.assertAlmostEqual(parts.iloc[1]["mean"], result["spread"].iloc[:len(pair)//2].mean())
+            weight.assert_not_called()
+            coint.assert_not_called()
+            for beta in (0., np.inf, np.nan):
+                self.assertEqual(spread.construct_spread(pair, beta)["decision"], "Reject")
+            for beta in (None, 1.):
+                self.assertEqual(spread.construct_spread(pair, beta, comparable=False)["decision"], "Review")
+            justified = spread.construct_spread(pair, .8, comparable=False, justification="Contract conversion")
+            self.assertEqual(justified["decision"], "Proceed")
+            self.assertEqual(spread.construct_spread(pair.assign(ide=pair.ibo))["decision"], "Reject")
+
+    def test_fixed_weight_uses_one_level_test_even_for_two_i1_series(self):
+        for status, expected in (("I(0)", "Proceed"), ("Unit root", "Reject"),
+                                 ("Conflicting", "Review"), ("Inconclusive", "Review")):
+            steps = [([], "Unit root", None), ([], "I(0)", None)]*2 + [([], status, None)]
+            with patch("spread._unit_tests", side_effect=steps) as tests, patch("spread.coint") as coint, \
+                    patch("spread._weight") as weight:
+                result = spread.construct_spread(self.pair, .75)
+                self.assertEqual(result["decision"], expected)
+                self.assertEqual(tests.call_count, 5)
+                self.assertEqual(tests.call_args.args[1], "c")
+                np.testing.assert_allclose(tests.call_args.args[0], self.pair.ibo-.75*self.pair.ide)
+                coint.assert_not_called()
+                weight.assert_not_called()
+
+    def test_estimated_weight_uses_only_engle_granger(self):
+        pair = self.pair
+        evidence = dict(order="I(1)", status="Unit root")
+        with patch("spread.stationarity_tests", return_value=evidence) as tests, \
+                patch("spread._weight", wraps=spread._weight) as weight, \
+                patch("spread.coint", wraps=spread.coint) as coint, \
+                patch("spread.adfuller", side_effect=AssertionError("Ordinary residual ADF")), \
+                patch("spread.kpss", side_effect=AssertionError("Residual KPSS")):
+            result = spread.construct_spread(pair)
+            self.assertEqual(tests.call_count, 2)
+            weight.assert_called_once()
+            coint.assert_called_once()
+            self.assertEqual(coint.call_args.kwargs, {"trend": "c", "autolag": "aic"})
+            self.assertEqual([s.name for s in coint.call_args.args], ["ibo", "ide"])
         stat, p, critical = spread.coint(pair.ibo, pair.ide, trend="c", autolag="aic")
+        self.assertAlmostEqual(result["cointegration"]["statistic"], stat)
         self.assertAlmostEqual(result["cointegration"]["p_value"], p)
         self.assertAlmostEqual(result["cointegration"]["5%"], critical[1])
         self.assertAlmostEqual(result["spread"].mean(), result["alpha"])
+        self.assertTrue(result["stability"].beta.eq(result["beta"]).all())
         self.assertEqual(result["decision"], "Proceed" if p < .05 else "Reject")
         self.assertEqual(list(result["tests"].test), ["Engle-Granger"])
-        with self.assertRaises(ValueError):
-            spread._weight(pair.assign(ide=0.), "minimum variance")
-        self.assertNotEqual(spread.construct_spread(pair.assign(ide=pair.ibo))["decision"], "Proceed")
+        with patch("spread.stationarity_tests", return_value=evidence), \
+                patch("spread.coint", side_effect=ValueError("Invalid regression")):
+            failed = spread.construct_spread(pair)
+            self.assertEqual(failed["decision"], "Review")
+            self.assertIn("Invalid regression", failed["reason"])
+            self.assertEqual(spread.spread_table(failed["tests"]).iloc[0]["p-value"], "Unavailable")
+        with patch("spread.stationarity_tests", return_value=evidence), \
+                patch("spread.coint", return_value=(-2.8429, .1524, critical)):
+            self.assertEqual(spread.construct_spread(pair)["decision"], "Reject")
+            self.assertEqual(spread.construct_spread(pair.assign(ide=pair.ibo))["decision"], "Reject")
+            with patch("spread._weight", return_value=(3., 0.)):
+                self.assertEqual(spread.construct_spread(pair)["decision"], "Reject")
 
     def test_weekend_and_missing_weekday(self):
         # A small calendar fixture with one absent Tuesday.
@@ -662,7 +792,8 @@ class StatisticalChecks(unittest.TestCase):
             np.testing.assert_allclose(fig.axes[2].lines[0].get_ydata(), expected)
             pacf.assert_not_called()
             qq.assert_not_called()
-        screen = spread.construct_spread(self.pair)
+        with patch("spread._unit_tests", return_value=([], "I(0)", None)):
+            screen = spread.construct_spread(self.pair)
         decision = screen["decision"]
         with patch("main.plot_spread", side_effect=ValueError("Chart failed")):
             charts, errors = main.screening_charts(dict(screen, pair=self.pair))
@@ -670,7 +801,7 @@ class StatisticalChecks(unittest.TestCase):
             self.addCleanup(plt.close, charts[name])
         self.assertIn("spread", errors)
         self.assertEqual(screen["decision"], decision)
-        self.assertFalse(screen["tests"].empty)
+        self.assertIsNotNone(screen["spread"])
 
 
 class ImportChecks(unittest.TestCase):

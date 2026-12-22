@@ -65,6 +65,12 @@ def _test(name, sample, spec, stat, p, lags, n, critical, level):
     return row
 
 
+def _unavailable(test, sample, spec, error):
+    null, alternative = _hypotheses(test, spec)
+    return dict(test=test, sample=sample, spec=spec, H0=null, H1=alternative,
+                statistic=np.nan, p_value=np.nan, reject=None, error=str(error))
+
+
 def _evaluate(s, test, spec, level, *, bandwidth="auto"):
     """Keep failures local to one test. Only a fitted ADF regression supplies residuals."""
     residuals = None
@@ -91,9 +97,7 @@ def _evaluate(s, test, spec, level, *, bandwidth="auto"):
             row = _test(test, s.name, spec, stat, p, lags, len(s)-lags-1, critical, level)
             row["break_date"] = s.index[pos]
     except TEST_ERRORS as exc:
-        null, alternative = _hypotheses(test, spec)
-        row = dict(test=test, sample=s.name, spec=spec, H0=null, H1=alternative,
-                   statistic=np.nan, p_value=np.nan, reject=None, error=str(exc))
+        row = _unavailable(test, s.name, spec, exc)
     if test == "KPSS":
         row["bandwidth_rule"] = bandwidth
     return row, residuals
@@ -113,7 +117,7 @@ def _unit_tests(s, spec, level, sensitivity):
 INTERPRETATION = {
     "I(0)": "Evidence supports stationarity around a constant mean.",
     "Trend allowed": "Stationarity is plausible after allowing for a linear trend. "
-                     "These tests do not establish a nonzero slope.",
+                     "Neither a nonzero slope nor a constant equilibrium is established.",
     "Unit root": "The results are consistent with a unit root.",
     "Conflicting": "Both tests reject their nulls. Review the specification, serial dependence and possible breaks.",
     "Inconclusive": "Neither test rejects its null. Sample length and persistence may limit the evidence.",
@@ -145,12 +149,16 @@ def stationarity_tests(s, regression="c", level=.05, check_break=False, *, sensi
             order = "I(1)"
             reason += " The first differences support I(0), providing evidence for I(1) in levels."
         else:
-            reason += f" Tests on first differences leave the order unresolved. {INTERPRETATION[diff]}"
+            reason = ("Levels are consistent with a unit root. First differences leave the order unresolved. "
+                      + INTERPRETATION[diff])
     if check_break:
         test, _ = _evaluate(s, "Zivot-Andrews", regression, level)
         rows.append(dict(test, transformation="Level"))
         order = "Review"
         reason += " Investigate the suspected break. A candidate date alone cannot establish a break."
+    for row in rows:
+        if row.get("error") and row.get("bandwidth_rule") != "legacy":
+            reason += f" {row['transformation']} {row['test']} · {row['error']}"
     return dict(order=order, status=status, reason=reason, tests=pd.DataFrame(rows), residuals=residuals)
 
 
@@ -163,6 +171,29 @@ def format_p(row):
     if row.get("bound"):
         return f"p {row['bound']} {p:.2f}" if p < .999 else "p ≥ 0.999"
     return f"p = {p:.4f}"
+
+
+def series_table(diagnostics):
+    """Report the primary tests only. A dash means no test was needed."""
+    rows = []
+    for side, (name, evidence) in zip("XY", diagnostics.items()):
+        p = {(r["transformation"], r["test"]): format_p(r)
+             for r in evidence["tests"].to_dict("records") if r.get("bandwidth_rule") != "legacy"}
+        order = evidence["order"]
+        if evidence["status"] == "Trend allowed":
+            order = "Stationarity plausible around a trend"
+        rows.append({"Series": f"{side} · {name}", "ADF level p": p.get(("Level", "ADF"), "—"),
+                     "KPSS level p": p.get(("Level", "KPSS"), "—"),
+                     "ADF Δ p": p.get(("First difference", "ADF"), "—"),
+                     "KPSS Δ p": p.get(("First difference", "KPSS"), "—"), "Order": order})
+    return pd.DataFrame(rows)
+
+
+def spread_table(tests):
+    """Keep optional break and bandwidth investigations in Details."""
+    return pd.DataFrame([{"Test": r["test"], "Statistic": r["statistic"], "p-value": format_p(r)}
+                         for r in tests.to_dict("records")
+                         if r["test"] != "Zivot-Andrews" and r.get("bandwidth_rule") != "legacy"])
 
 
 def test_tables(tests):
@@ -193,7 +224,7 @@ def test_tables(tests):
 
 def curve(pair, beta=1.0):
     x, y = pair.columns
-    label = f"{x} - {y}" if beta == 1 else f"{x} - ({beta:g}) × {y}"
+    label = f"{x} - {y}" if beta == 1 else f"{x} - ({beta:.8g}) × {y}"
     spread = (pair[x] - beta * pair[y]).rename(label)
     spread.attrs.update(legs=(x, y), beta=beta)
     return spread
@@ -203,58 +234,38 @@ def _collinear(pair):
     return np.linalg.matrix_rank(np.column_stack((np.ones(len(pair)), pair))) < 3
 
 
-def _weight(pair, method):
+def minimum_variance_weight(pair):
+    """Optional hedge based on changes, separate from the order-based spread workflow."""
     x, y = pair.columns
-    if method == "minimum variance":
-        changes = pair.diff().iloc[1:]
-        variance = changes[y].var()
-        if not np.isfinite(variance) or variance <= 0:
-            raise ValueError(f"Changes in {y} need positive variance.")
-        return None, changes[x].cov(changes[y]) / variance
-    if pair[y].nunique() < 2:
-        raise ValueError(f"{y} needs positive variance for the regression.")
+    changes = pair.diff().dropna()
+    variance = changes[y].var()
+    if not np.isfinite(variance) or variance <= 0:
+        raise ValueError(f"Changes in {y} need positive variance.")
+    return changes[x].cov(changes[y]) / variance
+
+
+def _weight(pair):
+    """Estimate X on a constant and Y, preserving the selected orientation."""
+    x, y = pair.columns
     intercept, beta = OLS(pair[x], add_constant(pair[y])).fit().params
     if not np.isfinite([intercept, beta]).all():
         raise ValueError("The estimated intercept or weight is not finite.")
     return intercept, beta
 
 
-def _stability(pair, spread, beta, method):
-    """Only the comparison weights are re-estimated. All moments use the same spread."""
-    mid = len(pair)//2
-    rows = []
-    for period, part in [("Full sample", slice(None)), ("First half", slice(mid)), ("Second half", slice(mid, None))]:
-        sample = spread.iloc[part]
-        row = dict(period=period, n=len(sample), mean=sample.mean(), sd=sample.std(), beta=beta)
-        if method != "fixed" and period != "Full sample":
-            try:
-                row["comparison_beta"] = _weight(pair.iloc[part], method)[1]
-            except TEST_ERRORS:
-                row["comparison_beta"] = np.nan
-        rows.append(row)
-    return pd.DataFrame(rows).set_index("period")
-
-
-def _spread_decision(status, method):
-    if method == "minimum variance":
-        if status == "I(0)":
-            return "Proceed", ("Both series support I(0). The spread evidence is descriptive. "
-                               "Check joint stability before fitting.")
-        return "Review", "The descriptive spread checks need review. " + INTERPRETATION[status]
-    if status == "I(0)":
-        return "Proceed", "The spread tests support a constant mean. Review its stability before fitting."
-    if status == "Unit root":
-        return "Reject", "The spread shows insufficient evidence of stationarity around a constant mean. Stop before fitting a model."
-    return "Review", INTERPRETATION[status] + " Review the spread before fitting."
+def _stability(spread, beta):
+    mid = len(spread)//2
+    periods = {"Full sample": spread, "First half": spread.iloc[:mid], "Second half": spread.iloc[mid:]}
+    return pd.DataFrame([dict(period=name, n=len(s), mean=s.mean(), sd=s.std(), beta=beta)
+                         for name, s in periods.items()]).set_index("period")
 
 
 def validate_spread(pair, beta, method, level=.05, check_break=False, *, sensitivity=False):
-    """Use cointegration inference only for estimated weights on two I(1) series."""
+    """Test a fixed combination in levels or use cointegration inference for the fitted weight."""
     s = curve(pair, beta)
-    result = dict(spread=s, tests=pd.DataFrame(), residuals={}, decision="Review",
-                  stability=_stability(pair, s, beta, method))
     if not np.isfinite(s).all() or s.nunique() < 2:
-        return dict(result, reason="The spread needs finite values and nonzero variation.")
+        return dict(decision="Reject", reason="The spread needs finite values and nonzero variation.")
+    result = dict(spread=s, stability=_stability(s, beta), residuals={}, tests=pd.DataFrame())
     if method == "Engle-Granger":
         x, y = pair.columns
         try:
@@ -263,30 +274,41 @@ def validate_spread(pair, beta, method, level=.05, check_break=False, *, sensiti
                 stat, p, critical = coint(pair[x], pair[y], trend="c", autolag="aic")
             row = _test("Engle-Granger", f"{x}, {y}", "c", stat, p, None, len(pair),
                         dict(zip(["1%", "5%", "10%"], critical)), level)
-        except (CollinearityWarning, *TEST_ERRORS) as exc:
-            return dict(result, reason=f"Cointegration test unavailable. {exc}")
+        except CollinearityWarning:
+            return dict(result, decision="Reject", reason="Collinearity prevents reliable cointegration inference.")
+        except TEST_ERRORS as exc:
+            row = _unavailable("Engle-Granger", f"{x}, {y}", "c", exc)
         row["transformation"] = "Levels"
         result.update(cointegration=row, tests=pd.DataFrame([row]))
-        if row["reject"]:
-            decision, reason = "Proceed", "Evidence supports cointegration. Review equilibrium stability before fitting."
+        if row["reject"] is None:
+            decision, reason = "Review", f"Cointegration test unavailable. {row['error']}"
+        elif row["reject"]:
+            decision, reason = "Proceed", "Engle–Granger supports cointegration. Review equilibrium stability."
         else:
-            decision, reason = "Reject", "There is insufficient evidence of cointegration. Stop before fitting a model."
+            decision, reason = "Reject", "There is insufficient evidence of cointegration."
     else:
         evidence = stationarity_tests(s, "c", level, check_break, sensitivity=sensitivity, test_differences=False)
         result.update(tests=evidence["tests"], residuals=evidence["residuals"])
-        decision, reason = _spread_decision(evidence["status"], method)
+        status = evidence["status"]
+        if status == "I(0)":
+            decision, reason = "Proceed", "The spread tests support stationarity around a constant mean."
+        elif status == "Unit root":
+            decision, reason = "Reject", "The spread evidence is consistent with a unit root."
+        else:
+            decision, reason = "Review", evidence["reason"]
     if check_break:
         decision, reason = "Review", "Investigate the suspected spread break before fitting."
     return dict(result, decision=decision, reason=reason)
 
 
-def construct_spread(pair, beta=1., regression=("c", "c"), level=.05,
-                     breaks=(), check_spread_break=False, *, sensitivity=False, prespecified=True):
-    """A fixed spread is testable even if a component's integration order is unclear."""
+def construct_spread(pair, beta=None, regression=("c", "c"), level=.05,
+                     breaks=(), check_spread_break=False, *, sensitivity=False, prespecified=True,
+                     comparable=True, justification=""):
+    """Resolve both orders before considering a single fixed or estimated combination."""
     x, y = pair.columns
-    result = dict(method="fixed" if beta is not None else "pending", beta=beta, alpha=None,
-                  diagnostics={}, orders={}, cointegration=None, spread=None, stability=None,
-                  tests=pd.DataFrame(), residuals={}, decision="Review", prespecified=prespecified)
+    result = dict(method="pending", beta=beta, alpha=None, diagnostics={}, orders={}, cointegration=None,
+                  spread=None, stability=None, tests=pd.DataFrame(), residuals={}, decision="Review",
+                  prespecified=prespecified, justification=justification)
     try:
         check_grid(pair)
     except ValueError as exc:
@@ -296,41 +318,38 @@ def construct_spread(pair, beta=1., regression=("c", "c"), level=.05,
                    for name, spec in zip((x, y), regression, strict=True)}
     orders = {name: evidence["order"] for name, evidence in diagnostics.items()}
     result.update(diagnostics=diagnostics, orders=orders)
-    mixed = set(orders.values()) == {"I(0)", "I(1)"}
-    mixed_reason = "Different integration orders leave a stochastic trend with both weights nonzero."
-    if beta is None:
-        if mixed:
-            return dict(result, decision="Reject", reason=mixed_reason + " Stop before estimating a weight.")
-        unresolved = [name for name, order in orders.items() if order not in ("I(0)", "I(1)")]
-        if unresolved or check_spread_break:
-            concern = ", ".join(unresolved) or "the suspected spread break"
-            return dict(result, reason=f"Review {concern} before estimating a weight. "
-                        "A common integration order and a stable relationship are required.")
-        if _collinear(pair):
-            return dict(result, reason="Weight estimation requires variation in both series without perfect collinearity.")
-        method = "minimum variance" if orders[x] == "I(0)" else "Engle-Granger"
+    unresolved = [f"{name} · {diagnostics[name].get('reason', 'Integration order unresolved.')}"
+                  for name, order in orders.items() if order not in ("I(0)", "I(1)")]
+    if unresolved:
+        return dict(result, reason=" ".join(unresolved))
+    if orders[x] != orders[y]:
+        return dict(result, decision="Reject",
+                    reason="With one I(0) and one I(1) series, any nonzero weights leave a stochastic trend.")
+    if not comparable and (beta is None or not justification.strip()):
+        return dict(result, reason="Specify a fixed economic weight and explain why it is appropriate.")
+    if _collinear(pair):
+        return dict(result, decision="Reject", reason="Perfect collinearity prevents a meaningful spread.")
+
+    if beta is None and orders[x] == "I(1)":
+        if check_spread_break:
+            return dict(result, reason="Investigate the suspected break before estimating a relationship.")
         try:
-            intercept, beta = _weight(pair, method)
+            result["alpha"], beta = _weight(pair)
         except TEST_ERRORS as exc:
             return dict(result, reason=f"Weight estimation failed. {exc}")
-        result.update(method=method, beta=beta, alpha=intercept)
+        method = "Engle-Granger"
+    else:
+        beta = 1. if beta is None else beta
+        method = "fixed"
     if not np.isfinite(beta) or beta == 0:
-        return dict(result, reason="A finite, nonzero weight is required for a two-series spread.")
+        return dict(result, decision="Reject", reason="A finite, nonzero weight is required for a two-series spread.")
 
-    result.update(validate_spread(pair, beta, result["method"], level, check_spread_break,
-                                  sensitivity=sensitivity))
-    if mixed:
-        return dict(result, decision="Reject", reason=mixed_reason + " Investigate any contrary spread evidence.")
-    if result["method"] == "fixed" and not prespecified:
-        return dict(result, decision="Review", reason="The weight was chosen after examining this sample. "
-                    "Treat the spread tests as descriptive and check the specification independently.")
-    if result["decision"] == "Proceed":
-        if breaks:
-            return dict(result, decision="Review", reason="Investigate the suspected break before fitting.")
-        if any(d["status"] == "Unavailable" for d in diagnostics.values()):
-            return dict(result, decision="Review", reason="Resolve the unavailable series tests before fitting.")
-        if result["method"] == "fixed" and _collinear(pair):
-            return dict(result, decision="Review", reason="Perfect collinearity prevents a meaningful two-series analysis.")
+    result.update(beta=beta, method=method)
+    result.update(validate_spread(pair, beta, method, level, check_spread_break, sensitivity=sensitivity))
+    if not prespecified:
+        result["decision"] = "Review"
+        result["reason"] = (f"{result['reason']} The weight was chosen after inspection. "
+                            "This exploratory result needs independent review.")
     return result
 
 
@@ -339,6 +358,19 @@ def _chart_window(n, window):
     if n < 3 or window < 2:
         raise ValueError("Rolling charts need at least three observations and a window of two or more.")
     return window if window < n else max(2, n // 2)
+
+
+def plot_inputs(pair):
+    """Display aligned levels and changes without constructing a spread."""
+    check_grid(pair)
+    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(10, 4), layout="constrained")
+    for ax, values, label in zip(axes, (pair, pair.diff()), ("Level (bp)", "First difference (bp)")):
+        for name, style in zip(values.columns, ("-", "--")):
+            ax.plot(values.index, values[name], style, lw=.9, label=name)
+        ax.set_ylabel(label)
+    axes[0].legend(ncol=2)
+    axes[1].set_xlabel("Observation date")
+    return fig
 
 
 def analyze_series(s, window=126, lags=30):

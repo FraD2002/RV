@@ -1,8 +1,10 @@
 """Chapter 2 workflow shared by the command line and the dashboard."""
 
 import argparse
+import sys
 from copy import deepcopy
 from dataclasses import replace
+from io import TextIOWrapper
 from uuid import uuid4
 
 import matplotlib.pyplot as plt
@@ -12,7 +14,7 @@ import pandas as pd
 from data import check_grid, date_checks, load_pair, read_calendar
 import models
 from mean_reversion import SDE, bootstrap, buckets, diagnose, fit, forecasts, passage, refinement, simulate, validation
-from spread import analyze_pair, analyze_series, construct_spread, plot_spread, test_tables
+from spread import analyze_pair, analyze_series, construct_spread, plot_spread, series_table, spread_table, test_tables
 from strategy import compare_rules, horizon_risk
 
 
@@ -23,19 +25,21 @@ def run_diagnostics(source, x, y, unit="bp", sessions=None, *, start=None, end=N
     return screen_pair(pair, report, **settings)
 
 
-def screen_pair(pair, report, *, beta=1., bins=12, dt=1., regression=("c", "c"), level=.05,
-                breaks=(), check_spread_break=False, sensitivity=False, prespecified=True, plot=True):
+def screen_pair(pair, report, *, beta=None, bins=12, dt=1., regression=("c", "c"), level=.05,
+                breaks=(), check_spread_break=False, sensitivity=False, prespecified=True, plot=True,
+                comparable=True, justification=""):
     """Screen exactly the reviewed data. Never run tests on an unresolved clock or grid."""
     calendar = "Dates with both values" if pair.attrs["clock"] == "common" else report["calendar"]
     try:
         check_grid(pair)
     except ValueError as exc:
         screen = dict(decision="Review", reason=" ".join(report["issues"]) or str(exc),
-                      beta=beta, method="pending" if beta is None else "fixed", spread=None,
+                      beta=beta, method="pending", spread=None, orders={},
                       diagnostics={}, tests=pd.DataFrame())
     else:
         screen = construct_spread(pair, beta, regression, level, breaks, check_spread_break,
-                                  sensitivity=sensitivity, prespecified=prespecified)
+                                  sensitivity=sensitivity, prespecified=prespecified,
+                                  comparable=comparable, justification=justification)
     screen.update(pair=pair, report=report, dt=dt, calendar=calendar, level=level, sample=uuid4().hex)
     regroup(screen, bins, plot=plot)
     return screen
@@ -255,27 +259,22 @@ def _calculate(model, spread, analysis, horizons, steps, level, options):
     return dict(table=table, figure=fig)
 
 
-METHODS = {"fixed": "Fixed weight", "pending": "Weight not estimated",
-           "minimum variance": "Minimum variance of changes", "Engle-Granger": "Engle–Granger with an intercept"}
+def decision_label(screen):
+    return "Stop" if screen["decision"] == "Reject" else screen["decision"]
 
 
 def weight_description(screen):
-    method = screen["method"]
-    if method == "Engle-Granger":
-        return (f"The regression intercept is {screen['alpha']:.5g} bp. The spread equals this intercept "
-                "plus the residual. Inference uses the test of no cointegration.")
-    if method == "minimum variance":
-        return ("The weight minimizes the sample variance of changes. Spread tests are descriptive "
-                "because the same data determined the weight. Check joint stability.")
-    if method == "fixed" and screen.get("prespecified", True):
-        return "The spread tests assume the weight was specified before examining these data."
-    return ""
+    if screen["method"] == "Engle-Granger":
+        return (f"Engle–Granger with an intercept of {screen['alpha']:.6g} bp. "
+                "The spread equals the intercept plus the regression residual.")
+    timing = "Prespecified" if screen["prespecified"] else "Exploratory"
+    return f"{timing} fixed weight. {screen['justification']}".strip()
 
 
 def stability_table(screen):
     return screen["stability"].rename(columns={
         "n": "Observations", "mean": "Mean (bp)", "sd": "Standard deviation (bp)",
-        "beta": "Spread weight", "comparison_beta": "Weight re-estimated in each half",
+        "beta": "Fixed β",
     })
 
 
@@ -292,8 +291,7 @@ def _print_tests(tests):
 def print_screen(screen):
     pair, report = screen["pair"], screen["report"]
     x, y = pair.columns
-    print(screen["reason"])
-    print(f"X = {x}, Y = {y}. Spread = X - beta * Y (bp). {METHODS[screen['method']]}.")
+    print(f"X = {x}, Y = {y} (bp).")
     if len(pair):
         print(f"{pair.index[0]:%Y-%m-%d} to {pair.index[-1]:%Y-%m-%d}. {screen['calendar']}.")
     print(f"{report['calendar']}: {report['expected_count']} expected dates. "
@@ -309,15 +307,21 @@ def print_screen(screen):
         print("One step is one observation. Elapsed calendar days can vary.")
         if not report["gaps"].empty:
             print(report["gaps"].value_counts().sort_index().to_string())
-    if not screen["diagnostics"]:
-        return
-    print(f"Significance level {screen['level']:.2%}. ADF lags use AIC. The main KPSS test uses an automatic bandwidth.")
-    for name, result in screen["diagnostics"].items():
-        print(name, result["reason"])
-        _print_tests(result["tests"])
+    if screen["diagnostics"]:
+        print("A. Individual series")
+        print(series_table(screen["diagnostics"]).to_string(index=False))
     if screen["spread"] is not None:
-        print(screen["spread"].name, f"(bp), beta = {screen['beta']:.8g}")
+        print("B. Spread")
+        print(f"S = {screen['spread'].name} (bp), beta = {screen['beta']:.8g}")
         print(weight_description(screen))
+        if not screen["tests"].empty:
+            print(spread_table(screen["tests"]).to_string(index=False))
+    print(decision_label(screen), screen["reason"])
+    if screen["diagnostics"]:
+        print(f"Details · Significance level {screen['level']:.2%}. ADF lags use AIC. KPSS bandwidth is automatic.")
+        for result in screen["diagnostics"].values():
+            _print_tests(result["tests"])
+    if screen["spread"] is not None:
         _print_tests(screen["tests"])
         print(stability_table(screen).to_string(na_rep=""))
 
@@ -328,10 +332,14 @@ def main(argv=None):
     parser.add_argument("x")
     parser.add_argument("y")
     parser.add_argument("--unit", choices=["bp", "percent", "decimal"], default="bp")
-    parser.add_argument("--beta", type=float, default=1., help="Fixed weight (default 1)")
+    weights = parser.add_mutually_exclusive_group()
+    weights.add_argument("--beta", type=float, help="Fixed economic weight. Otherwise use 1 for two comparable "
+                         "I(0) series or Engle–Granger for two I(1) series.")
+    weights.add_argument("--estimate-beta", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--not-comparable", metavar="REASON",
+                        help="If X and Y cannot be directly subtracted, explain the economic basis for --beta.")
     parser.add_argument("--after-inspection", action="store_true",
                         help="Disclose a fixed weight chosen after inspecting the data. Use descriptive tests only.")
-    parser.add_argument("--estimate-beta", action="store_true", help="Estimate a weight only for compatible integration orders")
     parser.add_argument("--use-both-values", action="store_true",
                         help="Confirm one step per date with both values, even when calendar gaps vary")
     parser.add_argument("--sensitivity", action="store_true",
@@ -340,15 +348,18 @@ def main(argv=None):
     parser.add_argument("--dt", type=float, default=1., help="Time per observation for the SDE only (default 1)")
     parser.add_argument("--calendar", help="Optional CSV listing expected observation dates in order. Default is every weekday.")
     args = parser.parse_args(argv)
-    if args.after_inspection and args.estimate_beta:
+    if args.after_inspection and args.beta is None:
         parser.error("--after-inspection applies only to a fixed weight.")
+    if args.not_comparable is not None and (args.beta is None or not args.not_comparable.strip()):
+        parser.error("Provide --beta and a justification for non-comparable series.")
     try:
         calendar = read_calendar(args.calendar) if args.calendar else None
         screen = run_diagnostics(args.csv, args.x, args.y, args.unit, calendar,
-                                 beta=None if args.estimate_beta else args.beta, bins=args.bins, dt=args.dt,
+                                 beta=args.beta, bins=args.bins, dt=args.dt,
                                  clock="common" if args.use_both_values else "session",
                                  confirmed=args.use_both_values, sensitivity=args.sensitivity,
-                                 prespecified=not args.after_inspection)
+                                 prespecified=not args.after_inspection, comparable=args.not_comparable is None,
+                                 justification=args.not_comparable or "")
     except (OSError, KeyError, ValueError, ArithmeticError) as exc:
         parser.error(f"Check the CSV columns, dates and calendar. {exc}")
     print_screen(screen)
@@ -363,4 +374,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Windows pipes can default to a code page without Δ and β.
+    if sys.platform == "win32" and isinstance(sys.stdout, TextIOWrapper) and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8")
     main()
