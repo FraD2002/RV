@@ -91,7 +91,37 @@ def select_series(side, file, date_formats, exclude=None):
             settings[exc.field] = value
 
 
+def select_dates(left, right):
+    """Apply the same calendar bounds to both histories before aligning or differencing."""
+    series = [left[0]] if right is None else [left[0], right[0]]
+    first = min(s.index[0] for s in series).date()
+    last = max(s.index[-1] for s in series).date()
+    sources = [(s.attrs["source"], s.name) for s in series]
+    key = f"dates:{sources}:{first}:{last}"
+    if on_data:
+        dates = st.date_input(
+            "Date range (optional)", [], min_value=first, max_value=last, format="YYYY-MM-DD",
+            key=key, persist_state="session", width=320, quick_select_options=False,
+            help=f"Both dates are included. Clear the range to use the full history from {first} to {last}.",
+        )
+    else:
+        dates = st.session_state.get(key, ())
+    if not dates:
+        return left, right
+    if len(dates) < 2:
+        st.info("Select an end date on Data or clear the range for the full history.")
+        st.stop()
+
+    def trim(item):
+        values, note = item
+        return data.date_span(values, *dates), f"Full CSV · {note}" if note else ""
+
+    return trim(left), trim(right) if right is not None else None
+
+
 def show_history(series, note=""):
+    if series.empty:
+        return
     st.subheader(series.name)
     if note:
         st.caption(note)
@@ -106,7 +136,9 @@ def show_history(series, note=""):
 def show_diagnostics(series, paired):
     active = series.name if paired else f"{series.attrs['source']} · {series.name}"
     unit = series.attrs["unit"]
-    st.text(f"{active} ({unit}) · {len(series):,} levels · {len(series) - 1:,} changes")
+    levels = len(series)
+    st.text(f"{active} ({unit}) · {series.index[0]:%Y-%m-%d} to {series.index[-1]:%Y-%m-%d} · "
+            f"{levels:,} level{'s' if levels != 1 else ''} · {levels - 1:,} change{'s' if levels != 2 else ''}")
     count = st.number_input("Number of buckets", 1, 1000, 10, key="buckets", width=200, persist_state="session")
     table = diagnostics.buckets(series, count)
     for figure, caption in diagnostics.estimates(series, table, paired):
@@ -134,8 +166,13 @@ with st.container(width=1050):
             right = select_series("Y", files[1], date_formats)
         elif len(files[0].labels) > 1:
             right = select_series("Y", files[0], date_formats, exclude=left[0].name)
+        left, right = select_dates(left, right)
         active = left[0]
-        if right is not None:
+        missing = [item[0].name for item in (left, right) if item is not None and item[0].empty]
+        if missing:
+            st.info(f"No observations for {' and '.join(missing)} in this date range.")
+            active = None
+        elif right is not None:
             try:
                 active = data.spread(active, right[0])
             except ValueError as exc:

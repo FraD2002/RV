@@ -1,4 +1,5 @@
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ import diagnostics as diag
 
 
 TREASURY = "US_Treasury_2000-2025.csv"
+REFERENCE_DATES = (date(2005, 1, 3), date(2025, 12, 31))
 PAGE = "Diagnostics for Model Selection"
 
 
@@ -129,6 +131,27 @@ class DataChecks(unittest.TestCase):
             app.run()
             self.assertFalse(app.echarts_chart or app.exception)
 
+    def test_date_range_and_reset(self):
+        raw = b"date,x,y\n2024-01-02,4,3\n2024-01-03,6,\n2024-01-04,5,2\n2024-01-05,9,3\n2024-01-08,1,1"
+        with patch.object(data, "local_files", return_value=["a.csv"]), patch.object(data, "read_local", return_value=raw):
+            app = dashboard()
+            open_files(app, "a.csv")
+            select(app, "Series X", "x")
+            select(app, "Series Y", "y")
+            select(app, "Unit X", "bp")
+            select(app, "Unit Y", "bp")
+            period = (date(2024, 1, 3), date(2024, 1, 5))
+            app.date_input[0].set_value(period[:1]).run()
+            self.assertFalse(app.echarts_chart or app.exception)
+            app.date_input[0].set_value(period).run()
+            self.assertEqual([plotted(c).value.tolist() for c in app.echarts_chart],
+                             [[6, 5, 9], [-1, 4], [2, 3], [1], [3, 6], [3]])
+            app.date_input[0].set_value((date(2024, 1, 6), date(2024, 1, 7))).run()
+            self.assertTrue(app.info)
+            self.assertFalse(app.echarts_chart or app.exception)
+            app.date_input[0].set_value(()).run()
+            self.assertEqual([len(plotted(c)) for c in app.echarts_chart], [5, 4, 4, 3, 4, 3])
+
 
 class DiagnosticChecks(unittest.TestCase):
     def test_edges_crossing_and_empty_buckets(self):
@@ -157,6 +180,7 @@ class DiagnosticChecks(unittest.TestCase):
     def test_precomputed_spread_counts(self):
         app = dashboard()
         open_files(app, "T10Y2Y.csv")
+        app.date_input[0].set_value(REFERENCE_DATES).run()
         app.radio[0].set_value(PAGE).run()
         self.assertIn("5,253 levels · 5,252 changes", app.text[0].value)
         self.assertFalse(any("FIGURE" in caption.value.upper() for caption in app.caption))
@@ -168,6 +192,8 @@ class DiagnosticChecks(unittest.TestCase):
             for chart in app.echarts_chart:
                 self.assertEqual(plotted(chart)["count"].tolist(), expected)
                 np.testing.assert_array_equal(plotted(chart).level, counts.iloc[:, 0])
+        app.radio[0].set_value("Data").run()
+        self.assertEqual(app.date_input[0].value, REFERENCE_DATES)
 
     @unittest.skipUnless({TREASURY, "DGS10.csv", "T10Y2Y.csv"} <= set(data.local_files()), "Local CSVs unavailable")
     def test_treasury_workflow(self):
@@ -211,9 +237,14 @@ class DiagnosticChecks(unittest.TestCase):
         open_files(app, "DGS10.csv", TREASURY)
         select(app, "Series Y", "DGS2")
         select(app, "Unit X", "%")
-        self.assertEqual([len(plotted(c)) for c in app.echarts_chart[::2]], [5253, 6502, 5253])
+        x, y, full = [plotted(c).iloc[:, 0] for c in app.echarts_chart[::2]]
+        np.testing.assert_array_equal(full, np.intersect1d(x, y))
+        app.date_input[0].set_value(REFERENCE_DATES).run()
+        self.assertEqual([len(plotted(c)) for c in app.echarts_chart[::2]], [5253, 5253, 5253])
         pair = plotted(app.echarts_chart[4])
         open_files(app, "T10Y2Y.csv")
+        self.assertFalse(app.date_input[0].value)
+        app.date_input[0].set_value(REFERENCE_DATES).run()
         self.assertEqual(len(app.echarts_chart), 2)
         supplied = plotted(app.echarts_chart[0])
         np.testing.assert_array_equal(pair.iloc[:, 0], supplied.iloc[:, 0])

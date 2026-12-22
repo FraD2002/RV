@@ -170,7 +170,7 @@ def _frequency(index):
     if len(index) < 3:
         return ""
     gaps = index.to_series().diff().dt.days.dropna()
-    if gaps.eq(1).all() or pd.infer_freq(index) == "B":
+    if gaps.eq(1).all() or pd.DatetimeIndex(index, freq="infer").freq == pd.offsets.BusinessDay():
         return "Daily"
     # Daily market schedules also skip holidays, often next to a weekend.
     if index.day_of_week.max() < 5 and gaps.median() == 1 and gaps.max() <= 5 and gaps.sum() >= 7:
@@ -217,6 +217,14 @@ def clean(file, pos, unit=None, date_format=None, decimal=None):
               "identical duplicates": len(rows) - len(quotes)}
     excluded = " · ".join(f"{reason} {n}" for reason, n in counts.items() if n)
     return quotes, f"Excluded · {excluded}" if excluded else ""
+
+
+def date_span(series, start, end):
+    """Keep both endpoints and the original quotes, without filling gaps."""
+    selected = series.loc[pd.Timestamp(start):pd.Timestamp(end)]
+    if not series.attrs["frequency"]:
+        selected.attrs["frequency"] = _frequency(selected.index)
+    return selected
 
 
 def spread(x, y):
