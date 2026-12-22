@@ -1,4 +1,4 @@
-"""Chapter 2 · One decision per view, with the current sample kept in session memory."""
+"""Chapter 2 · One economic variable, with the current sample kept in session memory."""
 
 from dataclasses import replace
 from hashlib import sha256
@@ -12,7 +12,8 @@ import data
 import main
 import models
 from mean_reversion import diagnostic_figure, error_plot, validation
-from spread import TERMS, plot_details, plot_inputs, test_details
+from mean_reversion import MIN_BOOTSTRAP
+from spread import IDEAS, UNAVAILABLE, history, latest, rolling
 
 
 state = st.session_state
@@ -22,13 +23,12 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError,
 
 def reset(stage):
     """Invalidate only this stage and its dependents. Navigation never calls reset."""
-    if "screen" in state:
-        state.screen["approval"] = None
+    if "study" in state:
+        state.study.update(approval=None, current=None)
     stages = {"fit": ("fitted", "outputs", "risk_review", "fit_error", "preview"),
-              "parameters": ("equilibrium_review", "positive_review"),
               "editor": ("draft", "saved", *(key for key in state if key.startswith("draft:"))),
               "time": ("history", "next_fit", "compare_ids", "rule_table"),
-              "screen": ("screen",), "data": ("prepared",)}
+              "data": ("study", "prepared")}
     for name, keys in stages.items():
         for key in keys:
             state.pop(key, None)
@@ -56,16 +56,19 @@ def local_files():
 
 
 def uploads(key, label, multiple=False):
-    """File widgets disappear on navigation. Keep their bytes separately until replaced or cleared."""
-    saved = key + "_files"
-    current = st.file_uploader(label, type="csv", accept_multiple_files=multiple, key=key,
-                               on_change=state.pop, args=(saved, None))
-    if current:
-        state[saved] = [(f.name, f.getvalue()) for f in (current if multiple else [current])]
-    elif state.get(saved):
-        st.caption("In this session · " + ", ".join(name for name, _ in state[saved]))
-        st.button("Clear " + label, on_click=state.pop, args=(saved,))
-    return state.get(saved, [])
+    """Keep earlier uploads when the widget remounts. Re-uploading a name replaces that file."""
+    saved, prior = key + "_files", key + "_prior"
+    if key not in state:
+        state[prior] = state.get(saved, [])
+    current = st.file_uploader(label, type="csv", accept_multiple_files=multiple, key=key)
+    batch = [(f.name, f.getvalue()) for f in (current if multiple else [current]) if f]
+    names = {name for name, _ in batch}
+    kept = [(n, b) for n, b in state.get(prior, []) if n not in names] if multiple or not batch else []
+    if kept:
+        st.caption("In this session · " + ", ".join(name for name, _ in kept))
+        st.button("Clear previous " + label, on_click=state.pop, args=(prior, None))
+    state[prior], state[saved] = kept, kept + batch
+    return state[saved]
 
 
 def import_file(name, content, key, calendar=False):
@@ -138,52 +141,127 @@ def catalog(files):
                 series[f"{key}:{pos}"] = (file, pos, f"{label} · {alias}{suffix}")
     return series
 
+def choose(idea):
+    if state.get("idea") != idea:
+        reset("data")
+        for key in ("leg_0", "leg_1", "unit_0", "unit_1", "reverse", "note", "clock", "dates",
+                    "calendar_csv_files", "calendar_csv_prior"):
+            state.pop(key, None)
+    state.update(idea=idea, step="Data")
 
-def prepare(series):
+
+def trade_menu():
+    st.title("What would you like to study?")
+    st.caption("Choose a relationship, then supply your quotes. Equal tenor does not imply equal duration. "
+               "The subtraction order defines the series. Position size and direction come later.")
+
+    def option(key):
+        name, example, roles, _ = IDEAS[key]
+        with st.container(border=True):
+            st.button(name, width="stretch", on_click=choose, args=(key,))
+            st.write(example)
+            st.caption(" minus ".join(roles))
+
+    keys = list(IDEAS)
+    for row in (keys[:2], keys[2:4]):
+        for column, key in zip(st.columns(2), row):
+            with column:
+                option(key)
+    with st.expander("More comparisons"):
+        for key in keys[4:-1]:
+            option(key)
+    st.button(IDEAS["series"][0], type="tertiary", on_click=choose, args=("series",))
+    st.subheader("Unavailable with current inputs")
+    first = st.container()
+    rest = st.expander("Other unavailable constructions")
+    for i, (name, reason) in enumerate(UNAVAILABLE.items()):
+        with (first if i < 3 else rest).container(horizontal=True, vertical_alignment="center"):
+            st.button(name, disabled=True, help=reason)
+            st.caption(reason)
+
+
+def data_view():
+    name, _, roles, guidance = IDEAS[state.idea]
+    st.subheader(name)
+    st.caption(guidance)
+    st.text_input("Research note (optional)", key="note", persist_state="session",
+                  placeholder="Why might this converge? What would invalidate the idea?")
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        mode = st.radio("Source", ["Local data", "Upload files"], horizontal=True, key="mode", persist_state="session")
+        files = local_files() if mode == "Local data" else uploads("uploads", "Series CSVs", True)
+    series = catalog(files)
+    choices = data.VOL_FACTORS if state.idea == "swaption" else data.FACTORS
+    if state.idea == "series":
+        choices = data.FACTORS | data.VOL_FACTORS
     selected, units = [], []
-    for side in "XY":
+    for i, role in enumerate(roles):
+        options = [k for k in series if i == 0 or k != state.leg_0]
+        if state.get(f"leg_{i}") not in options:
+            state.pop(f"leg_{i}", None)
         with st.container(horizontal=True):
-            options = [k for k in series if side == "X" or k != state.leg_X]
-            key = f"leg_{side}"
-            if state.get(key) not in options:
-                state.pop(key, None)
-            choice = st.selectbox(f"Series {side}", options, format_func=lambda k: series[k][2],
-                                  key=key, persist_state="session")
-            selected.append(series[choice])
-            units.append(st.selectbox(f"{side} unit", data.FACTORS, key=f"unit_{side}", persist_state="session"))
-    with st.container(horizontal=True):
+            key = st.selectbox(role, options, index=None, format_func=lambda k: series[k][2],
+                               key=f"leg_{i}", persist_state="session")
+            unit = st.selectbox(f"Unit for {role.lower()}", choices, index=None, key=f"unit_{i}",
+                                persist_state="session", width=210)
+        if key and unit:
+            selected.append(series[key])
+            units.append(unit)
+    if len(selected) != len(roles):
+        reset("data")
+        st.info("Choose the source column and unit for each quote. Add CSV files if needed.")
+        return
+    reverse = state.idea not in ("series", "breakeven") and st.checkbox(
+        "Reverse the subtraction", key="reverse", persist_state="session")
+    sessions = calendar_id = None
+    with st.expander("Details · dates and calendar"):
         dates = st.date_input("Date range", [], min_value=min(f.dates.min() for f, _, _ in selected).date(),
                               max_value=max(f.dates.max() for f, _, _ in selected).date(),
                               key="dates", persist_state="session", format="YYYY-MM-DD")
-        clock = st.radio("Time basis", ["session", "common"], key="clock", persist_state="session",
-                         format_func=lambda k: "Use a calendar" if k == "session" else "Use dates with both values")
-    if len(dates) == 1:
-        raise ValueError("Select an end date or clear the range.")
-    sessions = calendar_id = None
-    with st.expander("Observation calendar · optional CSV"):
-        st.caption("The default includes every weekday. Supply expected dates in order to use another calendar.")
-        for name, content in uploads("calendar_csv", "Expected observation dates"):
+        common = "Use common observation dates" if len(roles) == 2 else "Use recorded observation dates"
+        clock = st.radio("Time basis", ["common", "session"], key="clock", persist_state="session",
+                         format_func=lambda k: common if k == "common" else "Use a supplied calendar")
+        if clock == "session":
+            calendar = uploads("calendar_csv", "Expected observation dates")
+            if not calendar:
+                reset("data")
+                st.info("Supply the expected dates in order.")
+                return
+            name, content = calendar[0]
             file = import_file(name, content, "calendar:" + sha256(content).hexdigest(), calendar=True)
             sessions = data.read_calendar(file)
             calendar_id = (file.digest, file.settings)
-    identity = (state.mode, [(f.digest, pos, f.settings, label) for f, pos, label in selected],
-                units, dates, clock, calendar_id)
-    confirmed = clock == "common" and st.checkbox(
-        "I checked the gaps. Calendar days between observations can vary.",
-        key="confirm:" + sha256(repr(identity).encode()).hexdigest(), persist_state="session")
-    identity = (identity, confirmed)
-    if state.get("prepared", {}).get("inputs") != identity:
+    if len(dates) == 1:
+        raise ValueError("Select an end date or clear the range.")
+    inputs = (state.idea, mode, [(f.digest, pos, f.settings, label) for f, pos, label in selected],
+              units, dates, clock, calendar_id, reverse)
+    if state.get("prepared", {}).get("inputs") != inputs:
         reset("data")
-        (left, x, _), (right, y, _) = selected
+        left, x, _ = selected[0]
+        right, y, _ = selected[1] if len(selected) == 2 else (None, None, None)
         start, end = dates or (None, None)
-        pair, report = data.load_pair(left, x, y, units, sessions, y_source=right, start=start, end=end,
-                                     clock=clock, confirmed=confirmed, return_report=True)
-        state.prepared = dict(inputs=identity, pair=pair, report=report)
-    return state.prepared["pair"], state.prepared["report"]
+        sample = main.load_variable(left, x, y, units, sessions, idea=state.idea, reverse=reverse,
+                                    y_source=right, start=start, end=end, clock=clock)
+        state.prepared = dict(inputs=inputs, sample=sample)
+    quotes, report, s = state.prepared["sample"]
+    cleaning(quotes, report)
+    if report["issues"]:
+        st.warning(" ".join(report["issues"]))
+        return
+    st.text(latest(quotes, s))
+    if len(s) > 1:
+        change = s.iloc[-1] - s.iloc[-2]
+        move = "Change" if len(roles) == 1 else "Widened" if change > 0 else "Narrowed" if change < 0 else "Unchanged"
+        st.caption(f"{move} · {change:+.6g} {s.attrs['unit']} since the previous observation")
+    if st.button("Analyze", type="primary"):
+        if "study" not in state:
+            state.study = main.diagnostics(s, plot=False)
+        state.step = "Diagnostics"
+        st.rerun()
 
 
-def cleaning(pair, report):
-    st.write(main.sample_summary(pair, report))
+def cleaning(quotes, report):
+    st.write(main.sample_summary(quotes, report))
+    st.caption("One step per retained observation. Calendar gaps can vary. No missing quotes are filled.")
     if report.get("warning"):
         st.warning(report["warning"])
     checks = data.date_checks(report)
@@ -191,76 +269,17 @@ def cleaning(pair, report):
         st.caption(" · ".join(f"{name} ({len(dates)})" for name, dates in checks.items()))
     with st.expander("Conversions, exclusions and cleaned data", on_change="rerun") as panel:
         if panel.open:
-            st.dataframe(report["examples"], hide_index=True, alt="Original quotes and conversions to bp")
+            st.dataframe(report["examples"], hide_index=True, alt="Original quotes and normalized values")
             st.dataframe(pd.DataFrame([report["counts"]]), hide_index=True, alt="Quote availability before exclusions")
             if report.get("spacing"):
-                st.caption(f"Median calendar days between valid quotes for X and Y · {report['spacing']}")
+                st.caption(f"Median calendar days between valid quotes · {report['spacing']}")
             for check, dates in checks.items():
                 st.text(f"{check} · " + ", ".join(str(d.date()) for d in dates))
             if not report["details"].empty:
                 st.dataframe(report["details"], hide_index=True, alt="Excluded rows and suggested fixes")
             if not report["gaps"].empty:
                 st.dataframe(report["gaps"], alt="Elapsed calendar days between retained observations")
-            st.dataframe(pd.DataFrame(pair), alt="Cleaned paired quotes in bp")
-
-
-def data_view():
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        mode = st.radio("Source", ["Local data", "Upload files"], horizontal=True, key="mode", persist_state="session")
-        files = local_files() if mode == "Local data" else uploads("uploads", "Series CSVs", True)
-    series = catalog(files)
-    if len(series) < 2:
-        reset("data")
-        st.info("Choose CSV files with a date column and at least two distinct series.")
-        return
-    pair, report = prepare(series)
-    cleaning(pair, report)
-    if report["issues"]:
-        st.warning(" ".join(report["issues"]))
-        return
-
-    st.caption("Choose the relationship, sample, method, significance and any fixed weight before inspecting the data.")
-    if st.checkbox("Preview levels and first differences"):
-        figure(lambda: plot_inputs(pair), "Aligned X and Y levels and first differences in basis points")
-    choice = st.radio("Spread definition", ["Fixed β", "Estimate β"], index=None, horizontal=True,
-                      key="spread_mode", persist_state="session")
-    if choice is None:
-        reset("screen")
-        return
-    fixed = choice == "Fixed β"
-    for key in (("terms_X", "terms_Y", "breaks") if fixed else ("beta", "comparable", "basis")):
-        state.pop(key, None)
-    if fixed:
-        beta = st.number_input("Fixed β", value=1., format="%.12g", key="beta", persist_state="session")
-        st.text(f"S = {pair.columns[0]} − ({beta}) × {pair.columns[1]} (bp)")
-    else:
-        beta = "estimate"
-        st.write("Regress X on Y with an intercept.")
-    after = st.checkbox("I made choices after inspecting this sample", key="after", persist_state="session")
-    settings: dict = dict(beta=beta, prespecified=not after)
-    with st.expander("Details"):
-        settings["level"] = st.number_input("Significance (%)", 1., 10., 5., .5, key="level", persist_state="session") / 100
-        if fixed:
-            settings["comparable"] = st.checkbox("A simple difference makes economic sense in bp", value=True,
-                                                 key="comparable", persist_state="session")
-            if not settings["comparable"]:
-                settings["justification"] = st.text_input("Economic justification for β", key="basis", persist_state="session")
-        else:
-            st.caption("Choose a trend only if justified beforehand. ADF and KPSS use the same terms for each series.")
-            settings["regression"] = tuple(st.selectbox(f"Series {side} terms", list(TERMS), format_func=TERMS.__getitem__,
-                                                        key=f"terms_{side}", persist_state="session") for side in "XY")
-            settings["breaks"] = st.multiselect("Suspected break in a series", list(pair.columns),
-                                                key="breaks", persist_state="session")
-        settings["check_spread_break"] = st.checkbox(
-            "Unresolved spread stability concern", key="spread_break", persist_state="session",
-            help="Flag a possible break or independent evidence of different integration orders.")
-    if "screen" in state and state.screen["inputs"] != settings:
-        reset("screen")
-    if st.button("Run diagnostics", type="primary"):
-        if "screen" not in state:
-            state.screen = dict(main.screen_pair(pair, report, **settings), inputs=settings)
-        state.step = "Spread"
-        st.rerun()
+            st.dataframe(quotes, alt="Cleaned quotes in their normalized units")
 
 
 def figure(source, alt):
@@ -276,87 +295,51 @@ def figure(source, alt):
             plt.close(fig)
 
 
-def model_inputs(screen):
-    bins = st.number_input("Intervals", 1, value=screen["bins"], width=140)
-    dt = st.number_input("Time per observation", value=screen["dt"], key="dt", format="%.8g", width=190)
-    return bins, dt
-
-
-def inspect_model(screen):
-    if screen["empirical"] is None:
-        main.regroup(screen, screen["bins"], plot=False)
-    if screen["empirical"] is not None:
-        state.step = "Model"
-
-
-def spread_view(screen):
-    groups, warning = main.evidence_groups(screen)
-    for title, table in main.screening_tables(screen):
-        st.text(title)
-        st.dataframe(table, hide_index=True, alt=title)
-    alert = st.success if screen["decision"] == "Proceed" else st.warning
-    alert(screen["reason"], title=f"{main.decision_label(screen)} · {screen['level']:.2%} significance")
-    if warning:
-        st.warning(warning)
-    if screen["spread"] is not None:
-        show_chart(screen, "spread")
-    if groups and st.toggle("Details", key="details"):
-        show_details(screen, groups)
-    if screen["decision"] == "Proceed":
-        if "diagnostic_error" in screen:
-            st.error(f"Chapter 2 diagnostics failed. {screen['diagnostic_error']} Check settings and retry.")
-            with st.container(horizontal=True):
-                screen["bins"], screen["dt"] = model_inputs(screen)
-        st.button("Inspect model", type="primary", on_click=inspect_model, args=(screen,))
-
-
-def show_chart(screen, chart):
-    charts, errors = main.screening_charts(screen, state.get("window", 126), requested=[chart])
-    if errors:
-        st.warning(f"Check the chart window. {errors[chart]}")
-    if "correlations" in charts:
-        st.caption("Level correlations can be spurious. Compare first differences.")
-        st.dataframe(charts["correlations"].to_frame("Correlation"), alt="Correlations of levels and changes")
-    if chart in charts:
-        figure(charts[chart], f"{chart} and rolling statistics")
-
-
-def show_details(screen, groups):
-    if screen["decision"] == "Review" and screen["spread"] is not None and st.button("Explore drift and diffusion"):
-        st.caption("Exploratory only")
-        dt = screen["dt"]
-        figure(lambda: diagnostic_figure(main.buckets(screen["spread"], screen["bins"], dt), dt),
-               "Exploratory spread diagnostics")
-    if not screen["diagnostics"]:
-        groups.update({side: (screen["pair"][name], {}) for side, name in zip("XY", screen["pair"])})
+def intervals(study):
     with st.container(horizontal=True):
-        group = st.selectbox("More evidence", [*groups, "Correlations"])
-        st.number_input("Rolling window", 2, value=126, key="window", persist_state="session")
-    if group == "Correlations":
-        show_chart(screen, "pair")
+        bins = st.number_input("Intervals", 1, value=study["bins"], width=140)
+        dt = st.number_input("Time per observation", value=study["dt"], format="%.10g", width=190,
+                             help="Leave at 1 for observation time. Change only with a justified equal-time mapping.")
+    if (bins, dt) != (study["bins"], study["dt"]):
+        number = state.get("fitted", {}).get("id")
+        reset("time" if dt != study["dt"] else "fit")
+        study["dt"] = dt
+        main.regroup(study, bins, plot=False)
+        if study["empirical"] is not None and number in state.get("history", {}):
+            state.fitted = main.restore_fit(study, state.history[number])
+    if study["empirical"] is None:
+        st.warning(study["diagnostic_error"])
+        return False
+    return True
+
+
+def diagnostics_view(study):
+    s = study["spread"]
+    figure(lambda: history(s), "Levels and changes between successive observations")
+    if not intervals(study):
         return
-    values, evidence = groups[group]
-    if evidence:
-        st.dataframe(test_details(evidence["tests"]), hide_index=True, alt=f"{group} hypotheses, tests and critical values")
-        if evidence.get("cointegration") is None:
-            st.caption("ADF selects lagged changes by AIC to account for serial dependence. "
-                       "KPSS selects its own bandwidth for the long-run variance.")
-        else:
-            st.caption("Engle–Granger uses MacKinnon p-values and cointegration critical values because OLS estimated β.")
-    if group == "Spread":
-        if screen["justification"]:
-            st.text(f"Economic justification for β · {screen['justification']}")
-        st.dataframe(main.stability_table(screen), alt="Spread stability at the full-sample weight")
-        st.caption("All moments use the same spread. Similar halves alone cannot establish stability.")
-    if st.checkbox("Autocorrelation", key=f"acf_{group}"):
-        with st.container(horizontal=True):
-            lags = st.number_input("Lags", 1, value=30)
-            pacf = st.checkbox("Partial autocorrelation")
-            distribution = st.checkbox("Histogram and normal Q–Q plot of changes")
-        figure(lambda: plot_details(values, evidence.get("residuals", {}), lags, pacf=pacf, distribution=distribution),
-               "Dependence in levels, changes and available ADF residuals")
-    elif group != "Spread" and st.checkbox("Rolling series chart"):
-        show_chart(screen, group)
+    table = study["empirical"]
+    figure(lambda: diagnostic_figure(table, study["dt"], unit=s.attrs["unit"]),
+           "Drift, diffusion, approximate standard errors and counts by starting level")
+    st.caption("A downward drift crossing suggests an equilibrium. Higher diffusion in the tails suggests changing risk. "
+               "Sparse intervals are uncertain. These plots cannot establish stationarity.")
+    with st.expander("Details · intervals and rolling statistics", on_change="rerun") as panel:
+        if panel.open:
+            st.dataframe(table.style.format(precision=5, na_rep=""), alt="Interval estimates and approximate standard errors")
+            quotes = state.prepared["sample"][0]
+            if len(quotes.columns) == 2 and len(quotes) > 2:
+                x, y = quotes.columns
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    correlations = [q[x].corr(q[y]) for q in (quotes, quotes.diff())]
+                levels, changes = [f"{r:.3f}" if np.isfinite(r) else "unavailable" for r in correlations]
+                st.caption(f"Descriptive correlation · levels {levels} · changes {changes}")
+            window = st.number_input("Rolling window", 2, value=max(2, min(126, len(s)//2)))
+            figure(lambda: rolling(s, window, quotes), "Source levels and rolling statistics")
+    if s.nunique() == 1:
+        st.info("A constant series cannot identify a diffusion. Choose a sample with variation to estimate a model.")
+    elif st.button("Review model" if "fitted" in state else "Specify model", type="primary"):
+        state.step = "Model"
+        st.rerun()
 
 
 def equation(spec, components):
@@ -364,7 +347,10 @@ def equation(spec, components):
     st.latex(rf"dS_t = {drift.latex}\,dt + {diffusion.latex}\,dW_t")
     method = models.MLE if spec.forms in models.EXACT else models.PMLE
     domain = "Positive spreads" if spec.space == "positive" else "Real line"
-    st.caption(f"{method} · {domain} · Δt = {spec.dt:g} · drift in bp/time · diffusion in bp/√time")
+    unit = state.study["spread"].attrs["unit"]
+    st.caption(f"{method} · {domain} · Δt = {spec.dt:g} · S in {unit} · drift in {unit}/time · diffusion in {unit}/√time")
+    if method == models.PMLE:
+        st.caption("Gaussian PMLE assumes local normality. Long steps or rapidly changing coefficients can bias estimates.")
 
 
 def checks(result):
@@ -374,7 +360,7 @@ def checks(result):
             show(" ".join(messages))
 
 
-def manage_fit(record, action="Modify"):
+def manage_fit(record, action="Revise model"):
     if action == "Delete":
         state.history.pop(record["id"])
         state.pop("compare_ids", None)
@@ -382,15 +368,15 @@ def manage_fit(record, action="Modify"):
             return
     reset("editor")
     if action == "Restore fit":
-        state.fitted = main.restore_fit(state.screen, record)
+        state.fitted = main.restore_fit(state.study, record)
     elif action != "Delete":
         state.draft = record["spec"]
 
 
-def edit_model(screen):
-    old = state.get("draft", models.Specification(dt=screen["dt"]))
+def edit_model(study):
+    old = state.get("draft", models.Specification(dt=study["dt"]))
     forms: dict = {}
-    hint = ("Use x in bp, names, + − * / ** (powers from −12 to 12), sqrt, exp, log, abs or tanh. "
+    hint = (f"Use x in {study['spread'].attrs['unit']}, names, + − * / ** (powers from −12 to 12), sqrt, exp, log, abs or tanh. "
             "Shared names denote one parameter. Example drift kappa * (mu - x) and diffusion " + models.EXAMPLE)
     for col, kind, choices in zip(st.columns(2), ("drift", "diffusion"), (models.DRIFTS, models.DIFFUSIONS)):
         key = "draft:"+kind
@@ -402,7 +388,7 @@ def edit_model(screen):
     if "Custom" in forms.values():
         forms["domain"] = st.radio("Custom domain", ["real", "positive"], horizontal=True,
                                    index=int(old.domain == "positive"), key="draft:domain")
-    spec = models.Specification(**forms, dt=screen["dt"])
+    spec = models.Specification(**forms, dt=study["dt"])
     errors = []
     parts = spec.components(errors)
     if errors:
@@ -420,7 +406,7 @@ def edit_model(screen):
         controls = st.container(horizontal=True)
         controls.button("Reset", on_click=reset, args=("editor",))
         if not errors and controls.button("Suggest initial values"):
-            starts, notes = models.suggest(replace(spec, initial=old.initial), screen["spread"], screen["empirical"], parts[0])
+            starts, notes = models.suggest(replace(spec, initial=old.initial), study["spread"], study["empirical"], parts[0])
             for name, value in starts.items():
                 state["draft:initial:"+name] = float(value)
             st.caption(" ".join(notes) or "Check the proposed starts before fitting.")
@@ -438,12 +424,12 @@ def edit_model(screen):
                                  zip(limits.columns(2), ("Lower", "Upper"), (low, high)))
     spec = replace(spec, initial=initial, bounds=bounds)
     if old != spec:
-        reset("parameters")
+        reset("fit")
     state.draft = spec
     if not any(parts):
         return []
     if "preview" not in state:
-        state.preview = main.preview(screen, spec, parts)
+        state.preview = main.preview(study, spec, parts)
     draft = state.preview
     if draft["errors"]:
         st.warning(" ".join(draft["errors"]))
@@ -453,16 +439,12 @@ def edit_model(screen):
             st.caption("No free parameters to estimate.")
     if not draft["checks"] or not names:
         return [draft["curve"]]
-    justified = spec.space != "positive" or st.checkbox(
-        "I can justify a positive domain beyond these observations.", key="positive_review")
-    reviewed = st.checkbox("I reviewed equilibrium stability and resolved outstanding concerns.",
-                           key="equilibrium_review")
     label = st.text_input("Fit label (optional)", max_chars=50)
-    if st.button("Fit model", type="primary", disabled=not (reviewed and justified)):
+    if st.button("Fit model", type="primary"):
         reset("fit")
         number = state.get("next_fit", 1)
         try:
-            fitted = main.fit_model(screen, spec, reviewed=reviewed and justified, fit_id=number)
+            fitted = main.fit_model(study, spec, fit_id=number)
             state.history[number] = main.save_fit(fitted, label)
             state.update(fitted=fitted, next_fit=number+1)
             st.rerun()
@@ -473,10 +455,23 @@ def edit_model(screen):
     return [draft["curve"]]
 
 
+def parameter_units(model, unit):
+    """Use the units implied by each built-in term. Custom parameters follow the analyst's equation."""
+    scale = {"Constant": unit, "Square root": f"√({unit})", "Proportional": "1", "Power": f"({unit})^(1−γ)"}
+    units = {"mu": unit, "m": unit, "kappa": "1/time", "a0": f"{unit}/time", "a1": "1/time",
+             "a2": f"1/({unit})/time", "a3": f"1/({unit})²/time", "q": "1/time", "gamma": "dimensionless",
+             "sigma0": f"{unit}/√time", "sigma": f"{scale.get(model.forms[1], unit)}/√time"}
+    custom = {name for part, form in zip((model.drift, model.diffusion), model.forms)
+              if form == "Custom" for name in part.names}
+    return ["From formula" if name in custom else units[name] for name in model.params]
+
+
 def fit_details(record, model):
     spec = record["spec"]
     equation(spec, (model.drift, model.diffusion))
-    st.dataframe(pd.Series(model.params, name="Estimate"), alt="Estimated parameters")
+    table = pd.Series(model.params, name="Estimate").to_frame()
+    table["Unit"] = parameter_units(model, state.study["spread"].attrs["unit"])
+    st.dataframe(table, alt="Estimated parameters and units")
     checks(record["checks"])
     with st.expander("Starts, bounds and likelihood", on_change="rerun") as panel:
         if panel.open:
@@ -504,49 +499,36 @@ def saved_fits(history, active):
     return ids
 
 
-def model_view(screen):
-    controls = st.container(horizontal=True)
-    with controls:
-        bins, dt = model_inputs(screen)
-    if (bins, dt) != (screen["bins"], screen["dt"]):
-        number = state.get("fitted", {}).get("id")
-        reset("time" if dt != screen["dt"] else "fit")
-        screen["dt"] = dt
-        main.regroup(screen, bins, plot=False)
-        if screen["empirical"] is None:
-            state.step = "Spread"
-            st.rerun()
-        if number in state.get("history", {}):
-            state.fitted = main.restore_fit(screen, state.history[number])
+def model_view(study):
+    if not intervals(study):
+        return
     history = state.setdefault("history", {})
-    saved = history and controls.toggle(f"Saved fits ({len(history)})", key="saved")
+    saved = history and st.toggle(f"Saved fits ({len(history)})", key="saved")
     plot = st.container()
-    table = screen["empirical"]
-    with st.expander("Interval estimates and help", on_change="rerun") as panel:
-        if panel.open:
-            st.caption("A downward zero crossing suggests reversion. Flat diffusion suggests constant volatility. "
-                       "Sparse intervals and dependence can weaken the evidence. SE means approximate standard error.")
-            st.dataframe(table.rename(columns={"size": "Count", "start_mean": "Mean start"}), alt="Empirical coefficients by interval")
+    table = study["empirical"]
     curves, roots, label = [], [], None
     try:
         fitted = state.get("fitted", {})
         ids = saved_fits(history, fitted) if saved else [fitted["id"]] if fitted else []
         if ids:
-            grid = np.linspace(screen["spread"].min(), screen["spread"].max(), 401)
+            grid = np.linspace(study["spread"].min(), study["spread"].max(), 401)
         elif not saved:
-            curves = edit_model(screen)
+            curves = edit_model(study)
         for i in ids:
             record = history[i]
             active = i == fitted.get("id")
-            model = fitted["model"] if active else main.stored_model(screen, record)
+            model = fitted["model"] if active else main.stored_model(study, record)
             curves.append((f"Fit {i}" if saved else "Fitted", grid, *model.coefficients(grid)))
             if len(ids) > 1:
                 continue
             fit_details(record, model)
             roots = record["checks"]["roots"]
             label = "Exact one-step" if model.transition else "Approximate one-step"
-            table, errors = (fitted["table"], fitted["errors"]) if active else validation(screen["spread"], model, table)
+            table, errors = (fitted["table"], fitted["errors"]) if active else validation(study["spread"], model, table)
             st.write(f"In-sample standardized errors · mean {record['mean']:.4g} · SD {record['sd']:.4g}")
+            with st.expander("Observed and predicted interval moments"):
+                columns = ["size", "drift", "step_drift", "diffusion", "step_diffusion"]
+                st.dataframe(table[columns].style.format(precision=5, na_rep=""), alt="Same-step interval comparison")
             if st.checkbox("Show initial curves", key=f"initial_{i}"):
                 curves.append(("Initial", grid, *models.build_model(record["spec"]).coefficients(grid)))
             with st.expander("Prediction errors and autocorrelation", on_change="rerun") as panel:
@@ -554,11 +536,12 @@ def model_view(screen):
                     figure(lambda: error_plot(errors), "Errors by observation date and autocorrelation of errors and squares")
         if fitted and not saved:
             issues = fitted["checks"]
-            reviewed = not issues["warnings"] or fitted["accepted"] or st.checkbox(
-                "I have addressed the unresolved warnings.", key="risk_review")
+            st.caption("Check for changes in volatility and equilibrium. Acceptance enables conditional research only.")
+            reviewed = fitted["accepted"] or st.checkbox(
+                "I reviewed the fit, domain and warnings and have no unresolved concerns.", key="risk_review")
             with st.container(horizontal=True):
-                st.button("Modify", on_click=manage_fit, args=(history[fitted["id"]],))
-                action = "Analysis" if fitted["accepted"] else "Accept fit"
+                st.button("Revise model", on_click=manage_fit, args=(history[fitted["id"]],))
+                action = "Analysis" if fitted["accepted"] else "Accept for analysis"
                 if st.button(action, type="primary", disabled=bool(issues["blocks"]) or not reviewed):
                     if not fitted["accepted"]:
                         main.accept_fit(fitted, reviewed=reviewed)
@@ -567,12 +550,14 @@ def model_view(screen):
     except ERRORS as exc:
         st.error(f"Check the equation and its domain. {exc}")
     with plot:
-        figure(lambda: diagnostic_figure(table, screen["dt"], curves, roots, label),
+        figure(lambda: diagnostic_figure(table, study["dt"], curves, roots, label, unit=study["spread"].attrs["unit"]),
                "Drift, diffusion, approximate standard errors and observation counts by starting spread")
 
 
-def execution_rules():
-    st.caption("Entry, stop and scale are distances in bp. Fraction is the share of the gap to close.")
+def execution_rules(unit):
+    st.caption(f"Enter long below equilibrium or short above it. Entry, stop and scale are distances in {unit}. "
+               "Fraction sets the target share of the gap. A scale reduces size by half inside that distance. "
+               "Leave stop or scale blank to omit it. All rules share simulated paths.")
     defaults = pd.DataFrame([dict(entry=0., fraction=.5, stop=np.nan, quantity=1., scale=np.nan)])
     edited = st.data_editor(state.get("rule_table", defaults), num_rows="dynamic", hide_index=True,
                             alt="Execution rules to compare on the same simulated paths")
@@ -586,6 +571,7 @@ def execution_rules():
 
 def analysis_view(fitted):
     model = fitted["model"]
+    unit = fitted["spread"].attrs["unit"]
     with st.expander("Accepted fit details", on_change="rerun") as panel:
         if panel.open:
             fit_details(state.history[fitted["id"]], model)
@@ -608,9 +594,21 @@ def analysis_view(fitted):
         output = outputs[kind]
         if "failed" in output:
             st.write(f"Failed refits · {output['failed']} of {options['count']}")
-        st.dataframe(output["table"], alt=f"{label} for the accepted fit")
+            if "se" not in output["table"]:
+                st.warning(f"Uncertainty withheld. At least {MIN_BOOTSTRAP} successful refits are needed for the 2.5% tails.")
+        if "half_life" in output:
+            half = output["half_life"]
+            st.write(f"OU half-life · {half:.6g} model time units ({half/model.dt:.2f} observations) · "
+                     f"Stationary SD {output['stationary_sd']:.6g} {unit}")
+        labels = {"net": f"Expected net change ({unit})", "sd": f"SD ({unit})", "mean": f"Mean ({unit})",
+                  "p_loss": "Probability of loss", "sharpe": "Horizon Sharpe", "p_hit": "Cumulative hit probability",
+                  "mean_time_given_hit": "Mean time among hits", "censored": "Unhit paths", "barrier": f"Barrier ({unit})"}
+        table = output["table"].rename(columns=labels)
+        if kind == "bootstrap":
+            table["Unit"] = parameter_units(model, unit)
+        st.dataframe(table, alt=f"{label} for the accepted fit")
         if output.get("figure") is not None:
-            figure(output["figure"], "Conditional spread densities at the selected horizons")
+            figure(output["figure"], "Conditional densities at the selected horizons")
         if output["accuracy"] is not None:
             with st.expander("Euler step refinement"):
                 st.caption("Both moments agreed within approximate simultaneous 99% Monte Carlo bands "
@@ -625,8 +623,12 @@ def analysis_settings(kind, fitted):
     def number(name, label, *args, **kwargs):
         opts[name] = st.number_input(label, *args, key=f"{kind}_{name}", persist_state="session", **kwargs)
 
-    st.caption(f"Last spread {spread.iloc[-1]:.6g} bp · Δt = {model.dt:g} per retained observation" if kind != "bootstrap"
-               else "Refit paths from the first observed level to estimate parameter uncertainty.")
+    unit = spread.attrs["unit"]
+    st.caption(f"Current level {spread.iloc[-1]:.6g} {unit} · Δt = {model.dt:g} per observation")
+    if kind == "bootstrap":
+        st.caption("Simulate and refit the same specification from the first observed level.")
+    elif kind == "forecast":
+        st.caption("Conditional on the fitted parameters. The intervals exclude parameter uncertainty.")
     if kind in ("forecast", "risk"):
         text = st.text_input("Horizons in observations", "1, 5, 10", key=kind+"_horizons", persist_state="session")
         opts["horizons"] = [int(h) for h in text.split(",")]
@@ -635,18 +637,23 @@ def analysis_settings(kind, fitted):
     if kind in ("rules", "passage"):
         number("steps", "Deadline in observations", 1, value=20)
     if kind == "passage":
-        number("level", "Barrier (bp)", value=None, step=.1)
-        st.caption("Crossings are monitored at observation dates. Mean time includes hits only.")
+        number("level", f"Barrier ({unit})", value=None, step=.1)
+        st.caption("Monitor once per observation. Unhit paths count in the denominator. "
+                   "A crossing before the deadline can occur even if the final level is back on the starting side.")
     if kind in ("rules", "risk"):
         with st.container(horizontal=True):
-            number("cost", "Cost per unit traded (bp)", 0.)
-            number("carry", "Carry per long unit per time (bp)", value=0.)
+            number("cost", f"Cost per side ({unit})", 0.)
+            number("carry", f"Carry per long unit per model time ({unit})", value=0.)
+        st.caption(f"Round trip {2*opts['cost']:g} {unit} per unit. Results describe quote exposure before funding or hedging.")
         if kind == "risk":
-            number("quantity", "Signed quantity", value=1.)
+            side = st.radio("Exposure", ["Long", "Short"], horizontal=True, key="side", persist_state="session")
+            number("quantity", "Exposure size", 0., value=1.)
+            if side == "Short":
+                opts["quantity"] *= -1
         else:
-            number("equilibrium", "Equilibrium (bp)", value=None, step=.1)
-            number("delay", "Fill delay", 0, opts["steps"]-1, min(1, opts["steps"]-1))
-            opts["rules"] = execution_rules()
+            number("equilibrium", f"Equilibrium ({unit})", value=None, step=.1)
+            number("delay", "Fill delay (observations)", 0, opts["steps"]-1, min(1, opts["steps"]-1))
+            opts["rules"] = execution_rules(unit)
     if model.transition is None or kind not in ("forecast", "risk"):
         with st.expander("Simulation settings"):
             number("count", "Paths", 2, value=main.PATHS.get(kind, main.PATHS["default"]))
@@ -656,31 +663,35 @@ def analysis_settings(kind, fitted):
     return opts
 
 
-st.set_page_config(page_title="Chapter 2 · Spread research", layout="centered")
-step = state.setdefault("step", "Data")
-st.title(step)
+st.set_page_config(page_title="Chapter 2 · Relative value", layout="centered")
+step = state.setdefault("step", "Trade idea")
 try:
-    if step == "Data":
-        data_view()
+    if step == "Trade idea":
+        trade_menu()
     else:
-        screen = state.screen
-        pair = screen["pair"]
-        spread = screen["spread"]
-        name = " and ".join(pair.columns) if step == "Spread" else spread.name
-        active = f" · Active fit {state.fitted['id']}" if "fitted" in state else ""
-        st.caption(f"{name} (bp) · {pair.index[0]:%Y-%m-%d} to {pair.index[-1]:%Y-%m-%d} · {len(pair):,} observations{active}")
+        st.title(step)
         with st.container(horizontal=True):
-            st.button("Edit inputs", on_click=state.update, kwargs={"step": "Data"})
+            st.button("Trade ideas", on_click=state.update, kwargs={"step": "Trade idea"})
+            if step != "Data":
+                st.button("Edit inputs", on_click=state.update, kwargs={"step": "Data"})
             if step == "Model":
-                st.button("Return to diagnostics", on_click=state.update, kwargs={"step": "Spread"})
+                st.button("Return to diagnostics", on_click=state.update, kwargs={"step": "Diagnostics"})
             if step == "Analysis":
                 st.button("Review model", on_click=state.update, kwargs={"step": "Model"})
-        if step == "Analysis":
-            analysis_view(state.fitted)
-        elif step == "Spread":
-            spread_view(screen)
+        if step == "Data":
+            data_view()
         else:
-            model_view(screen)
+            study = state.study
+            s = study["spread"]
+            st.caption(f"{s.name} ({s.attrs['unit']}) · {s.index[0]:%Y-%m-%d} to {s.index[-1]:%Y-%m-%d} · {len(s):,} observations")
+            if state.get("note"):
+                st.text(state.note)
+            if step == "Diagnostics":
+                diagnostics_view(study)
+            elif step == "Model":
+                model_view(study)
+            else:
+                analysis_view(state.fitted)
 except ERRORS as exc:
     if step == "Data":
         reset("data")

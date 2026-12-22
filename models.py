@@ -333,15 +333,15 @@ def assess(model, spread):
         f, _ = model.coefficients(wider)
     except (ValueError, ArithmeticError) as exc:
         raise ValueError(f"Extrapolation check failed. {exc}") from exc
-    return assess_drift(model, grid, wider, f)
+    return assess_drift(model, grid, wider, f, spread.attrs.get("unit", "quote units"))
 
 
-def assess_drift(model, grid, wider, f):
+def assess_drift(model, grid, wider, f, unit="quote units"):
     """Use coefficients already checked on the sample and both grids."""
     p = model.params
     drift, diffusion = model.forms
     positive = model.domain == "positive"
-    facts = [f"Checked all observations and a wider range from {wider[0]:.6g} to {wider[-1]:.6g} bp."]
+    facts = [f"Checked all observations and a finite grid from {wider[0]:.6g} to {wider[-1]:.6g} {unit}."]
     warnings, blocks = [], []
     roots, poly = _roots(model, wider, f)
     roots = sorted({r for r in roots if not positive or r > 0})
@@ -359,9 +359,9 @@ def assess_drift(model, grid, wider, f):
             kind = "locally restoring"
         else:
             kind = "repelling" if left < 0 < right else "inconclusive"
-        facts.append(f"Drift zero at {root:.6g} bp is {kind}.")
+        facts.append(f"Drift zero at {root:.6g} {unit} is {kind}.")
         if not grid[0] <= root <= grid[-1]:
-            warnings.append(f"The root at {root:.6g} bp is outside the sample.")
+            warnings.append(f"The root at {root:.6g} {unit} is outside the sample.")
     if len(roots) > 1:
         warnings.append("Multiple equilibria. Review the relevant region and both tails.")
     if poly is None and np.ptp(f) == 0:
@@ -394,7 +394,7 @@ def assess_drift(model, grid, wider, f):
     if poly is None:
         warnings.append("A numerical search can miss roots and cannot establish tail behavior.")
     if model.forms == ("Linear", "Constant"):
-        facts.append(f"OU has stationary variance {p['sigma']**2/(2*p['kappa']):.6g} bp². "
+        facts.append(f"OU has stationary SD {p['sigma']/np.sqrt(2*p['kappa']):.6g} {unit}. "
                      "Finite-horizon risk depends on the horizon.")
     elif model.forms == ("Linear", "Square root"):
         facts.append("CIR has a stationary gamma law for positive parameters.")

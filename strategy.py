@@ -3,22 +3,28 @@
 import numpy as np
 import pandas as pd
 
-from mean_reversion import forecasts, simulate
-
-
-def _sharpe(mean, sd):
-    return np.divide(mean, sd, out=np.full_like(mean, np.nan, dtype=float), where=sd > 0)
+from mean_reversion import conditional_outcomes, simulate
 
 
 def horizon_risk(model, start, horizons, quantity, *, cost=0., carry=0., **simulation):
-    """Signed quantity, immediate entry and liquidation at each observation horizon."""
-    if cost < 0:
-        raise ValueError("Cost cannot be negative.")
-    forecast = forecasts(model, start, horizons, **simulation)
-    change = forecast["mean"] - start + carry*forecast.index
-    net = quantity*change - 2*abs(quantity)*cost
-    sd = abs(quantity)*forecast.sd
-    return pd.DataFrame({"net": net, "sd": sd, "sharpe": _sharpe(net, sd)})
+    """Signed exposure, immediate entry and liquidation at each observation horizon."""
+    if not np.isfinite([quantity, cost, carry]).all() or quantity == 0 or cost < 0:
+        raise ValueError("Use finite inputs, a nonzero signed quantity and a nonnegative cost per side.")
+    rows = []
+    for h, law, values in conditional_outcomes(model, start, horizons, **simulation):
+        offset = quantity*carry*h - 2*abs(quantity)*cost
+        if law is not None:
+            mean = quantity*(law.mean()-start) + offset
+            sd = abs(quantity)*law.std()
+            breakeven = start - offset/quantity
+            loss = law.cdf(breakeven) if quantity > 0 else law.sf(breakeven)
+        else:
+            net = quantity*(values-start) + offset
+            mean, sd, loss = net.mean(), net.std(ddof=1), (net < 0).mean()
+        if not np.isfinite([mean, sd, loss]).all() or sd <= 0:
+            raise ValueError("Invalid conditional risk. Check the horizon, model and exposure.")
+        rows.append(dict(time=h, net=mean, sd=sd, p_loss=loss, sharpe=mean/sd))
+    return pd.DataFrame(rows).set_index("time")
 
 
 def execute_paths(paths, equilibrium, *, entry=0., fraction=.5, stop=None, scale=None,
@@ -29,10 +35,12 @@ def execute_paths(paths, equilibrium, *, entry=0., fraction=.5, stop=None, scale
     If scale is set, hold half size inside that distance from equilibrium and full
     size outside. Close all remaining positions at the last observation.
     """
+    if not np.isfinite([equilibrium, entry, fraction, quantity, cost, carry, dt]).all():
+        raise ValueError("Execution settings must be finite.")
     if not (0 < fraction <= 1 and entry >= 0 and quantity > 0 and cost >= 0 and dt > 0):
         raise ValueError("Invalid execution parameters.")
-    if (stop is not None and stop <= 0) or (scale is not None and scale <= 0):
-        raise ValueError("Stop and scaling distances must be positive.")
+    if any(v is not None and not 0 < v < np.inf for v in (stop, scale)):
+        raise ValueError("Stop and scaling distances must be finite and positive.")
     n, length = paths.shape
     last = length-1
     if not isinstance(delay, int) or not 0 <= delay < last:
@@ -88,7 +96,7 @@ def compare_rules(model, start, equilibrium, steps, rules, *, cost=0., carry=0.,
         pnl = trades.net
         entered = trades.reason != "no_entry"
         mean, sd = pnl.mean(), pnl.std(ddof=1)
-        rows[name] = dict(net=mean, sd=sd, sharpe=float(_sharpe(mean, sd)),
+        rows[name] = dict(net=mean, sd=sd, sharpe=mean/sd if sd > 0 else np.nan,
                           p_loss=(pnl < 0).mean(), turnover=trades.turnover.mean(),
                           holding_given_entry=trades.loc[entered, "holding"].mean(),
                           p_target=(trades.reason == "target").mean(),

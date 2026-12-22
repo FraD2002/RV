@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.stats import norm
+from scipy.stats import gamma, invgamma, norm
 from statsmodels.tsa.stattools import acf
 
 from data import check_grid
@@ -145,7 +145,7 @@ def error_plot(errors):
     return fig
 
 
-def diagnostic_figure(table, dt, curves=(), roots=(), step_label=None, unit="bp"):
+def diagnostic_figure(table, dt, curves=(), roots=(), step_label=None, unit="quote units"):
     """Overlay smooth curves on fixed intervals. Each curve can omit either component."""
     fig, axes = plt.subplots(3, 1, figsize=(9, 7), sharex=True, layout="constrained")
     for i, (ax, key, scale) in enumerate(zip(axes, ["drift", "diffusion"], ["time", "√time"])):
@@ -157,15 +157,16 @@ def diagnostic_figure(table, dt, curves=(), roots=(), step_label=None, unit="bp"
                 ax.plot(grid, curve, ls=style, label=label)
         if step_label:
             ax.plot(table.index, table["step_"+key], "x:", label=step_label)
-        ax.set_ylabel(f"{key.title()} ({unit}/{scale})")
+        period = scale.replace("time", "observation") if dt == 1 else scale
+        ax.set_ylabel(f"{key.title()} ({unit}/{period})")
         ax.legend(fontsize="small", ncol=2)
     axes[0].axhline(0, color="grey", lw=.8)
     for root in roots:
         axes[0].axvline(root, color="grey", ls=":", lw=1)
     axes[2].bar(table.index, table["size"], width=.85*(table.right-table.left))
-    axes[2].set(xlabel=f"Starting spread ({unit}) · interval midpoint", ylabel="Observations",
+    axes[2].set(xlabel=f"Starting level ({unit}) · interval midpoint", ylabel="Observations",
                 xlim=(table.left.iloc[0], table.right.iloc[-1]))
-    fig.suptitle(f"Spread diagnostics · Δt = {dt:g} per observation")
+    fig.suptitle(f"Empirical coefficients · Δt = {dt:g} per observation")
     return fig
 
 
@@ -175,7 +176,7 @@ def diagnose(s, bins=12, *, dt=None, model=None):
     elif model is not None and dt != model.dt:
         raise ValueError("The diagnostic and model time steps must match.")
     table = buckets(s, bins, dt)
-    unit = s.attrs.get("unit", "bp")
+    unit = s.attrs.get("unit", "quote units")
     if model is None:
         return table, diagnostic_figure(table, dt, unit=unit)
     table, _ = validation(s, model, table)
@@ -186,8 +187,60 @@ def diagnose(s, bins=12, *, dt=None, model=None):
     return table, diagnostic_figure(table, dt, curves, step_label=step_label, unit=unit)
 
 
+def _fit_ou(model, x, y):
+    """Conditional AR(1) MLE with a one-dimensional profile for active bounds."""
+    from scipy.optimize import minimize_scalar
+    from models import _ou_factors
+
+    # Subtract a reference first so a constant regressor centers to exactly zero.
+    u, v = x-x[0], y-y[0]
+    center = u.mean()
+    u -= center
+    v -= v.mean()
+    if np.linalg.matrix_rank(np.column_stack((u, v))) < 2:
+        raise ValueError("OU estimation needs varying starting levels and nonzero innovation variance.")
+    slope = (u @ v) / (u @ u)
+    if not 0 < slope < 1:
+        raise ValueError(f"No interior OU estimate. The AR(1) slope {slope:g} must lie strictly between 0 and 1.")
+    speed = -np.log(slope)/model.dt
+    change = y-x
+    drift = change.mean()
+    bounds = model.bounds or {}
+
+    def profile(kappa):
+        # At fixed speed the conditional mean is x + fraction*(mu-x).
+        fraction, factor = _ou_factors(kappa, model.dt)
+        mean = x[0] + (center + drift/fraction)
+        mu = np.clip(mean, *bounds.get("mu", (None, None)))
+        mse = np.mean((change - fraction*(mu-x))**2)
+        scale = np.sqrt(mse/factor)
+        sigma = np.clip(scale, *bounds.get("sigma", (None, None)))
+        variance = sigma**2 * factor
+        loss = np.log(variance) + mse/variance
+        return loss, dict(kappa=kappa, mu=mu, sigma=sigma), mu != mean or sigma != scale
+
+    loss, params, constrained = profile(speed)
+    low, high = bounds.get("kappa", (None, None))
+    if constrained or (low is not None and speed < low) or (high is not None and speed > high):
+        # Beyond this speed the one-step slope is indistinguishable from zero.
+        limit = -np.log(np.finfo(float).eps)/model.dt
+        lo, hi = low or np.finfo(float).eps/model.dt, min(high or limit, limit)
+        if not 0 < lo < hi:
+            raise ValueError("The speed bounds leave no numerically identifiable OU slope.")
+        opt = minimize_scalar(lambda k: profile(k)[0], bounds=(lo, hi), method="bounded",
+                              options={"xatol": np.finfo(float).eps/model.dt})
+        loss, params, _ = min(map(profile, (lo, opt.x, hi)), key=lambda row: row[0])
+        if not opt.success or params["kappa"] == limit or loss > profile(model.params["kappa"])[0] + 1e-12:
+            raise ValueError("Constrained OU likelihood is unreliable. Check the bounds and time step.")
+    if not np.isfinite(loss):
+        raise ValueError("The OU likelihood is nonfinite. Check the data scale and time step.")
+    return replace(model, params=params)
+
+
 def fit(s, model):
     """Maximize the conditional likelihood on consecutive observations only."""
+    from models import ou
+
     check_grid(s)
     values = s.to_numpy(dtype=float)
     x, y = values[:-1], values[1:]
@@ -195,6 +248,10 @@ def fit(s, model):
     model.coefficients(values)
     if not names or len(x) < len(names):
         raise ValueError("Provide initial parameters and at least one transition per parameter.")
+    if values.min() == values.max():
+        raise ValueError("A constant series cannot identify a diffusion.")
+    if model.transition is ou:
+        return _fit_ou(model, x, y)
     grid = np.r_[values[-1], np.linspace(values.min(), values.max(), 401)]
     model.coefficients(grid)
     initial = np.asarray(list(model.params.values()), dtype=float)
@@ -300,6 +357,10 @@ def refinement(model, start, steps, count, seed, substeps):
                          "Coarse": coarse[:, -1], "Fine": fine[:, -1], "SE of difference": se[:, -1]})
 
 
+# At least one expected draw per 2.5% tail of the reported interval.
+MIN_BOOTSTRAP = 40
+
+
 def bootstrap(s, model, count=200, seed=None, substeps=1):
     """Refit the same specification on paths with the calibration sample's length and clock."""
     check_grid(s)
@@ -307,37 +368,64 @@ def bootstrap(s, model, count=200, seed=None, substeps=1):
     for path in simulate(model, s.iloc[0], len(s)-1, count, seed, substeps):
         try:
             estimates.append(fit(pd.Series(path), model).params)
-        except ValueError:
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
             continue
-    if not estimates:
-        raise ValueError(f"All {count} bootstrap refits failed. Review the equation and starting values.")
-    draws = pd.DataFrame(estimates)
-    base = pd.Series(model.params)
-    summary = pd.DataFrame({"fit": base, "bias": draws.mean()-base, "se": draws.std(),
-                            "p025": draws.quantile(.025), "p975": draws.quantile(.975)})
-    return summary, count-len(draws)
+    summary = pd.DataFrame({"fit": pd.Series(model.params)})
+    if len(estimates) >= MIN_BOOTSTRAP:
+        draws = pd.DataFrame(estimates)
+        summary = summary.assign(bias=draws.mean()-summary["fit"], se=draws.std(),
+                                 p025=draws.quantile(.025), p975=draws.quantile(.975))
+    return summary, count-len(estimates)
 
 
-def forecasts(model, start, horizons, *, ax=None, count=10000, seed=None, substeps=1):
-    """Horizons count observations. Supply a Matplotlib axis to plot conditional densities."""
+def conditional_outcomes(model, start, horizons, *, count=10000, seed=None, substeps=1):
+    """Yield the exact law or samples from common paths at each observation horizon."""
     model.coefficients(start)
     steps = np.asarray(horizons)
     if steps.ndim != 1 or not steps.size or steps.dtype.kind not in "iu" or (steps < 1).any():
         raise ValueError("Use positive integer observation horizons.")
+    paths = None
     if model.transition is None:
+        if count < 2:
+            raise ValueError("At least two paths are required to estimate conditional risk.")
         paths = simulate(model, start, steps.max(), count, seed, substeps)
-    rows = []
     for step in steps:
         h = step * model.dt
-        if model.transition is not None:
-            law = model.transition(start, h, model.params)
+        if paths is None:
+            yield h, model.transition(start, h, model.params), None
+        else:
+            yield h, None, paths[:, step]
+
+
+def stationary_law(model):
+    """Analytic invariant densities for supported mean-reverting diffusions."""
+    from models import cir, ou
+
+    p = model.params
+    if model.transition is ou:
+        return norm(p["mu"], p["sigma"]/np.sqrt(2*p["kappa"]))
+    if model.transition is cir:
+        scale = p["sigma"]**2/(2*p["kappa"])
+        return gamma(p["mu"]/scale, scale=scale)
+    if model.forms == ("Linear", "Proportional") and p["mu"] > 0:
+        ratio = 2*p["kappa"]/p["sigma"]**2
+        return invgamma(1+ratio, scale=ratio*p["mu"])
+
+
+def forecasts(model, start, horizons, *, ax=None, count=10000, seed=None, substeps=1):
+    """Forecast moments and conditional intervals at the fitted parameter values."""
+    def density(axis, law, label, style="-"):
+        grid = np.linspace(*law.ppf([.001, .999]), 300)
+        axis.plot(grid, law.pdf(grid), style, label=label)
+
+    rows = []
+    for h, law, values in conditional_outcomes(model, start, horizons, count=count, seed=seed, substeps=substeps):
+        if law is not None:
             mean, sd = law.mean(), law.std()
             low, high = law.ppf([.025, .975])
             if ax is not None:
-                grid = np.linspace(*law.ppf([.001, .999]), 300)
-                ax.plot(grid, law.pdf(grid), label=f"t = {h:g}")
+                density(ax, law, f"t = {h:g}")
         else:
-            values = paths[:, step]
             mean, sd = values.mean(), values.std(ddof=1)
             low, high = np.quantile(values, [.025, .975])
             if ax is not None:
@@ -346,7 +434,11 @@ def forecasts(model, start, horizons, *, ax=None, count=10000, seed=None, subste
             raise ValueError("The forecast distribution is numerically invalid. Review the horizon and parameters.")
         rows.append(dict(time=h, mean=mean, sd=sd, p025=low, p975=high))
     if ax is not None:
-        ax.set(xlabel="Spread", ylabel="Conditional density")
+        reference = stationary_law(model)
+        if reference is not None:
+            density(ax, reference, "Stationary", "--")
+        ax.axvline(start, color="grey", label=f"Current {start:g}")
+        ax.set(xlabel="Level", ylabel="Probability density")
         ax.legend()
     return pd.DataFrame(rows).set_index("time")
 
@@ -358,3 +450,16 @@ def passage(paths, level, dt=1.):
         raise ValueError("A common start, finite barrier and positive time step are required.")
     hit = paths >= level if level >= start else paths <= level
     return np.where(hit.any(axis=1), hit.argmax(axis=1)*dt, np.inf)
+
+
+def passage_table(paths, level, dt=1.):
+    """Keep censored paths in each probability denominator. Average only observed hits."""
+    times = passage(paths, level, dt)
+    observations = np.arange(1, paths.shape[1])
+    deadlines = observations * dt
+    hits = np.sort(times[np.isfinite(times)])
+    counts = np.searchsorted(hits, deadlines, side="right")
+    total = np.r_[0., hits.cumsum()][counts]
+    means = np.divide(total, counts, out=np.full(len(counts), np.nan), where=counts > 0)
+    return pd.DataFrame(dict(observations=observations, time=deadlines, barrier=level,
+                             p_hit=counts/len(times), censored=len(times)-counts, mean_time_given_hit=means))

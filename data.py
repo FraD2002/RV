@@ -1,18 +1,22 @@
-"""Read raw exports without changing them. Align only the two selected series."""
+"""Read raw exports without changing them. Align only the selected quotes."""
 
 import csv
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO, StringIO
 from pathlib import Path
 import re
+from typing import cast
 
 import numpy as np
 import pandas as pd
+from pandas.util import hash_pandas_object
 
 
 RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
 FACTORS = {"bp": 1, "percent": 100, "decimal": 10000}
+VOL_FACTORS = {f"{unit}/√year": factor for unit, factor in FACTORS.items()}
 MISSING = {"", "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "."}
 DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
@@ -46,10 +50,10 @@ class CSVFile:
     def position(self, column):
         if isinstance(column, int) and column in self.labels:
             return column
-        for pos, label in self.labels.items():
-            if label == column:
-                return pos
-        raise ValueError(f"Choose a column in {self.name} from {list(self.labels.values())}.")
+        matches = [pos for pos, label in self.labels.items() if label == column]
+        if len(matches) == 1:
+            return matches[0]
+        raise ValueError(f"Choose a unique column in {self.name} by position or name from {list(self.labels.values())}.")
 
 
 def _delimiter(sample):
@@ -203,23 +207,28 @@ def check_grid(series):
         raise ValueError("Dates are duplicated or out of order.")
     if pd.api.types.is_numeric_dtype(index) and not np.all(np.diff(index) == 1):
         raise ValueError("Irregular observation intervals.")
-    if isinstance(index, pd.DatetimeIndex) and len(index):
-        if "sessions" in series.attrs:
-            sessions = pd.DatetimeIndex(series.attrs["sessions"])
-            expected = sessions[(sessions >= index[0]) & (sessions <= index[-1])]
-        else:
-            expected = pd.bdate_range(index[0], index[-1])
+    if isinstance(index, pd.DatetimeIndex) and len(index) and "sessions" in series.attrs:
+        sessions = pd.DatetimeIndex(series.attrs["sessions"])
+        expected = sessions[(sessions >= index[0]) & (sessions <= index[-1])]
         if not index.equals(expected):
             raise ValueError("Check for missing or unexpected observation dates.")
     if not np.isfinite(series.to_numpy(dtype=float)).all():
         raise ValueError("Missing or non-finite values.")
 
 
+def series_key(series):
+    """Bind results to the selected values, dates and quote definition."""
+    hashes = cast(Callable, hash_pandas_object)(series)
+    digest = sha256(hashes.to_numpy().tobytes())
+    digest.update(repr((series.name, series.attrs)).encode())
+    return digest.hexdigest()
+
+
 def _leg(source, column):
     if isinstance(source, pd.DataFrame):
-        quote = source[column]
+        quote = source.get(column)
         if not isinstance(quote, pd.Series):
-            raise ValueError("Select a unique DataFrame column.")
+            raise ValueError(f"Select an existing, unique DataFrame column. Check {column!r}.")
         dates = pd.to_datetime(source.index, errors="coerce")
         if not dates.equals(dates.normalize()):
             raise ValueError("Daily dates without times are required.")
@@ -227,7 +236,8 @@ def _leg(source, column):
         values = pd.to_numeric(quote, errors="coerce").to_numpy(dtype=float)
         leg = pd.DataFrame(dict(date=dates, raw=raw, value=values, original_date=source.index))
         leg.index += 1
-        return leg, str(column), "DataFrame", (id(source), column)
+        identity = (series_key(quote), source.columns.get_loc(column))
+        return leg, str(column), str(source.attrs.get("source") or "DataFrame"), identity
     pos = source.position(column)
     date_pos = source.settings["date_column"]
     for key in (date_pos, pos):
@@ -238,7 +248,7 @@ def _leg(source, column):
     return leg, source.labels[pos], source.name, (source.digest, pos)
 
 
-def _clean(leg, name, file, unit, details):
+def _clean(leg, name, file, factor, details):
     def flag(mask, reason, fix, field="raw"):
         rows = leg.loc[mask]
         if len(rows):
@@ -246,13 +256,11 @@ def _clean(leg, name, file, unit, details):
                                          "Date": rows.date, "Value": rows[field].astype(str),
                                          "Reason": reason, "Action": fix}))
 
-    if unit not in FACTORS:
-        raise ValueError("Choose bp, percent or decimal for each series.")
     flag(leg.date.isna(), "Invalid date", "Correct date or format", "original_date")
     missing = leg.raw.str.strip().str.lower().isin(MISSING)
     flag(missing, "Missing quote", "Check the source")
     flag(~missing & leg.value.isna(), "Malformed quote", "Check the number separators")
-    leg["value"] *= FACTORS[unit]
+    leg["value"] *= factor
     flag(np.isinf(leg.value), "Infinite quote", "Supply a finite value")
     leg.loc[~np.isfinite(leg.value), "value"] = np.nan
     duplicate = leg.date.notna() & leg.date.duplicated(keep="last")
@@ -281,14 +289,16 @@ def _frequency(offset):
     return (code, offset.n)
 
 
-def _check_frequency(dates, report):
-    gaps = [d.to_series().diff().dt.days.dropna() for d in dates[:2]]
-    dx, dy = report["spacing"] = tuple(g.median() if len(g) >= 2 else None for g in gaps)
-    if dx and dy and max(dx, dy) >= 2 * min(dx, dy):
+def _check_frequency(dates, report, calendar=None):
+    gaps = [d.to_series().diff().dt.days.dropna() for d in dates]
+    spacing = report["spacing"] = tuple(g.median() if len(g) >= 2 else None for g in gaps)
+    observed = [gap for gap in spacing if gap is not None]
+    if len(observed) == 2 and max(observed) >= 2 * min(observed):
         report["warning"] = "Typical date gaps differ. Check the original sampling frequencies."
 
     # Compare regular schedules and check for entirely disjoint ranges of elapsed days.
-    regular = [pd.DatetimeIndex(d, freq="infer").freq for d in dates if len(d) >= 3]
+    schedules = dates if calendar is None else [*dates, calendar]
+    regular = [pd.DatetimeIndex(d, freq="infer").freq for d in schedules if len(d) >= 3]
     frequencies = {_frequency(freq) for freq in regular if freq}
     disjoint = (all(len(g) >= 3 for g in gaps)
                 and max(g.min() for g in gaps) > min(g.max() for g in gaps))
@@ -302,17 +312,20 @@ def _overlap(legs, start, end, report):
     first = max(first, pd.Timestamp(start)) if start is not None else first
     last = min(last, pd.Timestamp(end)) if end is not None else last
     report["interval"] = (first, last)
-    union = legs[0].index.union(legs[1].index).sort_values()
-    report["earlier rows excluded"] = list(union[union < first])
-    report["later rows excluded"] = list(union[union > last])
+    aligned = pd.concat(dict(zip("XY", legs)), axis=1, sort=True)
+    dates = pd.DatetimeIndex(aligned.index)
+    report["earlier rows excluded"] = list(dates[dates < first])
+    report["later rows excluded"] = list(dates[dates > last])
     if first > last:
         report["issues"].append("No overlap. Select series and dates with a shared history.")
-    union = union[(union >= first) & (union <= last)]
-    aligned = pd.DataFrame(dict(zip("XY", legs)), index=union)
-    a, b = aligned.X.notna(), aligned.Y.notna()
-    report["counts"] = {"both": int((a & b).sum()), "only X": int((a & ~b).sum()),
-                        "only Y": int((~a & b).sum()), "neither": int((~a & ~b).sum())}
-    report["incomplete rows excluded"] = list(union[~(a & b)])
+    aligned = aligned.loc[first:last]
+    if len(legs) == 1:
+        report["counts"] = {"available": int(aligned.X.count()), "missing": int(aligned.X.isna().sum())}
+    else:
+        a, b = aligned.X.notna(), aligned.Y.notna()
+        report["counts"] = {"both": int((a & b).sum()), "only X": int((a & ~b).sum()),
+                            "only Y": int((~a & b).sum()), "neither": int((~a & ~b).sum())}
+    report["incomplete rows excluded"] = list(aligned.index[aligned.isna().any(axis=1)])
     return aligned
 
 
@@ -320,86 +333,105 @@ def _align(legs, sessions, start, end, clock, confirmed, report):
     issues = report["issues"]
     if any(s.count() == 0 for s in legs):
         issues.append("Each series needs dated numeric quotes. Check the import settings and missing values.")
-        return pd.DataFrame(columns=["X", "Y"], index=pd.DatetimeIndex([]), dtype=float), pd.DatetimeIndex([])
+        return pd.DataFrame(columns=list("XY"[:len(legs)]), index=pd.DatetimeIndex([]), dtype=float), pd.DatetimeIndex([])
     aligned = _overlap(legs, start, end, report)
     first, last = report["interval"]
     joint = aligned.dropna()
-    if sessions is None:
-        expected = pd.bdate_range(first, last)
-    else:
+    if sessions is not None:
         expected = _calendar(sessions)
         expected = expected[(expected >= first) & (expected <= last)]
+    else:
+        expected = aligned.index
     report["expected_count"] = len(expected)
-    report["absent from both"] = list(expected.difference(aligned.index))
+    absent = "absent from both" if len(legs) == 2 else "Expected dates absent from the source"
+    report[absent] = list(expected.difference(aligned.index))
     off_calendar = "off-calendar dates excluded" if clock == "session" else "off-calendar dates"
     report[off_calendar] = list(aligned.index.difference(expected))
     report["missing sessions"] = list(expected.difference(joint.index))
     for side, s in zip("XY", legs):
         report[f"{side} absent rows"] = list(aligned.index.difference(s.index))
         report[f"Series {side} missing values on recorded dates"] = list(expected.intersection(s.index[s.isna()]))
-    dates = [aligned[side].dropna().index for side in "XY"]
+    dates = [s.dropna().index for _, s in aligned.items()]
     if clock == "session":
-        dates.append(expected)
         if report["missing sessions"]:
-            issues.append("Expected dates lack one or both values. Check the data, provide the expected "
-                          "observation dates or choose a shorter complete period.")
+            issues.append("Quotes are missing on expected dates. Check the data, supply an observation "
+                          "calendar or choose a shorter complete period.")
         joint = joint.loc[joint.index.isin(expected)]
     elif clock == "common":
         expected = joint.index
         if not confirmed:
             issues.append("Inspect the gaps and confirm that each retained date represents one observation.")
     else:
-        raise ValueError("Choose a calendar or use dates with both values.")
+        raise ValueError("Choose a calendar or use common observation dates.")
     gaps = joint.index.to_series().diff().dt.days
     report["gaps"] = gaps[gaps > 1].astype(int).rename("Calendar days since the previous observation")
-    _check_frequency(dates, report)
-    if len(joint) < 4:
-        issues.append("Too few observations for a constant-term ADF test. Extend the shared interval.")
+    _check_frequency(dates, report, expected if clock == "session" else None)
+    if joint.empty and not issues:
+        issues.append("No complete observations. Check the selected dates and quotes.")
     return joint, expected
 
 
-def load_pair(source, x="10Y", y="2Y", unit="bp", sessions=None, *, y_source=None,
-              start=None, end=None, clock="session", confirmed=False, return_report=False):
-    """Align the selected columns by date. Inputs can be exports, parsed files or indexed frames."""
+def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None,
+              start=None, end=None, clock=None, confirmed=True, return_report=False):
+    """Clean one supplied quote or align two quotes, with one conversion per active column."""
     def read(raw):
         return raw if isinstance(raw, (CSVFile, pd.DataFrame)) else parse_csv(raw)
 
+    if clock is None:
+        clock = "common" if sessions is None else "session"
+    if clock == "session" and sessions is None:
+        raise ValueError("Supply the expected dates or use common observation dates.")
+    if y is None and y_source is not None:
+        raise ValueError("Select a second quote for the second file.")
     left = read(source)
-    right = left if y_source is None else read(y_source)
-    selected = [_leg(left, x), _leg(right, y)]
-    if selected[0][3] == selected[1][3]:
-        raise ValueError("Choose two distinct series, including across identical files.")
+    selected = [_leg(left, x)]
+    if y is not None:
+        selected.append(_leg(left if y_source is None else read(y_source), y))
+        if selected[0][3] == selected[1][3]:
+            raise ValueError("Choose two distinct series, including across identical files.")
+    sides = "XY"[:len(selected)]
     names = [s[1] for s in selected]
-    if names[0] == names[1]:
-        names = [f"{side} · {name}" for side, name in zip("XY", names)]
+    if len(set(names)) < len(names):
+        names = [f"{side} · {name}" for side, name in zip(sides, names)]
     if isinstance(unit, str):
-        unit = (unit, unit)
+        unit = (unit,) * len(selected)
     elif isinstance(unit, dict):
-        unit = (unit[x], unit[y])
-    issues, details, legs, examples = [], [], [], []
+        unit = tuple(unit.get(column) for column in (x, y) if column is not None)
+    if not isinstance(unit, (tuple, list)) or len(unit) != len(selected):
+        raise ValueError("Specify a unit for each selected quote.")
+    if all(u in FACTORS for u in unit):
+        factors, output = FACTORS, "bp"
+    elif all(u in VOL_FACTORS for u in unit):
+        factors, output = VOL_FACTORS, "bp/√year"
+    else:
+        raise ValueError("Choose compatible rate units (bp, percent, decimal) or normal volatilities "
+                         "per √year. Black implied volatility requires a separate conversion.")
+    invalid = dict.fromkeys(file for raw, _, file, _ in selected if raw.date.isna().any())
+    issues = [f"{file} has invalid dates. Check the row details." for file in invalid]
+    details, legs, examples = [], [], []
+    calendar = "Recorded observation dates" if clock == "common" else "Supplied observation dates"
     report: dict = dict(issues=issues, counts={}, interval=None, gaps=pd.Series(dtype=int), expected_count=0,
-                        calendar="Every weekday" if sessions is None else "Supplied observation dates")
-    for side, (raw, _, file, _), name, scale in zip("XY", selected, names, unit, strict=True):
-        if raw.date.isna().any():
-            issues.append(f"{file} has invalid dates. Check the row details.")
-        leg = _clean(raw, name, file, scale, details)
+                        calendar=calendar)
+    for side, (raw, _, file, _), name, scale in zip(sides, selected, names, unit):
+        leg = _clean(raw, name, file, factors[scale], details)
         legs.append(leg)
         stale, suspect = _flags(leg.value)
         report[f"Series {side} unchanged for 5 observations"] = stale
         report[f"{side} possible scale errors"] = suspect
     pair, expected = _align([leg.value for leg in legs], sessions, start, end, clock, confirmed, report)
     pair.columns = names
-    for side, leg, (_, _, file, _), name, scale in zip("XY", legs, selected, names, unit):
+    for side, leg, (_, _, file, _), name, scale in zip(sides, legs, selected, names, unit):
         day = pair.index[0] if len(pair) else leg.value.first_valid_index()
         examples.append(dict(Series=f"Series {side}", File=file, Column=name, Unit=scale,
                              Date=day, Original=leg.at[day, "raw"] if day is not None else None,
-                             bp=leg.at[day, "value"] if day is not None else None))
-    report["examples"] = pd.DataFrame(examples)
+                             normalized=leg.at[day, "value"] if day is not None else None))
+    report["examples"] = pd.DataFrame(examples).rename(columns={"normalized": output})
     rows = pd.concat(details, ignore_index=True) if details else pd.DataFrame(columns=["Reason", "File", "Row", "Date"])
     report["details"] = rows
     duplicates = rows[rows.Reason.isin(["Conflicting duplicate", "Duplicate"])]
     report["duplicates excluded"] = list(duplicates.drop_duplicates(["File", "Row"]).Date)
-    pair.attrs = dict(unit="bp", input_units=dict(zip(names, unit)), clock=clock,
+    sources = tuple((file, *identity, label) for _, label, file, identity in selected)
+    pair.attrs = dict(unit=output, input_units=dict(zip(names, unit)), sources=sources, clock=clock,
                       sessions=tuple(expected), incomplete=bool(issues))
     if return_report:
         return pair, report
