@@ -12,7 +12,7 @@ import data
 import main
 import models
 from mean_reversion import diagnostic_figure, error_plot, validation
-from spread import TERMS, plot_details, plot_inputs, series_table, spread_table, test_tables
+from spread import TERMS, plot_details, plot_inputs, series_table, spread_table, test_details
 
 
 state = st.session_state
@@ -28,8 +28,10 @@ def reset(stage):
     if stage != "fit":
         keys.update(("draft", "saved", "equilibrium_review", "positive_review"))
         keys.update(k for k in state if k.startswith("draft:"))
+    if stage in ("data", "screen", "time"):
+        keys.update(("history", "next_fit", "compare_ids", "rule_table"))
     if stage in ("data", "screen"):
-        keys.update(("screen", "history", "next_fit", "compare_ids", "rule_table"))
+        keys.add("screen")
     if stage == "data":
         keys.add("prepared")
     for key in keys:
@@ -188,6 +190,8 @@ def cleaning(pair, report):
     if len(pair):
         st.write(f"{len(pair):,} observations · {pair.index[0]:%Y-%m-%d} to {pair.index[-1]:%Y-%m-%d} · "
                  f"{report['calendar']} ({report['expected_count']:,} expected dates)")
+        step = "the next date with both values" if pair.attrs["clock"] == "common" else "the next scheduled observation"
+        st.caption(f"One step advances to {step}. Elapsed calendar days can vary.")
     if report.get("warning"):
         st.warning(report["warning"])
     checks = data.date_checks(report)
@@ -222,12 +226,15 @@ def data_view():
     if report["issues"]:
         st.warning(" ".join(report["issues"]))
         return
-    if "levels" not in state.prepared:
-        state.prepared["levels"] = plot_inputs(pair)
-    figure(state.prepared["levels"], "Aligned X and Y levels and first differences in basis points")
-
-    st.write("For two I(0) series, use X − Y if comparable. For two I(1) series, use Engle–Granger. "
-             "A fixed economic weight overrides either rule.")
+    try:
+        if "levels" not in state.prepared:
+            state.prepared["levels"] = plot_inputs(pair)
+        figure(state.prepared["levels"], "Aligned X and Y levels and first differences in basis points")
+    except ERRORS as exc:
+        st.warning(f"Input chart unavailable. {exc}")
+    st.caption("First differences measure changes between consecutive observations. ΔXₜ = Xₜ − Xₜ₋₁ and ΔYₜ = Yₜ − Yₜ₋₁.")
+    st.write("Leave β blank to use X − Y for comparable I(0) series or estimate β by OLS and test "
+             "cointegration for two I(1) series.")
     with st.container(horizontal=True, vertical_alignment="bottom"):
         beta = st.number_input("Fixed β override", value=None, placeholder="Use the standard rule",
                                format="%.8g", key="beta", persist_state="session")
@@ -235,33 +242,24 @@ def data_view():
                                  key="comparable", persist_state="session")
     justification = "" if comparable else st.text_input("Economic justification for β", key="basis", persist_state="session")
     prespecified = beta is None or not st.checkbox("I chose β after inspecting these data", key="after", persist_state="session")
-    with st.expander("Test settings and time units"):
-        st.caption("Use a trend only when justified before testing. ADF and KPSS use the same terms for each series.")
+    with st.expander("Test settings and suspected breaks"):
+        st.caption("Choose a trend only if justified beforehand. ADF and KPSS use the same terms for each series.")
         with st.container(horizontal=True):
             regression = tuple(st.selectbox(f"Series {side} terms", list(TERMS), format_func=TERMS.__getitem__,
                                             key=f"terms_{side}", persist_state="session") for side in "XY")
             level = st.number_input("Significance (%)", 1., 10., 5., .5, key="level", persist_state="session") / 100
-            dt = st.number_input("Time per observation", value=1., format="%.8g", key="dt", persist_state="session")
-    with st.expander("Optional investigations"):
-        breaks = st.multiselect("Suspected single break", list(pair.columns), key="breaks", persist_state="session")
-        spread_break = st.checkbox("Suspected break in the spread", key="spread_break", persist_state="session")
-        sensitivity = st.checkbox("Legacy KPSS bandwidth when both tests reject", key="sensitivity", persist_state="session",
-                                  help="For sensitivity only. The automatic bandwidth determines the decision.")
-    settings = dict(beta=beta, dt=dt, regression=regression, level=level, breaks=breaks,
-                    check_spread_break=spread_break, sensitivity=sensitivity, prespecified=prespecified,
-                    comparable=comparable, justification=justification)
+        breaks = st.multiselect("Suspected break in a series", list(pair.columns), key="breaks", persist_state="session")
+        spread_break = st.checkbox("Suspected break in the spread", key="spread_break", persist_state="session",
+                                   help="Flag a possible lasting change in the relationship. One extreme observation is insufficient.")
+    settings = dict(beta=beta, regression=regression, level=level, breaks=breaks, check_spread_break=spread_break,
+                    prespecified=prespecified, comparable=comparable, justification=justification)
     if "screen" in state and state.screen["inputs"] != settings:
         reset("screen")
-    timing = "Standard rule" if beta is None else "Prespecified β" if prespecified else "Exploratory β"
-    st.caption(f"{timing} · X and Y terms · {TERMS[regression[0]]}, {TERMS[regression[1]]} · {level:.2%} significance · "
-               f"Δt = {dt:g} per {'retained date' if state.clock == 'common' else 'calendar observation'}")
-    if beta == 0 or dt <= 0:
-        st.warning("Use a nonzero β and a positive time step.")
-    elif not comparable and (beta is None or not justification.strip()):
-        st.warning("Enter a fixed economic weight and its justification before testing.")
-    elif st.button("Run diagnostics", type="primary"):
+    if st.button("Run diagnostics", type="primary"):
         if "screen" not in state:
-            state.screen = dict(main.screen_pair(pair, report, plot=False, **settings), inputs=settings)
+            screen = main.screen_pair(pair, report, _previous=state.prepared.get("diagnostics"), **settings)
+            state.prepared["diagnostics"] = screen["diagnostics"]
+            state.screen = dict(screen, inputs=settings)
         state.step = "Spread"
         st.rerun()
 
@@ -269,23 +267,37 @@ def data_view():
 def figure(fig, alt):
     try:
         st.pyplot(fig, alt=alt)
+    except ERRORS as exc:
+        st.warning(f"Chart unavailable. {exc}")
     finally:
         plt.close(fig)
+
+
+def model_inputs(screen):
+    bins = st.number_input("Intervals", 1, value=screen["bins"], width=140)
+    dt = st.number_input("Time per observation", value=screen["dt"], key="dt", format="%.8g", width=190)
+    return bins, dt
+
+
+def inspect_model(screen):
+    if screen["empirical"] is None:
+        main.regroup(screen, screen["bins"], plot=False)
+    if screen["empirical"] is not None:
+        state.step = "Model"
 
 
 def spread_view(screen):
     pair, spread = screen["pair"], screen["spread"]
     st.subheader("A. Individual series")
+    st.caption(f"{screen['level']:.2%} significance · Δ denotes first differences · A dash means the test was skipped.")
     st.dataframe(series_table(screen["diagnostics"]), hide_index=True, alt="Level and first-difference tests for X and Y")
-    st.caption("Δ means first difference. A dash means the test was skipped.")
-    groups = {side: (pair[name], screen["diagnostics"][name]) for side, name in zip("XY", pair.columns)}
+    groups = {side: (pair[name], d) for side, (name, d) in zip("XY", screen["diagnostics"].items())}
+    st.subheader("B. Spread")
     if spread is not None:
         groups["Spread"] = (spread, screen)
-        st.subheader("B. Spread")
         st.text(f"S = {spread.name} (bp)")
         st.caption(main.weight_description(screen))
-        if not screen["tests"].empty:
-            st.dataframe(spread_table(screen["tests"]), hide_index=True, alt="Evidence for the selected spread")
+        st.dataframe(spread_table(screen["tests"]), hide_index=True, alt="Evidence for the selected spread")
     alert = st.success if screen["decision"] == "Proceed" else st.warning
     alert(screen["reason"], title=main.decision_label(screen))
     limited = [side for side, (_, d) in groups.items() if "at_limit" in d["tests"] and d["tests"].at_limit.any()]
@@ -293,12 +305,14 @@ def spread_view(screen):
         st.warning(f"ADF reached the maximum lag for {', '.join(limited)}. Inspect residual autocorrelation in Details.")
     if spread is not None:
         show_chart(screen, "spread")
-    if "diagnostic_error" in screen:
-        st.error(f"Check the interval count and time step. {screen['diagnostic_error']}")
-    elif screen["decision"] == "Proceed" and screen["empirical"] is not None:
-        st.button("Inspect model", type="primary", on_click=state.update, kwargs={"step": "Model"})
     if st.toggle("Details", key="details"):
         show_details(screen, groups)
+    if screen["decision"] == "Proceed":
+        if "diagnostic_error" in screen:
+            st.error(f"Chapter 2 diagnostics failed. {screen['diagnostic_error']} Check settings and retry.")
+            with st.container(horizontal=True):
+                screen["bins"], screen["dt"] = model_inputs(screen)
+        st.button("Inspect model", type="primary", on_click=inspect_model, args=(screen,))
 
 
 def show_chart(screen, chart):
@@ -320,25 +334,25 @@ def show_details(screen, groups):
         show_chart(screen, "pair")
         return
     values, evidence = groups[group]
-    if group != "Spread":
-        st.write(evidence["reason"])
-    summary, details = test_tables(evidence["tests"])
-    if not summary.empty:
-        st.dataframe(summary, hide_index=True, alt=f"{group} null hypotheses and test decisions")
-        st.dataframe(details, hide_index=True, alt="Alternatives, lag choices, bandwidths and critical values")
+    st.dataframe(test_details(evidence["tests"]), hide_index=True, alt=f"{group} hypotheses, tests and critical values")
     if group == "Spread":
         st.dataframe(main.stability_table(screen), alt="Spread stability at the full-sample weight")
+        st.caption("All moments use the same spread. Similar halves alone cannot establish stability.")
     if evidence.get("cointegration") is None:
-        st.caption("Lagged changes account for serial dependence in ADF. AIC balances fit against the number "
-                   "of parameters and can select zero lags. "
-                   "KPSS selects a separate bandwidth for the long-run variance.")
+        st.caption("AIC balances fit against parameter count and can select zero lagged changes. These lags account "
+                   "for serial dependence in ADF. KPSS selects its own bandwidth for the long-run variance.")
+    else:
+        st.caption("Engle–Granger uses MacKinnon p-values and cointegration critical values because OLS estimated β.")
     if st.checkbox("Autocorrelation", key=f"acf_{group}"):
         with st.container(horizontal=True):
             lags = st.number_input("Lags", 1, value=30)
             pacf = st.checkbox("Partial autocorrelation")
             distribution = st.checkbox("Histogram and normal Q–Q plot of changes")
-        figure(plot_details(values, evidence["residuals"], lags, pacf=pacf, distribution=distribution),
-               "Dependence in levels, changes and available ADF residuals")
+        try:
+            figure(plot_details(values, evidence["residuals"], lags, pacf=pacf, distribution=distribution),
+                   "Dependence in levels, changes and available ADF residuals")
+        except ERRORS as exc:
+            st.warning(f"Autocorrelation chart unavailable. {exc}")
     elif group != "Spread" and st.checkbox("Rolling series chart"):
         show_chart(screen, group)
 
@@ -501,19 +515,21 @@ def saved_fits(history):
 
 
 def model_view(screen):
-    history = state.setdefault("history", {})
-    with st.container(horizontal=True):
-        bins = st.number_input("Intervals", 1, value=screen["bins"], width=150)
-        saved = history and st.toggle(f"Saved fits ({len(history)})", key="saved")
-    if bins != screen["bins"]:
+    controls = st.container(horizontal=True)
+    with controls:
+        bins, dt = model_inputs(screen)
+    if (bins, dt) != (screen["bins"], screen["dt"]):
         number = state.get("fitted", {}).get("id")
-        reset("fit")
+        reset("time" if dt != screen["dt"] else "fit")
+        screen["dt"] = dt
         main.regroup(screen, bins, plot=False)
         if screen["empirical"] is None:
             state.step = "Spread"
             st.rerun()
-        if number in history:
-            state.fitted = main.restore_fit(screen, history[number])
+        if number in state.get("history", {}):
+            state.fitted = main.restore_fit(screen, state.history[number])
+    history = state.setdefault("history", {})
+    saved = history and controls.toggle(f"Saved fits ({len(history)})", key="saved")
     plot = st.container()
     table = screen["empirical"]
     with st.expander("Interval estimates and help", on_change="rerun") as panel:
