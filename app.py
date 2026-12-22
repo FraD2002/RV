@@ -10,6 +10,7 @@ import streamlit as st
 
 import data
 import main
+from spread import plot_details, test_tables
 
 
 state = st.session_state
@@ -18,6 +19,8 @@ ERRORS = (OSError, ValueError, KeyError, TypeError, IndexError, ArithmeticError,
 
 
 def clear_from(stage):
+    if stage in ("prepared", "screen"):
+        state.pop("equilibrium_review", None)
     for key in STAGES[STAGES.index(stage):]:
         state.pop(key, None)
 
@@ -66,7 +69,7 @@ def source_controls():
             uploads = st.file_uploader("Series CSVs", type="csv", accept_multiple_files=True, key="uploads")
             files = [(f.name, f.getvalue()) for f in uploads]
             st.caption("Uploads stay in this session.")
-        calendar = st.file_uploader("Session calendar CSV (optional)", type="csv", key="calendar_csv")
+        calendar = st.file_uploader("Expected observation dates (optional CSV)", type="csv", key="calendar_csv")
     return mode, files, calendar
 
 
@@ -186,9 +189,9 @@ def prepare(mode, series, calendar):
                               max_value=max(first.max(), last.max()).date(), format="YYYY-MM-DD")
         if len(dates) == 1:
             raise ValueError("Select an end date or clear the range.")
-        basis = st.radio("Time basis", ["Expected sessions", "Common observations"])
-        clock = "session" if basis == "Expected sessions" else "common"
-        st.caption("The default calendar is Monday to Friday. Supply actual sessions for holidays or other frequencies.")
+        basis = st.radio("Time basis", ["Use a calendar", "Use dates with both values"])
+        clock = "session" if basis == "Use a calendar" else "common"
+        st.caption("The default assumes every weekday, including market holidays. A supplied CSV lists all expected dates in order. A missing quote alone cannot identify a holiday.")
     identity = (mode, state.leg_X, state.leg_Y, [(f.digest, pos, f.settings, f.labels[pos]) for f, pos, _ in selected],
                 units, dates, clock, calendar_id)
     confirm_key = "confirm:" + sha256(repr(identity).encode()).hexdigest()
@@ -204,8 +207,8 @@ def prepare(mode, series, calendar):
     pair, report = state.prepared["pair"], state.prepared["report"]
     show_cleaning(pair, report)
     if clock == "common":
-        st.warning("Only complete joint observations are used. Calendar time between observations can vary.")
-        st.checkbox("I confirm that one step means one successive joint observation.", key=confirm_key)
+        st.warning("Only dates with both values are retained. Friday to Monday is one observation apart and three calendar days apart when they are consecutive.")
+        st.checkbox("I have checked the gaps and confirm one step per retained observation.", key=confirm_key)
     return pair, report
 
 
@@ -215,58 +218,66 @@ def show_cleaning(pair, report):
     if report["interval"]:
         start, end = report["interval"]
         if start <= end:
-            basis = "Common observations" if pair.attrs["clock"] == "common" else report["calendar"]
-            st.caption(f"{start:%Y-%m-%d} to {end:%Y-%m-%d} · {basis} · "
-                       f"{len(pair.attrs['sessions'])} grid dates · {len(pair)} complete pairs")
+            st.caption(f"{start:%Y-%m-%d} to {end:%Y-%m-%d} · {len(pair)} retained dates with both values")
+            st.caption(f"Calendar comparison · {report['calendar']} · {report['expected_count']} expected dates")
             dx, dy = report["spacing"]
             if dx and dy:
-                st.caption(f"Median days between valid quotes · X {dx:g} · Y {dy:g}. "
-                           f"Calendar checks use {report['calendar']}.")
-            st.dataframe(pd.DataFrame([report["counts"]], index=["Before calendar"]),
+                st.caption(f"Median calendar days between valid quotes · X {dx:g} · Y {dy:g}")
+            if report.get("warning"):
+                st.warning(report["warning"])
+            st.dataframe(pd.DataFrame([report["counts"]], index=["Before applying the calendar"]),
                          alt="Dates with both, one or neither quote before calendar exclusions")
-    counts = [(k, len(v)) for k, v in report.items() if isinstance(v, list) and v and k != "issues"]
+    counts = data.date_checks(report)
     if counts:
-        st.dataframe(pd.DataFrame(counts, columns=["Check", "Dates"]), hide_index=True,
-                     alt="Exclusions, missing dates and quote warnings by reason")
-    with st.expander("Cleaned observations and row details"):
-        st.dataframe(pd.DataFrame(pair), alt="Paired quotes in basis points on the selected grid")
+        st.dataframe(pd.DataFrame([(k, len(v)) for k, v in counts.items()], columns=["Check", "Dates"]),
+                     hide_index=True, alt="Exclusions, missing dates and quote warnings by reason")
+    with st.expander("Cleaned observations, exclusions and calendar gaps"):
+        st.dataframe(pd.DataFrame(pair), alt="Paired quotes in basis points on the selected dates")
         if not report["details"].empty:
             st.dataframe(report["details"], hide_index=True, alt="Original row numbers, values and suggested fixes")
-        for check, _ in counts:
-            st.text(f"{check} · " + ", ".join(str(d.date()) for d in report[check]))
+        for check, dates in counts.items():
+            st.text(f"{check} · " + ", ".join(str(d.date()) for d in dates))
         if not report["gaps"].empty:
-            st.dataframe(report["gaps"], alt="Elapsed calendar days between joint observations")
+            st.dataframe(report["gaps"], alt="Elapsed calendar days between dates with both values")
     if report["issues"]:
-        st.warning(" ".join(report["issues"]), title="Review")
+        st.warning(" ".join(report["issues"]), title="Check the data")
 
 
 def configure(pair, report):
     x, y = pair.columns
-    common = pair.attrs["clock"] == "common"
     st.subheader("Spread")
     estimate = st.checkbox("Estimate β")
     beta = None if estimate else st.number_input("Fixed β", value=1., format="%.8g")
+    prespecified = True
+    if not estimate:
+        prespecified = not st.checkbox("I chose this weight after inspecting these data")
     st.caption(f"{x} − {beta if beta is not None else 'β'} × {y} (bp)")
-    with st.container(horizontal=True):
-        bins = st.number_input("Buckets", min_value=1, value=12)
-        dt = st.number_input("Δt per joint observation" if common else "Δt per session", value=1., format="%.8g")
+    bins = st.number_input("Number of intervals for the initial spread level", min_value=1, value=12)
+    dt = st.number_input("Time per observation (Δt)", value=1., format="%.8g")
+    st.caption("Chapter 2 uses one unit per observation by default. Change Δt only under an explicit "
+               "time convention. It does not enter the stationarity tests.")
     with st.expander("Tests and charts"):
-        terms = {"Constant": "c", "Constant and trend": "ct"}
-        regression = tuple(terms[st.selectbox(f"{leg} deterministic terms", list(terms))] for leg in "XY")
-        level = st.number_input("Significance (%)", 1., 10., 5., .5) / 100
-        breaks = st.multiselect("Suspected breaks", [x, y])
-        spread_break = st.checkbox("Suspected spread break")
-        window = st.number_input("Rolling window", 2, value=126)
+        st.caption("Choose the specification before examining p-values. Include a trend only with an "
+                   "economic or graphical reason.")
+        terms = {"Include a constant": "c", "Include a constant and a linear trend": "ct"}
+        regression = tuple(terms[st.selectbox(f"Series {side} test specification", list(terms))] for side in "XY")
+        level = st.number_input("Significance level (%)", 1., 10., 5., .5) / 100
+        sensitivity = st.checkbox("Show the legacy KPSS bandwidth when both tests reject")
+        breaks = st.multiselect("Series with a suspected single break", [x, y])
+        spread_break = st.checkbox("I suspect a structural break in the spread")
+        window = st.number_input("Rolling window in observations", 2, value=126)
         lags = st.number_input("Chart lags", 1, value=30)
-        st.caption("Short samples use smaller windows and lag counts. Test lags are selected separately.")
+        st.caption("Chart lags do not affect statistical tests. Short samples use shorter windows.")
     if beta == 0 or dt <= 0:
         raise ValueError("Use a nonzero fixed β and a positive time step.")
     settings = dict(beta=beta, bins=bins, dt=dt, regression=regression, level=level,
-                    breaks=breaks, check_spread_break=spread_break)
+                    breaks=breaks, check_spread_break=spread_break, sensitivity=sensitivity,
+                    prespecified=prespecified)
     identity = (settings, window, lags)
     clicked = st.button("Run diagnostics", type="primary", width="stretch", disabled=bool(report["issues"]))
     screen = action("screen", identity, clicked, main.screen_pair, pair, report, **settings)
     if screen is not None and "charts" not in screen and not screen["pair"].attrs["incomplete"]:
+        screen["chart_lags"] = lags
         screen["charts"] = main.screening_charts(screen, window, lags)
         # Detach charts in closed expanders from pyplot while keeping their handles.
         for name, fig in screen["charts"][0].items():
@@ -287,55 +298,80 @@ def figure(fig, alt):
 def show_screen(screen):
     pair = screen["pair"]
     x, y = pair.columns
-    beta = screen["beta"]
-    weight = "β" if beta is None else f"({beta:g})"
-    dates = f"{pair.index[0]:%d %b %Y} to {pair.index[-1]:%d %b %Y}" if len(pair) else "No complete rows"
-    st.subheader(f"{x} − {weight} × {y}  (bp)")
-    st.caption(f"{dates} · {len(pair)} observations · {screen['calendar']} · {screen['method']} weight")
-    alert = {"Proceed": st.success, "Review": st.warning, "Reject": st.error}
-    alert[screen["decision"]](screen["reason"], title=screen["decision"])
+    name = screen["spread"].name if screen["spread"] is not None else f"{x} − β × {y}"
+    st.subheader(f"{name} (bp)")
+    st.caption(f"{pair.index[0]:%d %b %Y} to {pair.index[-1]:%d %b %Y} · {len(pair)} observations · "
+               f"{screen['calendar']} · {main.METHODS[screen['method']]}")
+    alert = {"Proceed": st.success, "Review": st.warning, "Reject": st.warning}
+    alert[screen["decision"]](screen["reason"])
     show_evidence(screen)
     if "diagnostic_error" in screen:
-        st.error(f"Check buckets and time step. {screen['diagnostic_error']}")
+        st.error(f"Check the number of intervals and time step. {screen['diagnostic_error']}")
     if screen["empirical"] is not None:
         st.subheader("Empirical drift and diffusion")
         st.caption("Local estimates use the starting spread. Inspect the drift zero crossing, curvature "
-                   "and dispersion. Give sparse buckets less weight. Error bars show one standard error.")
+                   "and dispersion. Give intervals with few observations less weight. Error bars show one standard error.")
         figure(screen["figure"], "Local drift, diffusion, uncertainty and counts by starting spread")
-        with st.expander("Bucket estimates"):
+        with st.expander("Estimates by initial spread level"):
             st.dataframe(screen["empirical"], alt="Drift and diffusion estimates and standard errors")
+
+
+def show_tests(group, values, evidence, lags):
+    tests = evidence["tests"]
+    if tests.empty:
+        return
+    summary, details = test_tables(tests)
+    st.dataframe(summary, hide_index=True, alt=f"Test statistics and decisions for {group}")
+    if "ADF at maximum" in details and details["ADF at maximum"].eq(True).any():
+        st.warning("ADF selected the maximum number of lagged differences. Check the residual ACF below.")
+    if "Candidate date" in details:
+        st.caption("Zivot–Andrews considers one possible break. The candidate date does not establish a break.")
+    if "Reason unavailable" in details:
+        st.warning(" ".join(details["Reason unavailable"].dropna().unique()))
+    with st.expander(f"{group} · Test details and autocorrelation", on_change="rerun") as panel:
+        if panel.open:
+            st.dataframe(details, hide_index=True, alt=f"Alternatives, critical values and lag choices for {group}")
+            st.caption("The ACF shows serial dependence. Inspect ADF residuals for remaining dependence.")
+            pacf = st.checkbox("Partial autocorrelation (PACF)", key=f"pacf_{group}")
+            distribution = st.checkbox("Histogram and normal Q–Q plot of changes", key=f"dist_{group}")
+            try:
+                fig = plot_details(values, evidence["residuals"], lags, pacf=pacf, distribution=distribution)
+                figure(fig, f"Autocorrelation and requested checks for {group}")
+            except Exception as exc:
+                st.warning(f"Could not draw the additional charts. {exc}")
 
 
 def show_evidence(screen):
     charts, errors = screen["charts"]
-    x, y = screen["pair"].columns
-    for leg, name in zip("XY", (x, y)):
-        result = screen["diagnostics"][name]
-        with st.expander(f"{leg} · {name} · {result['order']}", on_change="rerun") as panel:
-            st.write(result["reason"])
-            if not result["tests"].empty:
-                st.dataframe(result["tests"], hide_index=True, alt=f"Stationarity evidence for {name}")
-            if leg in charts and panel.open:
-                figure(charts[leg], f"Levels, changes, persistence and distribution of {name}")
-    with st.expander("Pair correlations", on_change="rerun") as panel:
-        st.caption("Level correlations can be spurious. Compare first differences.")
-        if "pair" in charts:
+    pair = screen["pair"]
+    st.caption(f"Significance level {screen['level']:.2%}. The augmented Dickey–Fuller (ADF) test "
+               "uses AIC to select lagged differences. KPSS estimates the long-run variance with "
+               "an automatic bandwidth. A sensitivity check never changes the primary conclusion.")
+    for side, name in zip("XY", pair.columns):
+        evidence = screen["diagnostics"][name]
+        order = evidence["order"] if evidence["order"] != "Review" else "Order unresolved"
+        st.subheader(f"Series {side} · {name} · {order}")
+        st.write(evidence["reason"])
+        if side in charts:
+            figure(charts[side], f"Level, first differences and volatility of changes in {name}")
+        show_tests(f"Series {side}", pair[name], evidence, screen["chart_lags"])
+    with st.expander("Descriptive correlations", on_change="rerun") as panel:
+        st.caption("A high correlation of levels may be spurious. Compare first differences.")
+        if "pair" in charts and panel.open:
             st.dataframe(charts["correlations"].to_frame("Correlation"), alt="Level and change correlations")
-            if panel.open:
-                figure(charts["pair"], "Rolling correlation and joint changes of the two legs")
+            figure(charts["pair"], "Rolling correlation and changes in both series")
     for name, error in errors.items():
         st.warning(f"Skipped {name} chart. {error}")
-    if screen["alpha"] is not None:
-        st.write(f"Engle–Granger intercept retained in the spread · {screen['alpha']:.6g} bp")
-    if isinstance(screen["cointegration"], dict):
-        st.dataframe(pd.DataFrame([screen["cointegration"]]), hide_index=True,
-                     alt="Engle–Granger test against no cointegration")
-    if not screen["tests"].empty:
-        st.dataframe(screen["tests"], hide_index=True, alt="Spread stationarity tests")
-    if screen["stability"] is not None:
-        st.dataframe(screen["stability"], alt="Spread mean, volatility and weight by subperiod")
+    if screen["spread"] is None:
+        return
+    st.subheader("Spread evidence")
+    st.write(main.weight_description(screen))
+    show_tests("Spread", screen["spread"], screen, screen["chart_lags"])
     if "spread" in charts:
-        figure(charts["spread"], "Spread and its rolling moments and persistence")
+        figure(charts["spread"], "Spread and rolling mean and standard deviation")
+    st.caption("All spread statistics use the same weight. Differences between sample means alone "
+               "do not establish a structural break.")
+    st.dataframe(main.stability_table(screen), alt="Spread stability with the full-sample weight held fixed")
 
 
 def review_fit(screen):
@@ -344,6 +380,11 @@ def review_fit(screen):
         clear_from("fitted")
         st.info("Diagnostics are complete. To fit a model, define drift and diffusion in "
                 "`build_model(dt)` in `main.py` and return your SDE.")
+        return
+    stable = st.checkbox("I have reviewed the equilibrium and found no unresolved instability.",
+                         key="equilibrium_review")
+    if not stable:
+        clear_from("fitted")
         return
     st.subheader("Model specification")
     st.write(model.description or "Analyst-defined drift and diffusion in main.build_model(dt).")
@@ -460,7 +501,7 @@ def analysis_settings(kind, fitted):
 def analysis_panel(fitted):
     st.subheader("Conditional analysis")
     if fitted["spread"].attrs["clock"] == "common":
-        st.caption("Horizons count joint observations. Elapsed and first-passage times use Δt per joint observation.")
+        st.caption("Horizons count retained observations. First-passage times use Δt per observation. Calendar time may vary.")
     choices = {"Forecast": "forecast", "Parameter uncertainty": "bootstrap", "First passage": "passage",
                "Horizon risk": "risk", "Execution rules": "rules"}
     label = st.selectbox("Calculation", list(choices))
@@ -502,7 +543,7 @@ try:
         screen = configure(pair, report)
 except ERRORS as exc:
     clear_from("prepared")
-    st.error(f"Check the selected files, dates, session calendar and settings. {exc}")
+    st.error(f"Check the selected files, dates, expected dates and settings. {exc}")
     st.stop()
 
 if screen is not None:

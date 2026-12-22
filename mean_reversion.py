@@ -48,7 +48,7 @@ def buckets(s, bins=12, dt=1.):
     edges = np.histogram_bin_edges(start, bins=bins)
     labels = pd.cut(start, edges, include_lowest=True)
     if labels.isna().any():
-        raise ValueError("Bucket edges must cover every starting level.")
+        raise ValueError("Intervals must cover every initial spread level.")
     changes = pd.Series(np.diff(s.to_numpy(dtype=float)))
     groups = changes.groupby(labels, observed=False)
     table = groups.agg(["size", "mean", "std", "sem"])
@@ -62,7 +62,7 @@ def buckets(s, bins=12, dt=1.):
 
 
 def diagnose(s, bins=12, *, dt=None, model=None):
-    """Return bucket estimates and a figure. Pass a fitted SDE to overlay its coefficients."""
+    """Return estimates by initial spread level and optionally overlay fitted coefficients."""
     if model is not None:
         if dt is not None and dt != model.dt:
             raise ValueError("The diagnostic and model time steps must match.")

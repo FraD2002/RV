@@ -200,7 +200,7 @@ def _calendar(sessions):
 
 
 def check_grid(series):
-    """One step represents one session on the agreed calendar."""
+    """One step advances to the next agreed observation date."""
     index = series.index
     if series.attrs.get("incomplete"):
         raise ValueError("Incomplete series for the requested period.")
@@ -215,7 +215,7 @@ def check_grid(series):
         else:
             expected = pd.bdate_range(index[0], index[-1])
         if not index.equals(expected):
-            raise ValueError("Missing or unexpected sessions. Check the calendar.")
+            raise ValueError("Check for missing or unexpected observation dates.")
     if not np.isfinite(series.to_numpy(dtype=float)).all():
         raise ValueError("Missing or non-finite values.")
 
@@ -275,9 +275,30 @@ def _flags(series):
     return list(series.index[stale]), list(series.index[suspect])
 
 
-def _spacing(index):
-    if len(index) >= 3:
-        return index.to_series().diff().dt.days.median()
+def _frequency(offset):
+    """Match equivalent schedules, including quarter starts and quarter ends."""
+    code = offset.rule_code.split("-")[0]
+    if code in ("D", "B"):
+        return ("days", offset.n)
+    if code.startswith(("M", "BM", "Q", "BQ", "Y", "BY")):
+        months = 12 if "Y" in code else 3 if "Q" in code else 1
+        return ("months", offset.n * months)
+    return (code, offset.n)
+
+
+def _check_frequency(dates, report):
+    gaps = [d.to_series().diff().dt.days.dropna() for d in dates[:2]]
+    dx, dy = report["spacing"] = tuple(g.median() if len(g) >= 2 else None for g in gaps)
+    if dx and dy and max(dx, dy) >= 2 * min(dx, dy):
+        report["warning"] = "Typical date gaps differ. Check the original sampling frequencies."
+
+    # Compare regular schedules and check for entirely disjoint ranges of elapsed days.
+    regular = [pd.DatetimeIndex(d, freq="infer").freq for d in dates if len(d) >= 3]
+    frequencies = {_frequency(freq) for freq in regular if freq}
+    disjoint = (all(len(g) >= 3 for g in gaps)
+                and max(g.min() for g in gaps) > min(g.max() for g in gaps))
+    if len(frequencies) > 1 or disjoint:
+        report["issues"].append("Incompatible sampling frequencies. Choose series and expected dates at the same frequency.")
 
 
 def _overlap(legs, start, end, report):
@@ -305,7 +326,7 @@ def _overlap(legs, start, end, report):
 def _align(legs, sessions, start, end, clock, confirmed, report):
     issues = report["issues"]
     if any(s.count() == 0 for s in legs):
-        issues.append("Each leg needs dated numeric quotes. Check the import settings and missing values.")
+        issues.append("Each series needs dated numeric quotes. Check the import settings and missing values.")
         return pd.DataFrame(columns=["X", "Y"], index=pd.DatetimeIndex([]), dtype=float), pd.DatetimeIndex([])
     aligned = _overlap(legs, start, end, report)
     first, last = report["interval"]
@@ -315,32 +336,29 @@ def _align(legs, sessions, start, end, clock, confirmed, report):
     else:
         expected = _calendar(sessions)
         expected = expected[(expected >= first) & (expected <= last)]
+    report["expected_count"] = len(expected)
     report["absent from both"] = list(expected.difference(aligned.index))
     off_calendar = "off-calendar dates excluded" if clock == "session" else "off-calendar dates"
     report[off_calendar] = list(aligned.index.difference(expected))
     report["missing sessions"] = list(expected.difference(joint.index))
     for side, s in zip("XY", legs):
-        report[f"{side} missing expected quotes"] = list(expected.difference(s.dropna().index))
-    gaps = joint.index.to_series().diff().dt.days
-    report["gaps"] = gaps[gaps > 1].astype(int).rename("Days since previous joint observation")
-    spacing = [_spacing(aligned[side].dropna().index) for side in "XY"]
-    report["spacing"] = tuple(spacing)
+        report[f"Series {side} missing values on recorded dates"] = list(expected.intersection(s.index[s.isna()]))
+    dates = [aligned[side].dropna().index for side in "XY"]
     if clock == "session":
-        spacing.append(_spacing(expected))
+        dates.append(expected)
         if report["missing sessions"]:
-            issues.append("Missing expected quotes. Correct the data, supply a session calendar "
-                          "or choose a shorter complete interval.")
+            issues.append("Expected dates lack one or both values. Check the data, provide the expected "
+                          "observation dates or choose a shorter complete period.")
         joint = joint.loc[joint.index.isin(expected)]
     elif clock == "common":
         expected = joint.index
         if not confirmed:
-            issues.append("Inspect gaps and confirm the common-observation clock.")
+            issues.append("Inspect the gaps and confirm that each retained date represents one observation.")
     else:
-        raise ValueError("Choose the session or common clock.")
-    # Compare typical calendar-day spacing, before the intersection can hide a frequency mismatch.
-    known = [n for n in spacing if n is not None]
-    if known and max(known) >= 2 * min(known):
-        issues.append("Incompatible sampling intervals. Use series and a calendar of the same frequency.")
+        raise ValueError("Choose a calendar or use dates with both values.")
+    gaps = joint.index.to_series().diff().dt.days
+    report["gaps"] = gaps[gaps > 1].astype(int).rename("Calendar days since the previous observation")
+    _check_frequency(dates, report)
     if len(joint) < 4:
         issues.append("Too few observations for a constant-term ADF test. Extend the shared interval.")
     return joint, expected
@@ -366,21 +384,21 @@ def load_pair(source, x="10Y", y="2Y", unit="bp", sessions=None, *, y_source=Non
     elif isinstance(unit, dict):
         unit = (unit[x], unit[y])
     issues, details, legs, examples = [], [], [], []
-    report: dict = dict(issues=issues, counts={}, interval=None, gaps=pd.Series(dtype=int),
-                        calendar="Monday to Friday" if sessions is None else "Supplied calendar")
+    report: dict = dict(issues=issues, counts={}, interval=None, gaps=pd.Series(dtype=int), expected_count=0,
+                        calendar="Every weekday" if sessions is None else "Supplied observation dates")
     for side, (raw, _, file, _), name, scale in zip("XY", selected, names, unit, strict=True):
         if raw.date.isna().any():
             issues.append(f"{file} has invalid dates. Check the row details.")
         leg = _clean(raw, name, file, scale, details)
         legs.append(leg)
         stale, suspect = _flags(leg.value)
-        report[f"{side} unchanged for 5 sessions"] = stale
+        report[f"Series {side} unchanged for 5 observations"] = stale
         report[f"{side} possible scale errors"] = suspect
     pair, expected = _align([leg.value for leg in legs], sessions, start, end, clock, confirmed, report)
     pair.columns = names
     for side, leg, (_, _, file, _), name, scale in zip("XY", legs, selected, names, unit):
         day = pair.index[0] if len(pair) else leg.value.first_valid_index()
-        examples.append(dict(Leg=side, File=file, Series=name, Unit=scale,
+        examples.append(dict(Series=f"Series {side}", File=file, Column=name, Unit=scale,
                              Date=day, Original=leg.at[day, "raw"] if day is not None else None,
                              bp=leg.at[day, "value"] if day is not None else None))
     report["examples"] = pd.DataFrame(examples)
@@ -393,5 +411,14 @@ def load_pair(source, x="10Y", y="2Y", unit="bp", sessions=None, *, y_source=Non
     if return_report:
         return pair, report
     if issues or report.get("off-calendar dates excluded"):
-        raise ValueError(" ".join(issues) or "Off-calendar dates excluded. Check the session calendar.")
+        raise ValueError(" ".join(issues) or "Dates outside the calendar were excluded. Check the expected dates.")
     return pair
+
+
+def date_checks(report):
+    """Nonempty date lists with distinct meanings, for both interfaces."""
+    labels = {"absent from both": "Expected dates absent from both sources",
+              "off-calendar dates": "Dates outside the reference calendar",
+              "off-calendar dates excluded": "Dates outside the calendar excluded"}
+    return {labels.get(key, key): dates for key, dates in report.items()
+            if key not in ("issues", "missing sessions") and isinstance(dates, list) and dates}
