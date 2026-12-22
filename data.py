@@ -18,9 +18,8 @@ DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
 
 def local_files():
-    if not RAW_DIR.is_dir():
-        return []
-    return sorted((p.name for p in RAW_DIR.iterdir() if p.suffix.lower() == ".csv"
+    files = RAW_DIR.iterdir() if RAW_DIR.is_dir() else ()
+    return sorted((p.name for p in files if p.suffix.lower() == ".csv"
                    and p.is_file() and not p.is_symlink()), key=str.casefold)
 
 
@@ -94,9 +93,8 @@ def _records(text, delimiter, skip):
 
 def _dates(column, choice):
     text = column.str.strip().str.replace(r"[./]", "-", regex=True)
-    formats = {"ISO": "%Y-%m-%d", "Day first": "%d-%m-%Y", "Month first": "%m-%d-%Y"}
-    if text.str.fullmatch(r"\d{8}").any():
-        formats["ISO"] = "%Y%m%d"
+    iso = "%Y%m%d" if text.str.fullmatch(r"\d{8}").any() else "%Y-%m-%d"
+    formats = {"ISO": iso, "Day first": "%d-%m-%Y", "Month first": "%m-%d-%Y"}
     if choice:
         return pd.to_datetime(text, format=formats[choice], errors="coerce"), choice, ""
     parsed = {k: pd.to_datetime(text, format=f, errors="coerce") for k, f in formats.items()}
@@ -116,10 +114,9 @@ def _numbers(column, decimal, thousands):
         evidence = text.str.extract(r"([.,])\d+(?:[Ee][+-]?\d+)?$", expand=False).dropna()
         grouped = text.str.fullmatch(r"[+-]?[1-9]\d{0,2}[.,]\d{3}")
         strong = set(evidence[~grouped.loc[evidence.index]])
-        if thousands is None and text.str.fullmatch(r"[+-]?\d{1,3}(,\d{3}){2,}").any():
-            thousands = ","
-        if thousands is None and text.str.fullmatch(r"[+-]?\d{1,3}(\.\d{3}){2,}").any():
-            thousands = "."
+        if thousands is None:
+            marks = text.str.extract(r"^[+-]?\d{1,3}([.,])\d{3}(?:\1\d{3})+$", expand=False)
+            thousands = next((mark for mark in ",." if marks.eq(mark).any()), None)
         if thousands in (",", "."):
             decimal = "." if thousands == "," else ","
         elif len(strong) == 1:
@@ -146,8 +143,8 @@ def parse_csv(source, name=None, *, delimiter=None, header=None, date_column=Non
               decimal=None, thousands=None, skip=0, encoding="utf-8-sig"):
     """Read paths or in-memory bytes. An ambiguous interpretation is for preview only."""
     if isinstance(source, (str, Path)):
-        name = name or Path(source).name
-        source = Path(source).read_bytes()
+        path = Path(source)
+        name, source = name or path.name, path.read_bytes()
     if isinstance(source, (BytesIO, StringIO)):
         name = name or getattr(source, "name", None)
         source = source.getvalue()
@@ -155,9 +152,7 @@ def parse_csv(source, name=None, *, delimiter=None, header=None, date_column=Non
         source = source.encode(encoding)
     raw, sep = _records(source.decode(encoding), delimiter, skip)
     if date_column is None:
-        scores = [col.str.strip().str.fullmatch(DATE.pattern).sum()
-                  for _, col in raw.items()]
-        date_column = int(np.argmax(scores))
+        date_column = raw.apply(lambda column: column.str.strip().str.fullmatch(DATE.pattern).sum()).idxmax()
     if date_column not in raw:
         raise ValueError("Select an existing date column.")
     if header is None:
@@ -318,8 +313,6 @@ def _overlap(legs, start, end, report):
     report["counts"] = {"both": int((a & b).sum()), "only X": int((a & ~b).sum()),
                         "only Y": int((~a & b).sum()), "neither": int((~a & ~b).sum())}
     report["incomplete rows excluded"] = list(union[~(a & b)])
-    for side, s in zip("XY", legs):
-        report[f"{side} absent rows"] = list(union.difference(s.index))
     return aligned
 
 
@@ -342,6 +335,7 @@ def _align(legs, sessions, start, end, clock, confirmed, report):
     report[off_calendar] = list(aligned.index.difference(expected))
     report["missing sessions"] = list(expected.difference(joint.index))
     for side, s in zip("XY", legs):
+        report[f"{side} absent rows"] = list(aligned.index.difference(s.index))
         report[f"Series {side} missing values on recorded dates"] = list(expected.intersection(s.index[s.isna()]))
     dates = [aligned[side].dropna().index for side in "XY"]
     if clock == "session":
@@ -367,13 +361,12 @@ def _align(legs, sessions, start, end, clock, confirmed, report):
 def load_pair(source, x="10Y", y="2Y", unit="bp", sessions=None, *, y_source=None,
               start=None, end=None, clock="session", confirmed=False, return_report=False):
     """Align the selected columns by date. Inputs can be exports, parsed files or indexed frames."""
-    if not isinstance(source, (CSVFile, pd.DataFrame)):
-        source = parse_csv(source)
-    if y_source is None:
-        y_source = source
-    elif not isinstance(y_source, (CSVFile, pd.DataFrame)):
-        y_source = parse_csv(y_source)
-    selected = [_leg(source, x), _leg(y_source, y)]
+    def read(raw):
+        return raw if isinstance(raw, (CSVFile, pd.DataFrame)) else parse_csv(raw)
+
+    left = read(source)
+    right = left if y_source is None else read(y_source)
+    selected = [_leg(left, x), _leg(right, y)]
     if selected[0][3] == selected[1][3]:
         raise ValueError("Choose two distinct series, including across identical files.")
     names = [s[1] for s in selected]

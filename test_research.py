@@ -20,17 +20,18 @@ from spread import curve
 from strategy import execute_paths, horizon_risk
 
 
+DANISH = danish_data.load_pandas().data
+
+
 class ChapterTwoChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        rates = danish_data.load_pandas().data
-        calendar = pd.date_range(rates.index[0], rates.index[-1], freq="QS")
-        cls.pair = load_pair(rates, "ibo", "ide", "decimal", calendar)
+        calendar = pd.date_range(DANISH.index[0], DANISH.index[-1], freq="QS")
+        cls.pair = load_pair(DANISH, "ibo", "ide", "decimal", calendar)
 
     def test_calendar_and_starting_buckets(self):
         spread = curve(self.pair)
-        with self.assertRaises(ValueError):
-            buckets(spread.drop(spread.index[2]))
+        self.assertRaises(ValueError, buckets, spread.drop(spread.index[2]))
         x = spread.to_numpy()
         mid = np.median(x[:-1])
         table = buckets(spread, [x.min(), mid, x.max()], dt=.25)
@@ -109,8 +110,7 @@ class ChapterTwoChecks(unittest.TestCase):
         self.assertEqual(bootstrap(self.pair.ibo, model, count=3, seed=3)[1], 0)
         unsafe = replace(model, params=dict(kappa=.1, mu=2., sigma=1.))
         self.assertTrue(models.assess(unsafe, self.pair.ibo)["blocks"])
-        with self.assertRaisesRegex(ValueError, "reach zero"):
-            simulate(unsafe, 10., 1)
+        self.assertRaisesRegex(ValueError, "reach zero", simulate, unsafe, 10., 1)
 
     def test_intervals_mixture_and_suggestions(self):
         s = pd.Series([0., 1., 4.])
@@ -154,18 +154,15 @@ class ChapterTwoChecks(unittest.TestCase):
             with self.subTest(formula=formula), self.assertRaises(ValueError):
                 models.Formula(formula)(x, {})
         for params in ({"kappa": None}, {"kappa": np.nan}, {"sigma0": 0.}, {"q": -1.}):
-            with self.assertRaises(ValueError):
-                models.build_model(replace(spec, initial=spec.initial | params))
+            self.assertRaises(ValueError, models.build_model, replace(spec, initial=spec.initial | params))
         for bounds in [(np.nan, None), (0., .1), (2., 2.), (3., 2.)]:
-            with self.assertRaises(ValueError):
-                models.build_model(replace(spec, bounds={"mu": bounds}))
+            self.assertRaises(ValueError, models.build_model, replace(spec, bounds={"mu": bounds}))
         with self.assertRaisesRegex(ValueError, "positive"):
             models.build_model(replace(spec, diffusion_formula="x-2", initial={"mu": 2., "kappa": .2})).coefficients(x)
         signed = pd.Series([10., 20., -1.])
         positive = models.build_model(models.Specification("Linear", "Square root",
                                                           initial=dict(kappa=.2, mu=2., sigma=1.)))
-        with self.assertRaisesRegex(ValueError, "positive"):
-            fit(signed, positive)
+        self.assertRaisesRegex(ValueError, "positive", fit, signed, positive)
         cubic = models.build_model(models.Specification("Cubic", "Constant",
                                                        initial=dict(a0=0., a1=1., a2=0., a3=-1., sigma=1.)))
         checks = models.assess(cubic, signed)
@@ -176,11 +173,9 @@ class ChapterTwoChecks(unittest.TestCase):
         model = SDE(lambda x, p: -x, lambda x, p: 1., {"b": 1.})
         result = refinement(model, 1., 3, 3000, 7, 32)
         pd.testing.assert_frame_equal(result, refinement(model, 1., 3, 3000, 7, 32))
-        with self.assertRaisesRegex(ValueError, "withheld"):
-            refinement(model, 1., 3, 3000, 7, 1)
+        self.assertRaisesRegex(ValueError, "withheld", refinement, model, 1., 3, 3000, 7, 1)
         unsafe = replace(model, drift=lambda x, p: -10., domain="positive")
-        with self.assertRaisesRegex(ValueError, "positive"):
-            simulate(unsafe, 1., 1, 2, 7)
+        self.assertRaisesRegex(ValueError, "positive", simulate, unsafe, 1., 1, 2, 7)
         with self.assertRaisesRegex(ValueError, "positive"):
             simulate(replace(unsafe, transition=lambda x, h, p: norm(-10., .01)), 1., 1, 2, 7)
         with patch("mean_reversion.fit", side_effect=[model, ValueError("failed"), model]):
@@ -197,18 +192,41 @@ class ChapterTwoChecks(unittest.TestCase):
         self.assertAlmostEqual(constrained.params["a"], models.FLOOR, places=12)
 
 
+def dashboard(test, rates=None, timeout=60):
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file("app.py", default_timeout=timeout).run()
+    if rates is not None:
+        content = rates.to_csv(index_label="date").encode()
+        app.radio(key="mode").set_value("Upload files").run()
+        for key, name in [("uploads", "rates.csv"), ("calendar_csv", "sessions.csv")]:
+            app.file_uploader(key=key).upload(name, content, "text/csv").run()
+        for side in "XY":
+            app.selectbox(key=f"unit_{side}").select("percent")
+
+    def click(*labels):
+        for label in labels:
+            button = next(b for b in app.button if b.label == label)
+            test.assertFalse(button.disabled)
+            button.click().run()
+            test.assertFalse(app.exception)
+
+    return app, app.session_state, click
+
+
 class WorkflowChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        data = macrodata.load_pandas().data
-        data.index = pd.PeriodIndex.from_fields(year=data.year.astype(int), quarter=data.quarter.astype(int),
-                                                freq="Q").to_timestamp()
-        cls.rates = data[["infl", "realint"]]
+        macro = macrodata.load_pandas().data
+        macro.index = pd.PeriodIndex.from_fields(year=macro.year.astype(int), quarter=macro.quarter.astype(int),
+                                                 freq="Q").to_timestamp()
+        cls.rates = macro[["infl", "realint"]]
+        cls.inputs = (cls.rates, "infl", "realint", "percent", macro.index)
+        cls.linear = models.Specification("Linear", "Constant", initial=dict(kappa=.5, mu=250., sigma=600.))
 
     def test_short_charts_and_missing_session(self):
-        data = danish_data.load_pandas().data
-        quarterly = data.index
-        screen = main.run_diagnostics(data, "ibo", "ide", "decimal", quarterly)
+        quarterly = DANISH.index
+        screen = main.run_diagnostics(DANISH, "ibo", "ide", "decimal", quarterly)
         self.assertEqual(screen["decision"], "Review")
         self.assertIsNone(screen["spread"])
         self.assertTrue(screen["tests"].empty)
@@ -219,53 +237,45 @@ class WorkflowChecks(unittest.TestCase):
             charts[key].canvas.draw()
         self.assertTrue(np.isfinite(charts["pair"].axes[0].lines[0].get_ydata()).any())
         with patch("main.construct_spread") as screen_pair:
-            incomplete = main.run_diagnostics(data.drop(quarterly[1]), "ibo", "ide", "decimal", quarterly)
+            incomplete = main.run_diagnostics(DANISH.drop(quarterly[1]), "ibo", "ide", "decimal", quarterly)
             screen_pair.assert_not_called()
         self.assertEqual(incomplete["report"]["missing sessions"], [quarterly[1]])
         self.assertIsNone(incomplete["empirical"])
 
     def test_stage_order(self):
-        spec = models.Specification("Linear", "Constant", initial=dict(kappa=.5, mu=250., sigma=600.))
         for decision in ("Review", "Reject"):
-            with patch("main.construct_spread", return_value={"decision": decision}) as construct:
-                screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
-            construct.assert_called_once()
-            self.assertIsNone(screen["empirical"])
-            with self.assertRaises(ValueError):
-                main.fit_model(screen, spec, reviewed=True)
-        screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
+            with self.subTest(decision=decision):
+                with patch("main.construct_spread", return_value={"decision": decision}) as construct:
+                    screen = main.run_diagnostics(*self.inputs)
+                construct.assert_called_once()
+                self.assertIsNone(screen["empirical"])
+                self.assertRaises(ValueError, main.fit_model, screen, self.linear, reviewed=True)
+        screen = main.run_diagnostics(*self.inputs)
         self.addCleanup(plt.close, screen["figure"])
         self.assertEqual(screen["decision"], "Proceed")
-        with self.assertRaises(ValueError):
-            main.fit_model(screen, None)
-        with self.assertRaisesRegex(ValueError, "stability"):
-            main.fit_model(screen, spec)
-        fitted = main.fit_model(screen, spec, reviewed=True)
-        with self.assertRaises(ValueError):
-            main.run_analysis(fitted, "forecast", horizons=[1])
+        self.assertRaises(ValueError, main.fit_model, screen, None)
+        self.assertRaisesRegex(ValueError, "stability", main.fit_model, screen, self.linear)
+        fitted = main.fit_model(screen, self.linear, reviewed=True)
+        self.assertRaises(ValueError, main.run_analysis, fitted, "forecast", horizons=[1])
         main.accept_fit(fitted)
         result = main.run_analysis(fitted, "passage", steps=2, level=0., count=20, seed=7)
         self.assertEqual(result["table"].iloc[0].time, 2.)
         fitted["model"].params["mu"] += 1
-        with self.assertRaises(ValueError):
-            main.run_analysis(fitted, "forecast", horizons=[1])
+        self.assertRaises(ValueError, main.run_analysis, fitted, "forecast", horizons=[1])
         constant = SDE(lambda x, p: p["b"], lambda x, p: 500., {"b": 0.})
         comparison = main.fit_model(screen, constant, reviewed=True)
-        with self.assertRaisesRegex(ValueError, "Constant drift"):
-            main.accept_fit(comparison, reviewed=True)
+        self.assertRaisesRegex(ValueError, "Constant drift", main.accept_fit, comparison, reviewed=True)
         comparison["accepted"] = True
         screen["approval"] = comparison["identity"]
-        with self.assertRaisesRegex(ValueError, "Constant drift"):
-            main.run_analysis(comparison, "forecast", horizons=[1])
+        self.assertRaisesRegex(ValueError, "Constant drift", main.run_analysis, comparison, "forecast", horizons=[1])
 
     def test_likelihood_uses_all_transitions_independent_of_intervals(self):
-        screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index)
+        screen = main.run_diagnostics(*self.inputs)
         self.addCleanup(plt.close, screen["figure"])
         values = screen["spread"].to_numpy()
         x, y = values[:-1], values[1:]
         for form in ("Linear", "Custom"):
-            spec = models.Specification(form, "Constant", drift_formula="kappa * (mu - x)",
-                                        initial=dict(kappa=.5, mu=250., sigma=600.))
+            spec = replace(self.linear, drift=form, drift_formula="kappa * (mu - x)")
             fitted = main.fit_model(screen, spec, reviewed=True)
             self.assertEqual(len(fitted["errors"]), len(values)-1)
             p = fitted["model"].params
@@ -282,83 +292,63 @@ class WorkflowChecks(unittest.TestCase):
             self.addCleanup(plt.close, screen["figure"])
             self.assertEqual(main.fit_model(screen, spec, reviewed=True)["loglike"], fitted["loglike"])
 
-    def dashboard(self):
-        from streamlit.testing.v1 import AppTest
-        content = self.rates.to_csv(index_label="date").encode()
-        app = AppTest.from_file("app.py", default_timeout=60).run()
-        app.radio(key="mode").set_value("Upload files").run()
-        app.file_uploader[0].upload("rates.csv", content, "text/csv").run()
-        app.file_uploader[1].upload("sessions.csv", content, "text/csv").run()
-        for box in app.selectbox:
-            if box.label in ("X unit", "Y unit"):
-                box.select("percent")
-        return app
-
-    def click(self, app, label):
-        button = next(b for b in app.button if b.label == label)
-        self.assertFalse(button.disabled)
-        button.click().run()
-        self.assertFalse(app.exception)
-
     def test_dashboard_stopping_decisions(self):
         with patch("streamlit.pyplot"), patch("main.regroup") as chapter_two, patch("main.fit") as estimate:
             for decision in ("Reject", "Review"):
-                app = self.dashboard()
-                if decision == "Review":
-                    raw = danish_data.load_pandas().data[["ibo", "ide"]].to_csv(index_label="date").encode()
-                    app.file_uploader[0].clear().upload("rates.csv", raw, "text/csv")
-                    app.file_uploader[1].clear().upload("sessions.csv", raw, "text/csv").run()
-                    self.click(app, "Run diagnostics")
-                else:
-                    with patch("spread.classify", side_effect=["I(0)", "Unit root", "I(0)"]):
-                        self.click(app, "Run diagnostics")
-                self.assertEqual(app.session_state["screen"]["decision"], decision)
-                self.assertNotIn("Inspect model", [b.label for b in app.button])
-                self.assertNotIn("Drift function", [b.label for b in app.selectbox])
+                with self.subTest(decision=decision):
+                    app, state, click = dashboard(self, self.rates)
+                    if decision == "Review":
+                        raw = DANISH[["ibo", "ide"]].to_csv(index_label="date").encode()
+                        app.file_uploader[0].clear().upload("rates.csv", raw, "text/csv")
+                        app.file_uploader[1].clear().upload("sessions.csv", raw, "text/csv").run()
+                        click("Run diagnostics")
+                    else:
+                        with patch("spread.classify", side_effect=["I(0)", "Unit root", "I(0)"]):
+                            click("Run diagnostics")
+                    self.assertEqual(state["screen"]["decision"], decision)
+                    self.assertNotIn("Inspect model", [b.label for b in app.button])
+                    self.assertNotIn("Drift function", [b.label for b in app.selectbox])
             chapter_two.assert_not_called()
             estimate.assert_not_called()
 
     def test_chapter_two_handoff_and_retry(self):
         with patch("streamlit.pyplot"), patch("main.buckets", wraps=buckets) as empirical, \
                 patch("spread.stationarity_tests", wraps=spread.stationarity_tests) as tests:
-            app = self.dashboard()
-            self.click(app, "Run diagnostics")
-            state = app.session_state
+            app, state, click = dashboard(self, self.rates)
+            click("Run diagnostics")
             self.assertIsNone(state["screen"]["empirical"])
             self.assertNotIn("dt", [n.key for n in app.number_input])
             empirical.assert_not_called()
             empirical.side_effect = ValueError("Unavailable")
-            self.click(app, "Inspect model")
+            click("Inspect model")
             empirical.assert_called_once()
             self.assertEqual(state["step"], "Spread")
             self.assertTrue(any("Unavailable" in e.value for e in app.error))
             empirical.side_effect = None
-            self.click(app, "Inspect model")
+            click("Inspect model")
             self.assertEqual(state["step"], "Model")
             self.assertNotIn("diagnostic_error", state["screen"])
-            self.click(app, "Return to diagnostics")
-            self.click(app, "Inspect model")
+            click("Return to diagnostics", "Inspect model")
             self.assertEqual(empirical.call_count, 2)
             self.assertEqual(tests.call_count, 3)
 
     def test_prespecified_inputs_and_details(self):
         with patch("streamlit.pyplot"), patch("spread.stationarity_tests", wraps=spread.stationarity_tests) as tests:
-            app = self.dashboard()
-            state = app.session_state
+            app, state, click = dashboard(self, self.rates)
             app.checkbox(key="comparable").uncheck().run()
             tests.assert_not_called()
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             self.assertIsNone(state["screen"]["spread"])
             self.assertEqual(list(app.dataframe[0].value.Order), ["I(0)", "I(0)"])
-            self.click(app, "Edit inputs")
+            click("Edit inputs")
             app.number_input(key="beta").set_value(.9).run()
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             self.assertEqual(state["screen"]["decision"], "Review")
             self.assertEqual(tests.call_count, 2)
-            self.click(app, "Edit inputs")
+            click("Edit inputs")
             app.text_input(key="basis").set_value("Relative contract size").run()
             app.checkbox(key="after").check().run()
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             screen = state["screen"]
             self.assertEqual(screen["decision"], "Review")
             self.assertIn("exploratory", screen["reason"])
@@ -370,25 +360,25 @@ class WorkflowChecks(unittest.TestCase):
                 self.assertTrue(any("ACF failed" in w.value for w in app.warning))
             app.toggle(key="details").set_value(False).run()
             self.assertEqual(tests.call_count, 3)
-            self.click(app, "Edit inputs")
+            click("Edit inputs")
             app.number_input(key="beta").set_value(0.).run()
             self.assertNotIn("screen", state)
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             self.assertEqual(state["screen"]["decision"], "Reject")
             self.assertIsNone(state["screen"]["spread"])
             self.assertEqual(tests.call_count, 3)
-            self.click(app, "Edit inputs")
+            click("Edit inputs")
             app.selectbox(key="terms_X").select("ct").run()
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             self.assertEqual(tests.call_count, 4)
             self.assertEqual(tests.call_args.args[0].name, "infl")
-            self.click(app, "Edit inputs")
+            click("Edit inputs")
             app.number_input(key="level").set_value(1.).run()
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             self.assertEqual(tests.call_count, 6)
 
     def test_reuse_requires_the_same_sample(self):
-        pair = load_pair(self.rates, "infl", "realint", "percent", self.rates.index)
+        pair = load_pair(*self.inputs)
         old = spread.construct_spread(pair)
         with patch("spread.stationarity_tests", wraps=spread.stationarity_tests) as tests:
             result = spread.construct_spread(pair.iloc[:200], _previous=old["diagnostics"])
@@ -396,28 +386,28 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual(tests.call_count, 2)
 
     def test_cli_preserves_individual_results_for_invalid_weights(self):
-        source = load_pair(self.rates, "infl", "realint", "percent", self.rates.index, return_report=True)
+        source = load_pair(*self.inputs, return_report=True)
         with patch("main.load_pair", return_value=source), patch("main.print_screen") as output, \
                 patch("spread.curve") as build, patch("main.regroup") as chapter_two:
             for args, decision in [(["--beta", "invalid"], "Reject"), (["--beta", "nan"], "Reject"),
                                    (["--not-comparable", "--beta", "1"], "Review"), (["--after-inspection"], "Review")]:
-                main.main(["rates.csv", "infl", "realint", *args])
-                screen = output.call_args.args[0]
-                self.assertEqual(screen["decision"], decision)
-                self.assertEqual(list(screen["diagnostics"]), ["infl", "realint"])
+                with self.subTest(args=args):
+                    main.main(["rates.csv", "infl", "realint", *args])
+                    screen = output.call_args.args[0]
+                    self.assertEqual(screen["decision"], decision)
+                    self.assertEqual(list(screen["diagnostics"]), ["infl", "realint"])
             build.assert_not_called()
             chapter_two.assert_not_called()
 
     def test_preview_parses_each_component_once(self):
-        screen = main.run_diagnostics(self.rates, "infl", "realint", "percent", self.rates.index, plot=False)
+        screen = main.run_diagnostics(*self.inputs, plot=False)
         self.assertIsNone(screen["figure"])
-        spec = models.Specification("Linear", "Constant", initial=dict(kappa=.5, mu=250., sigma=600.))
         with patch("models.Formula", wraps=models.Formula) as parse:
-            preview = main.preview(screen, spec)
+            preview = main.preview(screen, self.linear)
             self.assertEqual(parse.call_count, 2)
         self.assertFalse(preview["errors"])
         self.assertTrue(preview["checks"]["restoring"])
-        broken = replace(spec, diffusion="Custom", diffusion_formula="sigma * sqrt(x)")
+        broken = replace(self.linear, diffusion="Custom", diffusion_formula="sigma * sqrt(x)")
         partial = main.preview(screen, broken)
         self.assertTrue(partial["errors"])
         self.assertIsNone(partial["checks"])
@@ -425,12 +415,11 @@ class WorkflowChecks(unittest.TestCase):
         self.assertIsNone(partial["curve"][3])
 
     def test_inactive_charts_and_navigation(self):
-        app = self.dashboard()
-        state = app.session_state
+        app, state, click = dashboard(self, self.rates)
         with patch("streamlit.pyplot") as draw, patch("main.analyze_series") as series, \
                 patch("main.analyze_pair") as pair, patch("main.plot_spread", side_effect=ValueError("chart error")) as chart, \
                 patch("main.buckets", wraps=buckets) as empirical:
-            self.click(app, "Run diagnostics")
+            click("Run diagnostics")
             self.assertEqual(state["screen"]["decision"], "Proceed")
             self.assertEqual(draw.call_count, 1)
             draw.reset_mock()
@@ -439,24 +428,23 @@ class WorkflowChecks(unittest.TestCase):
             series.assert_not_called()
             pair.assert_not_called()
             empirical.assert_not_called()
-            self.click(app, "Inspect model")
+            click("Inspect model")
             empirical.assert_called_once()
             self.assertEqual(draw.call_count, 1)
             self.assertNotIn("Fit model", [b.label for b in app.button])
             app.selectbox(key="draft:drift").select("Linear").run()
             app.selectbox(key="draft:diffusion").select("Constant").run()
-            self.click(app, "Suggest initial values")
+            click("Suggest initial values")
             app.number_input(key="draft:Upper:kappa").set_value(2.).run()
             before = state["draft"]
-            self.click(app, "Return to diagnostics")
-            self.click(app, "Edit inputs")
+            click("Return to diagnostics", "Edit inputs")
             self.assertEqual(len(state["uploads_files"]), 1)
             self.assertEqual(len(state["calendar_csv_files"]), 1)
             self.assertEqual(app.selectbox(key="unit_Y").value, "percent")
             with patch("main.screen_pair") as screen:
-                self.click(app, "Run diagnostics")
+                click("Run diagnostics")
                 draw.reset_mock()
-                self.click(app, "Inspect model")
+                click("Inspect model")
                 self.assertEqual(draw.call_count, 1)
                 self.assertEqual(state["draft"], before)
                 screen.assert_not_called()
@@ -473,11 +461,7 @@ class WorkflowChecks(unittest.TestCase):
                 coint.assert_not_called()
 
     def test_dashboard_inputs_and_failed_refit(self):
-        app = self.dashboard()
-        state = app.session_state
-
-        def click(label):
-            self.click(app, label)
+        app, state, click = dashboard(self, self.rates)
 
         def set_initial(**values):
             for name, value in values.items():
@@ -488,6 +472,13 @@ class WorkflowChecks(unittest.TestCase):
         def estimate():
             app.checkbox(key="equilibrium_review").check().run()
             click("Fit model")
+
+        def saved_fit(action=None, ids=None):
+            app.toggle(key="saved").set_value(True).run()
+            if ids:
+                app.multiselect(key="compare_ids").set_value(ids).run()
+            if action:
+                click(action)
 
         with patch("streamlit.pyplot"), patch("main.fit", wraps=fit) as fit_calls, patch("main.simulate") as simulation:
             click("Run diagnostics")
@@ -529,8 +520,7 @@ class WorkflowChecks(unittest.TestCase):
             saved = state["history"][1]["params"].copy()
             self.assertEqual(len(saved), 3)
             self.assertEqual(state["fitted"]["method"], models.MLE)
-            click("Accept fit")
-            click("Run analysis")
+            click("Accept fit", "Run analysis")
             self.assertEqual(state["outputs"]["forecast"]["fit_id"], 1)
             row = state["outputs"]["forecast"]["table"].iloc[0]
             np.testing.assert_allclose([row["mean"], row.sd], [482.713, 454.215], atol=.001)
@@ -545,16 +535,14 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual([b.label for b in app.button], ["Edit inputs", "Review model", "Run analysis"])
             self.assertFalse(app.number_input)
             click("Review model")
-            app.toggle(key="saved").set_value(True).run()
-            click("Edit a copy")
+            saved_fit("Edit a copy")
             self.assertFalse(state.get("outputs"))
             app.selectbox(key="draft:diffusion").select("Quadratic variance").run()
             set_initial(sigma0=320., q=.2, m=100.)
             estimate()
             self.assertEqual(len(state["history"][2]["params"]), 5)
             self.assertEqual(state["fitted"]["method"], models.PMLE)
-            app.toggle(key="saved").set_value(True).run()
-            app.multiselect(key="compare_ids").set_value([1, 2]).run()
+            saved_fit(ids=[1, 2])
             self.assertNotIn("Delete", [b.label for b in app.button])
             self.assertEqual(len(state["history"]), 2)
             self.assertNotIn("winner", str(app.markdown).lower())
@@ -571,30 +559,23 @@ class WorkflowChecks(unittest.TestCase):
             next(n for n in app.number_input if n.label == "Euler substeps").set_value(16).run()
             click("Run analysis")
             self.assertIsNotNone(state["outputs"]["forecast"]["accuracy"])
-            click("Review model")
-            click("Modify")
+            click("Review model", "Modify")
             app.text_input(key="draft:diffusion_formula").set_value(models.EXAMPLE.replace("q *", "2*q *")).run()
             self.assertNotIn("fitted", state)
             self.assertFalse(state.get("outputs"))
             app.text_input(key="draft:diffusion_formula").set_value("x.real").run()
             self.assertTrue(app.error)
             self.assertNotIn("Fit model", [b.label for b in app.button])
-            app.toggle(key="saved").set_value(True).run()
-            app.multiselect(key="compare_ids").set_value([1]).run()
-            click("Edit a copy")
+            saved_fit("Edit a copy", ids=[1])
             with patch("main.fit", side_effect=ValueError("Invalid coefficients")):
                 estimate()
             self.assertTrue(app.error)
             self.assertEqual(len(state["history"]), 3)
             self.assertNotIn("fitted", state)
-            app.toggle(key="saved").set_value(True).run()
-            click("Restore fit")
+            saved_fit("Restore fit")
             self.assertFalse(state["fitted"]["accepted"])
-            click("Accept fit")
-            click("Run analysis")
-            click("Review model")
-            app.toggle(key="saved").set_value(True).run()
-            app.multiselect(key="compare_ids").set_value([2]).run()
+            click("Accept fit", "Run analysis", "Review model")
+            saved_fit(ids=[2])
             self.assertEqual(state["outputs"]["forecast"]["fit_id"], 1)
             with patch("main.screen_pair") as screen:
                 click("Return to diagnostics")
@@ -611,15 +592,11 @@ class WorkflowChecks(unittest.TestCase):
             self.assertFalse(state.get("outputs"))
             self.assertEqual(state["history"][1]["params"], saved)
             self.assertEqual(fit_calls.call_count, 3)
-            click("Accept fit")
-            click("Review model")
-            app.toggle(key="saved").set_value(True).run()
-            app.multiselect(key="compare_ids").set_value([1]).run()
-            click("Delete")
+            click("Accept fit", "Review model")
+            saved_fit("Delete", ids=[1])
             self.assertNotIn("fitted", state)
             self.assertNotIn(1, state["history"])
-            app.toggle(key="saved").set_value(True).run()
-            click("Restore fit")
+            saved_fit("Restore fit")
             click("Return to diagnostics")
             self.assertEqual(len(state["history"]), 2)
             self.assertEqual(state["fitted"]["id"], 2)
@@ -635,48 +612,49 @@ class WorkflowChecks(unittest.TestCase):
 class StatisticalChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        rates = danish_data.load_pandas().data
-        cls.pair = load_pair(rates, "ibo", "ide", "decimal", rates.index)
+        cls.pair = load_pair(DANISH, "ibo", "ide", "decimal", DANISH.index)
 
     def test_interpretations(self):
         for adf, kpss, expected in [(True, False, "I(0)"), (False, True, "Unit root"),
                                     (True, True, "Conflicting"), (False, False, "Inconclusive")]:
-            self.assertEqual(spread.classify(adf, kpss), expected)
+            with self.subTest(adf=adf, kpss=kpss):
+                self.assertEqual(spread.classify(adf, kpss), expected)
         self.assertEqual(spread.classify(True, False, "ct"), "Trend allowed")
         self.assertEqual(spread.classify(None, False), "Unavailable")
         for status, label in [("Trend allowed", "Trend requires review"),
                               ("Conflicting", "Inconclusive"), ("Inconclusive", "Inconclusive")]:
-            terms = ("ct" if status == "Trend allowed" else "c", "c")
-            with patch("spread.classify", side_effect=[status, "I(0)"]), patch("spread.curve") as build:
-                result = spread.construct_spread(self.pair, 1., terms)
-                build.assert_not_called()
-            self.assertEqual(result["decision"], "Review")
-            self.assertIn("ibo", result["reason"])
-            summary = spread.series_table(result["diagnostics"])
-            self.assertEqual(list(summary.Order), [label, "I(0)"])
-            self.assertTrue(summary["ADF Δ p"].eq("—").all())
+            with self.subTest(status=status):
+                terms = ("ct" if status == "Trend allowed" else "c", "c")
+                with patch("spread.classify", side_effect=[status, "I(0)"]), patch("spread.curve") as build:
+                    result = spread.construct_spread(self.pair, 1., terms)
+                    build.assert_not_called()
+                self.assertEqual(result["decision"], "Review")
+                self.assertIn("ibo", result["reason"])
+                summary = spread.series_table(result["diagnostics"])
+                self.assertEqual(list(summary.Order), [label, "I(0)"])
+                self.assertTrue(summary["ADF Δ p"].eq("—").all())
 
     def test_conditional_differencing(self):
         for status in ("I(0)", "Unit root", "Conflicting", "Inconclusive"):
-            with patch("spread.classify", side_effect=["Unit root", status]) as classify:
-                result = spread.stationarity_tests(self.pair.ibo, "ct")
-            self.assertEqual(classify.call_count, 2)
-            self.assertEqual(result["order"], "I(1)" if status == "I(0)" else "Review")
-            if status in ("Conflicting", "Inconclusive"):
-                summary = spread.series_table({"ibo": result})
-                self.assertEqual(summary.iloc[0]["Order"], "Inconclusive")
-                self.assertRegex(result["reason"].lower(), "difference|Δ")
+            with self.subTest(differences=status):
+                with patch("spread.classify", side_effect=["Unit root", status]) as classify:
+                    result = spread.stationarity_tests(self.pair.ibo, "ct")
+                self.assertEqual(classify.call_count, 2)
+                self.assertEqual(result["order"], "I(1)" if status == "I(0)" else "Review")
+                if status in ("Conflicting", "Inconclusive"):
+                    summary = spread.series_table({"ibo": result})
+                    self.assertEqual(summary.iloc[0]["Order"], "Inconclusive")
+                    self.assertRegex(result["reason"].lower(), "difference|Δ")
 
     def test_matched_terms_and_automatic_lags(self):
         with patch("spread.adfuller", wraps=spread.adfuller) as adf, patch("spread.kpss", wraps=spread.kpss) as kp, \
                 patch("spread.classify", side_effect=["Unit root", "Conflicting"]):
             result = spread.stationarity_tests(self.pair.ibo, "ct")
-        self.assertEqual([(c.kwargs["regression"], c.kwargs["autolag"]) for c in adf.call_args_list],
-                         [("ct", "AIC"), ("c", "AIC")])
-        self.assertEqual([(c.kwargs["regression"], c.kwargs["nlags"]) for c in kp.call_args_list],
-                         [("ct", "auto"), ("c", "auto")])
-        for method in (adf, kp):
-            pd.testing.assert_series_equal(method.call_args.args[0], self.pair.ibo.diff().iloc[1:])
+        for method, option, value in [(adf, "autolag", "AIC"), (kp, "nlags", "auto")]:
+            with self.subTest(option=option):
+                calls = [(c.kwargs["regression"], c.kwargs[option]) for c in method.call_args_list]
+                self.assertEqual(calls, [("ct", value), ("c", value)])
+                pd.testing.assert_series_equal(method.call_args.args[0], self.pair.ibo.diff().iloc[1:])
         rows = result["tests"]
         self.assertEqual(list(rows.test), ["ADF", "KPSS", "ADF", "KPSS"])
         self.assertEqual(rows.iloc[0].max_lags, 11)
@@ -689,16 +667,18 @@ class StatisticalChecks(unittest.TestCase):
         self.assertEqual(spread.format_p({"p_value": 0.}), "p < 0.001")
         labels = []
         for p, reject in [(.04999, True), (.05, False), (.05001, False)]:
-            row = spread._test("ADF", "X", "c", -2.86, p, 0, 55, {"5%": -2.86}, .05)
-            self.assertEqual(row["reject"], reject)
-            labels.append(spread.format_p(row))
+            with self.subTest(p=p):
+                row = spread._test("ADF", "X", "c", -2.86, p, 0, 55, {"5%": -2.86}, .05)
+                self.assertEqual(row["reject"], reject)
+                labels.append(spread.format_p(row))
         self.assertEqual(len(set(labels)), 3)
         for stat, p, label, reject in [(1., .01, "p < 0.01", True), (.1, .10, "p > 0.10", False),
                                        (.739, .01, None, False)]:
-            row = spread._test("KPSS", "X", "c", stat, p, 2, 55, {"1%": .739, "10%": .347}, p)
-            self.assertEqual(row["reject"], reject)
-            if label:
-                self.assertEqual(spread.format_p(row), label)
+            with self.subTest(statistic=stat):
+                row = spread._test("KPSS", "X", "c", stat, p, 2, 55, {"1%": .739, "10%": .347}, p)
+                self.assertEqual(row["reject"], reject)
+                if label:
+                    self.assertEqual(spread.format_p(row), label)
 
     def test_unavailable_test_preserves_other_evidence(self):
         flat = spread.stationarity_tests(self.pair.ibo * 0)
@@ -711,16 +691,16 @@ class StatisticalChecks(unittest.TestCase):
                     raise ValueError("Invalid input")
                 return original(series, **kwargs)
 
-            with patch.object(spread, method, side_effect=fail_x):
+            with self.subTest(test=name), patch.object(spread, method, side_effect=fail_x):
                 result = spread.construct_spread(self.pair, 1.)
-            self.assertEqual(result["decision"], "Review")
-            self.assertIsNone(result["spread"])
-            self.assertIn("Invalid input", result["reason"])
-            summary = spread.series_table(result["diagnostics"])
-            self.assertEqual(summary.loc[0, "Order"], "Unavailable")
-            self.assertEqual(summary.loc[0, f"{name} level p"], "Unavailable")
-            self.assertTrue(summary.loc[0, f"{other} level p"].startswith("p "))
-            self.assertTrue(summary.loc[1, ["ADF level p", "KPSS level p"]].str.startswith("p ").all())
+                self.assertEqual(result["decision"], "Review")
+                self.assertIsNone(result["spread"])
+                self.assertIn("Invalid input", result["reason"])
+                summary = spread.series_table(result["diagnostics"])
+                self.assertEqual(summary.loc[0, "Order"], "Unavailable")
+                self.assertEqual(summary.loc[0, f"{name} level p"], "Unavailable")
+                self.assertTrue(summary.loc[0, f"{other} level p"].startswith("p "))
+                self.assertTrue(summary.loc[1, ["ADF level p", "KPSS level p"]].str.startswith("p ").all())
 
     def test_ineligible_pair_never_reaches_a_weight_or_spread(self):
         cases = [
@@ -755,29 +735,29 @@ class StatisticalChecks(unittest.TestCase):
 
     def test_fixed_combinations_use_only_the_level_tests(self):
         for order, beta in [("I(0)", None), ("I(0)", .8), ("I(1)", 1.74876)]:
-            settings = {} if beta is None else dict(comparable=False, justification="Contract conversion")
-            statuses = ["I(0)"]*2 if order == "I(0)" else ["Unit root", "I(0)"]*2
-            with patch("spread.classify", side_effect=statuses + ["I(0)"]), \
-                    patch("spread.stationarity_tests", wraps=spread.stationarity_tests) as tests, \
-                    patch("spread._weight") as weight, patch("spread.coint") as coint:
-                result = spread.construct_spread(self.pair, beta, **settings)
-                self.assertEqual(tests.call_count, 3)
-                self.assertFalse(tests.call_args.kwargs["test_differences"])
-                weight.assert_not_called()
-                coint.assert_not_called()
-            self.assertEqual(result["method"], "fixed")
-            self.assertEqual(result["decision"], "Proceed")
-            self.assertIsNone(result["cointegration"])
-            self.assertEqual(result["beta"], 1. if beta is None else beta)
-            self.assertEqual(list(result["tests"].test), ["ADF", "KPSS"])
-            self.assertTrue(result["tests"].spec.eq("c").all())
-            self.assertNotIn("beta", result["stability"])
-            self.check_spread(result)
+            with self.subTest(order=order, beta=beta):
+                settings = {} if beta is None else dict(comparable=False, justification="Contract conversion")
+                statuses = ["I(0)"]*2 if order == "I(0)" else ["Unit root", "I(0)"]*2
+                with patch("spread.classify", side_effect=statuses + ["I(0)"]), \
+                        patch("spread.stationarity_tests", wraps=spread.stationarity_tests) as tests, \
+                        patch("spread._weight") as weight, patch("spread.coint") as coint:
+                    result = spread.construct_spread(self.pair, beta, **settings)
+                    self.assertEqual(tests.call_count, 3)
+                    self.assertFalse(tests.call_args.kwargs["test_differences"])
+                    weight.assert_not_called()
+                    coint.assert_not_called()
+                self.assertEqual(result["method"], "fixed")
+                self.assertEqual(result["decision"], "Proceed")
+                self.assertIsNone(result["cointegration"])
+                self.assertEqual(result["beta"], 1. if beta is None else beta)
+                self.assertEqual(list(result["tests"].test), ["ADF", "KPSS"])
+                self.assertTrue(result["tests"].spec.eq("c").all())
+                self.assertNotIn("beta", result["stability"])
+                self.check_spread(result)
         self.assertFalse(hasattr(spread, "validate_spread"))
         for method in ("Engle-Granger", "unknown"):
-            settings = {"method": method}
-            with self.assertRaises(TypeError):
-                spread.construct_spread(self.pair, 1.74876, **settings)
+            with self.subTest(method=method):
+                self.assertRaises(TypeError, spread.construct_spread, self.pair, 1.74876, method=method)
 
     def test_fixed_spread_decisions_and_concerns(self):
         for status, expected, options in [
@@ -785,12 +765,12 @@ class StatisticalChecks(unittest.TestCase):
             ("Unavailable", "Review", {}), ("I(0)", "Review", {"check_spread_break": True}),
             ("I(0)", "Review", {"prespecified": False}), ("Unit root", "Reject", {"prespecified": False}),
         ]:
-            with patch("spread.classify", side_effect=["I(0)", "I(0)", status]):
+            with self.subTest(status=status, **options), patch("spread.classify", side_effect=["I(0)", "I(0)", status]):
                 result = spread.construct_spread(self.pair, 1., **options)
-            self.assertEqual(result["decision"], expected)
-            self.assertEqual(list(result["tests"].test), ["ADF", "KPSS"])
-            if "prespecified" in options:
-                self.assertIn("exploratory", result["reason"].lower())
+                self.assertEqual(result["decision"], expected)
+                self.assertEqual(list(result["tests"].test), ["ADF", "KPSS"])
+                if "prespecified" in options:
+                    self.assertIn("exploratory", result["reason"].lower())
 
     def check_spread(self, result):
         expected = self.pair.ibo - result["beta"] * self.pair.ide
@@ -861,7 +841,8 @@ class StatisticalChecks(unittest.TestCase):
 
     def test_failed_or_invalid_cointegration(self):
         for error in (ValueError("Invalid regression"), spread.CollinearityWarning("Near collinearity")):
-            with patch("spread.stationarity_tests", return_value=self.i1), patch("spread.coint", side_effect=error):
+            with self.subTest(error=error), patch("spread.stationarity_tests", return_value=self.i1), \
+                    patch("spread.coint", side_effect=error):
                 failed = spread.construct_spread(self.pair)
                 self.assertEqual(failed["decision"], "Review")
                 self.assertIn(str(error), failed["reason"])
@@ -878,8 +859,7 @@ class StatisticalChecks(unittest.TestCase):
         self.assertEqual(report["expected_count"], 5)
         self.assertEqual(report["absent from both"], [pd.Timestamp("2025-01-07")])
         self.assertEqual(report["gaps"].iloc[0], 3)
-        with self.assertRaises(ValueError):
-            data.check_grid(pair)
+        self.assertRaises(ValueError, data.check_grid, pair)
         calendar = load_pair(raw, "x", "y", sessions=pair.index)
         common = load_pair(raw, "x", "y", clock="common", confirmed=True)
         self.assertEqual(len(common), 4)
@@ -930,13 +910,11 @@ class ImportChecks(unittest.TestCase):
         self.assertEqual(len(set(file.labels.values())), 2)
         ambiguous = b'date,a,b\n03/04/2025,"1,234",3'
         self.assertEqual(set(data.parse_csv(ambiguous).issues), {0, 1})
-        with self.assertRaisesRegex(ValueError, "Ambiguous"):
-            load_pair(ambiguous, "a", "b", return_report=True)
+        self.assertRaisesRegex(ValueError, "Ambiguous", load_pair, ambiguous, "a", "b", return_report=True)
         chosen = data.parse_csv(ambiguous, date_format="Month first", thousands=",")
         self.assertEqual(chosen.values.iloc[0, 0], 1234.)
         self.assertEqual(chosen.dates.iloc[0], pd.Timestamp("2025-03-04"))
-        with self.assertRaises(ValueError):
-            data.read_calendar(b"date\n2025-01-02\n2025-01-02")
+        self.assertRaises(ValueError, data.read_calendar, b"date\n2025-01-02\n2025-01-02")
 
     def test_union_before_calendar(self):
         x = b"date\ta\n2025-01-01\t0\n2025-01-02\t1\n2025-01-02\t-2\n2025-01-03\tNA\n2025-01-06\tinf\n2025-01-08\t3\n"
@@ -949,35 +927,30 @@ class ImportChecks(unittest.TestCase):
         self.assertEqual(set(report["details"].Reason), {"Infinite quote", "Missing quote",
                                                         "Malformed quote", "Conflicting duplicate"})
         self.assertEqual(report["details"].query("Reason == 'Conflicting duplicate'").Row.iloc[0], 3)
-        with self.assertRaises(ValueError):
-            load_pair(x, "a", "a", y_source=x)
+        self.assertRaises(ValueError, load_pair, x, "a", "a", y_source=x)
         disjoint = b"date,b\n2023-02-03,3"
         empty, report = load_pair(x, "a", "b", y_source=disjoint, return_report=True)
         self.assertTrue(empty.empty)
         self.assertIn("No overlap", report["issues"][0])
 
     def test_split_sources_and_clock(self):
-        rates = danish_data.load_pandas().data[["ibo", "ide"]]
+        rates = DANISH[["ibo", "ide"]]
         combined = rates.to_csv(index_label="date").encode()
         left = rates.ibo.to_csv(index_label="date").encode()
         right = rates.ide.iloc[::-1].to_csv(index_label="date").encode()
         expected = load_pair(combined, "ibo", "ide", "decimal", rates.index)
         pair = load_pair(left, "ibo", "ide", "decimal", rates.index, y_source=right)
         pd.testing.assert_frame_equal(pair, expected)
-        with self.assertRaisesRegex(ValueError, "confirm"):
-            load_pair(combined, "ibo", "ide", clock="common")
+        self.assertRaisesRegex(ValueError, "confirm", load_pair, combined, "ibo", "ide", clock="common")
         joint = load_pair(combined, "ibo", "ide", "decimal", clock="common", confirmed=True)
         pd.testing.assert_frame_equal(joint, pair)
         data.check_grid(joint)
-        with self.assertRaises(ValueError):
-            data.check_grid(joint.drop(joint.index[5]))
+        self.assertRaises(ValueError, data.check_grid, joint.drop(joint.index[5]))
         with self.assertRaisesRegex(ValueError, "Incompatible"):
             load_pair(rates, "ibo", "ide", y_source=rates.iloc[::4], clock="common", confirmed=True)
 
     def test_local_refresh_and_upload_parity(self):
-        from streamlit.testing.v1 import AppTest
-
-        raw = danish_data.load_pandas().data[["ibo", "ide"]]
+        raw = DANISH[["ibo", "ide"]]
         original = raw.to_csv(index_label="date").encode()
         calendar = raw[[]].to_csv(index_label="date").encode()
         with TemporaryDirectory() as tmp, patch.object(data, "RAW_DIR", Path(tmp) / "raw"), patch("streamlit.pyplot"):
@@ -985,17 +958,10 @@ class ImportChecks(unittest.TestCase):
             self.assertEqual(data.local_files(), [])
             root.mkdir()
             self.assertEqual(data.local_files(), [])
-            with self.assertRaises(ValueError):
-                data.read_local("../prices.csv")
+            self.assertRaises(ValueError, data.read_local, "../prices.csv")
             path = root / "rates.csv"
             path.write_bytes(original)
-            app = AppTest.from_file("app.py", default_timeout=45).run()
-            state = app.session_state
-
-            def click(label):
-                next(b for b in app.button if b.label == label).click().run()
-                self.assertFalse(app.exception)
-
+            app, state, click = dashboard(self, timeout=45)
             self.assertEqual(app.radio(key="mode").value, "Local data")
             app.multiselect(key="library").select(path.name).run()
             app.file_uploader(key="calendar_csv").upload("dates.csv", calendar, "text/csv").run()

@@ -45,18 +45,13 @@ def _test(name, sample, spec, stat, p, lags, n, critical, level):
     if name == "KPSS":
         if stat < 0:
             raise ValueError("The estimated long-run variance is invalid.")
-        if stat > critical["1%"]:
-            bound = "<"
-        elif stat < critical["10%"]:
-            bound = ">"
+        bound = "<" if stat > critical["1%"] else ">" if stat < critical["10%"] else ""
     null, alternative = _hypotheses(name, spec)
     reject = p < level or (bound == "<" and p == level)
     row = dict(test=name, sample=sample, spec=spec, H0=null, H1=alternative, statistic=stat,
                p_value=p, level=level, bound=bound, reject=bool(reject), n=n, **critical)
-    if name == "KPSS":
-        row["bandwidth"] = lags
-    elif lags is not None:
-        row["lags"] = lags
+    if lags is not None:
+        row["bandwidth" if name == "KPSS" else "lags"] = lags
     return row
 
 
@@ -66,36 +61,35 @@ def _unavailable(test, sample, spec, error):
                 statistic=np.nan, p_value=np.nan, reject=None, error=str(error))
 
 
-def _evaluate(s, test, spec, level):
-    """Keep failures local to one test. Only a fitted ADF regression supplies residuals."""
-    residuals = None
-    try:
-        if len(s) < 3 or s.nunique() < 2:
-            raise ValueError("The sample has too few observations or no variation.")
-        if (spec == "ct" or test != "KPSS") and np.ptp(np.diff(s)) == 0:
-            raise ValueError("First differences have no variation.")
-        if test == "ADF":
-            a = adfuller(s, regression=spec, autolag="AIC", store=True, result_object=True)
-            fit = a.resstore.resols
-            if fit.df_resid <= 0 or fit.model.rank < fit.model.exog.shape[1] or not 0 < fit.ssr < np.inf:
-                raise ValueError("The ADF regression lacks independent variation or residual degrees of freedom.")
-            row = _test(test, s.name, spec, a.statistic, a.pvalue, a.lags, a.nobs, a.critical_values, level)
-            row.update(max_lags=a.resstore.maxlag, at_limit=a.lags == a.resstore.maxlag)
-            residuals = np.asarray(fit.resid)
-        else:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", InterpolationWarning)
-                k = kpss(s, regression=spec, nlags="auto", result_object=False)
-            row = _test(test, s.name, spec, k[0], k[1], k[2], len(s), k[3], level)
-    except TEST_ERRORS as exc:
-        row = _unavailable(test, s.name, spec, exc)
-    return row, residuals
-
-
-def _unit_tests(s, spec, level):
-    adf, residuals = _evaluate(s, "ADF", spec, level)
-    kp, _ = _evaluate(s, "KPSS", spec, level)
-    return [adf, kp], classify(adf["reject"], kp["reject"], spec), residuals
+def _unit_tests(s, spec, level, transformation):
+    """Keep failures local to each test. Only ADF supplies regression residuals."""
+    rows, residuals = [], None
+    enough = len(s) >= 3 and s.nunique() >= 2
+    constant_change = enough and np.ptp(np.diff(s)) == 0
+    for test in ("ADF", "KPSS"):
+        try:
+            if not enough:
+                raise ValueError("The sample has too few observations or no variation.")
+            if constant_change and (spec == "ct" or test == "ADF"):
+                raise ValueError("First differences have no variation.")
+            if test == "ADF":
+                a = adfuller(s, regression=spec, autolag="AIC", store=True, result_object=True)
+                fit = a.resstore.resols
+                if fit.df_resid <= 0 or fit.model.rank < fit.model.exog.shape[1] or not 0 < fit.ssr < np.inf:
+                    raise ValueError("The ADF regression lacks independent variation or residual degrees of freedom.")
+                row = _test(test, s.name, spec, a.statistic, a.pvalue, a.lags, a.nobs, a.critical_values, level)
+                row.update(max_lags=a.resstore.maxlag, at_limit=a.lags == a.resstore.maxlag)
+                residuals = np.asarray(fit.resid)
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", InterpolationWarning)
+                    stat, p, bandwidth, critical = kpss(s, regression=spec, nlags="auto", result_object=False)
+                row = _test(test, s.name, spec, stat, p, bandwidth, len(s), critical, level)
+        except TEST_ERRORS as exc:
+            row = _unavailable(test, s.name, spec, exc)
+        rows.append(dict(row, transformation=transformation))
+    adf, kpss_result = rows
+    return rows, classify(adf["reject"], kpss_result["reject"], spec), residuals
 
 
 INTERPRETATION = {
@@ -116,18 +110,16 @@ def stationarity_tests(s, regression="c", level=.05, *, test_differences=True):
     except ValueError as exc:
         return dict(order="Review", status="Unavailable", reason=str(exc), tests=pd.DataFrame(), residuals={})
 
-    rows, status, residual = _unit_tests(s, regression, level)
-    residuals = {"Level": residual}
-    for row in rows:
-        row["transformation"] = "Level"
-    order = "I(0)" if status == "I(0)" else "Review"
-    outcome, sample = status, "Levels"
+    residuals = {}
+    rows, status, residuals["Level"] = _unit_tests(s, regression, level, "Level")
     if status == "Unit root" and test_differences:
-        extra, outcome, residuals["First difference"] = _unit_tests(s.diff().iloc[1:], "c", level)
         sample = "First differences"
-        rows.extend(dict(r, transformation="First difference") for r in extra)
-        if outcome == "I(0)":
-            order = "I(1)"
+        extra, outcome, residuals["First difference"] = _unit_tests(s.diff().iloc[1:], "c", level, "First difference")
+        rows.extend(extra)
+        order = "I(1)" if outcome == "I(0)" else "Review"
+    else:
+        sample, outcome = "Levels", status
+        order = "I(0)" if status == "I(0)" else "Review"
     reason = f"{sample} · {INTERPRETATION[outcome]}"
     if outcome == "Unavailable":
         reason += " " + " ".join(f"{r['test']} · {r['error']}" for r in rows if "error" in r)
@@ -144,9 +136,7 @@ def format_p(row):
     if p < .001:
         return "p < 0.001"
     level = row.get("level", .05)
-    if round(p, 4) == round(level, 4):
-        return f"p = {p}"
-    return f"p = {p:.4f}"
+    return f"p = {p}" if round(p, 4) == round(level, 4) else f"p = {p:.4f}"
 
 
 def series_table(diagnostics):
@@ -190,10 +180,6 @@ def curve(pair, beta=1.0):
     return spread
 
 
-def _collinear(pair):
-    return np.linalg.matrix_rank(np.column_stack((np.ones(len(pair)), pair))) < 3
-
-
 def _weight(pair):
     """OLS of X on a constant and Y, preserving the selected orientation."""
     x, y = pair.columns
@@ -235,8 +221,7 @@ def _cointegration(pair, level):
                     dict(zip(["1%", "5%", "10%"], critical)), level)
     except (CollinearityWarning, *TEST_ERRORS) as exc:
         row = _unavailable("Engle-Granger", f"{x}, {y}", "c", exc)
-    row["transformation"] = "Levels"
-    return row
+    return dict(row, transformation="Levels")
 
 
 def construct_spread(pair, beta=None, regression=("c", "c"), level=.05, breaks=(), check_spread_break=False,
@@ -272,20 +257,19 @@ def construct_spread(pair, beta=None, regression=("c", "c"), level=.05, breaks=(
         return dict(result, reason="Specify a fixed economic weight and explain why it is appropriate.")
     if beta is None and not prespecified:
         return dict(result, reason="Enter the exploratory weight chosen after inspection.")
-    if _collinear(pair):
+    if np.linalg.matrix_rank(np.column_stack((np.ones(len(pair)), pair))) < 3:
         return dict(result, decision="Reject", reason="Perfect collinearity prevents a meaningful spread.")
 
     estimated = beta is None and orders[x] == "I(1)"
-    if estimated:
-        try:
+    try:
+        if estimated:
             result["alpha"], beta = _weight(pair)
-        except TEST_ERRORS as exc:
-            return dict(result, reason=f"Weight estimation failed. {exc}")
-    else:
-        try:
+        else:
             beta = 1. if beta is None else float(beta)
-        except (ValueError, TypeError, OverflowError):
-            return dict(result, decision="Reject", reason="Invalid input. Enter a numeric weight.")
+    except (TypeError, *TEST_ERRORS) as exc:
+        if estimated:
+            return dict(result, reason=f"Weight estimation failed. {exc}")
+        return dict(result, decision="Reject", reason="Invalid input. Enter a numeric weight.")
     if not np.isfinite(beta) or beta == 0:
         return dict(result, decision="Reject", reason="Invalid weight. A finite, nonzero β is required.")
     s = curve(pair, beta)
@@ -338,31 +322,26 @@ def plot_inputs(pair):
     return fig
 
 
-def analyze_series(s, window=126):
-    check_grid(s)
+def analyze_series(s, window=126, *, spread=False):
+    """Use SD of changes for individual series and SD of levels for the spread."""
+    if not spread:
+        check_grid(s)
     window = _chart_window(len(s), window)
-    change = s.diff()
-    fig, axes = plt.subplots(3, 1, sharex=True, figsize=(10, 6), layout="constrained")
-    fig.suptitle(f"{s.name} · Rolling window of {window} observations")
-    s.plot(ax=axes[0], label="Level", lw=.8)
+    fig, axes = plt.subplots(2 if spread else 3, 1, sharex=True, figsize=(10, 5 if spread else 6), layout="constrained")
+    fig.suptitle(f"{'Spread' if spread else s.name} · Rolling window of {window} observations")
+    s.plot(ax=axes[0], label="Spread" if spread else "Level", lw=.8)
     s.rolling(window).mean().plot(ax=axes[0], label="Rolling mean of levels", legend=True)
-    change.plot(ax=axes[1], title="First differences", lw=.8)
-    change.rolling(window).std().plot(ax=axes[2], title="Rolling standard deviation of first differences")
+    values, label = (s, "spread levels") if spread else (s.diff(), "first differences")
+    if not spread:
+        values.plot(ax=axes[1], title="First differences", lw=.8)
+    values.rolling(window).std().plot(ax=axes[-1], title=f"Rolling standard deviation of {label}")
     for ax in axes:
         ax.set_ylabel("bp")
     return fig
 
 
 def plot_spread(s, window=126):
-    window = _chart_window(len(s), window)
-    fig, axes = plt.subplots(2, 1, sharex=True, figsize=(10, 5), layout="constrained")
-    fig.suptitle(f"Spread · Rolling window of {window} observations")
-    s.plot(ax=axes[0], lw=.8, label="Spread")
-    s.rolling(window).mean().plot(ax=axes[0], label="Rolling mean", legend=True)
-    s.rolling(window).std().plot(ax=axes[1], title="Rolling standard deviation of spread levels")
-    for ax in axes:
-        ax.set_ylabel("bp")
-    return fig
+    return analyze_series(s, window, spread=True)
 
 
 def plot_details(s, residuals, lags=30, *, pacf=False, distribution=False):
@@ -373,22 +352,18 @@ def plot_details(s, residuals, lags=30, *, pacf=False, distribution=False):
     acf_rows = (len(series) + 1)//2
     rows = acf_rows + pacf + distribution
     fig, axes = plt.subplots(rows, 2, figsize=(11, 3*rows), squeeze=False, layout="constrained")
-    for i, (name, values) in enumerate(series):
-        ax = axes[i//2, i%2]
-        limit = min(lags, len(values) - 1)
-        if limit > 0 and np.ptp(values) > 0:
-            plot_acf(values, ax=ax, lags=limit, title=f"ACF · {name} · {limit} lags")
-        else:
-            ax.set_title(f"ACF unavailable for {name.lower()}")
+    panels = [("ACF", axes.flat, plot_acf, 1, {})]
+    if pacf:
+        panels.append(("PACF", axes[acf_rows], plot_pacf, 2, {"method": "ywm"}))
+    for label, cells, plot, divisor, options in panels:
+        for ax, (name, values) in zip(cells, series):
+            limit = min(lags, (len(values)-1)//divisor)
+            if limit > 0 and np.ptp(values) > 0:
+                plot(values, ax=ax, lags=limit, title=f"{label} · {name} · {limit} lags", **options)
+            else:
+                ax.set_title(f"{label} unavailable for {name.lower()}")
     if len(series) == 3:
         axes[1, 1].set_visible(False)
-    if pacf:
-        for ax, (name, values) in zip(axes[acf_rows], series[:2]):
-            limit = min(lags, (len(values)-1)//2)
-            if limit > 0 and np.ptp(values) > 0:
-                plot_pacf(values, ax=ax, lags=limit, method="ywm", title=f"PACF · {name} · {limit} lags")
-            else:
-                ax.set_title(f"PACF unavailable for {name.lower()}")
     if distribution:
         axes[-1, 0].hist(change, bins="auto")
         axes[-1, 0].set(title="Distribution of first differences", xlabel="bp")

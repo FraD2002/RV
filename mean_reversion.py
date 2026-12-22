@@ -30,9 +30,7 @@ def check_parameters(params, bounds):
 
 def check_states(x, domain):
     x = np.asarray(x, dtype=float)
-    bad = ~np.isfinite(x)
-    if domain == "positive":
-        bad |= x <= 0
+    bad = ~np.isfinite(x) | ((domain == "positive") & (x <= 0))
     if np.any(bad):
         requirement = "finite and strictly positive" if domain == "positive" else "finite"
         raise ValueError(f"Spread {x[bad][0]:g} is outside the domain. Values must be {requirement}.")
@@ -45,9 +43,7 @@ def coefficient(function, x, params, kind):
     if np.iscomplexobj(values) or values.shape not in ((), np.shape(x)):
         raise ValueError(f"{kind} must return a real scalar or one real value per starting spread.")
     values = np.broadcast_to(values.astype(float, copy=False), np.shape(x))
-    bad = ~np.isfinite(values)
-    if kind == "Diffusion":
-        bad |= values <= 0
+    bad = ~np.isfinite(values) | ((kind == "Diffusion") & (values <= 0))
     if bad.any():
         rule = "finite and strictly positive" if kind == "Diffusion" else "finite"
         raise ValueError(f"{kind} {function} gives {values[bad][0]:g} at x = {x[bad][0]:g}. It must be {rule}.")
@@ -97,9 +93,9 @@ def buckets(s, bins=12, dt=1.):
     labels = pd.cut(values[:-1], edges, include_lowest=True)
     if labels.isna().any():
         raise ValueError("Intervals must cover every starting spread.")
-    groups = pd.Series(np.diff(values)).groupby(labels, observed=False)
-    table = groups.agg(["size", "mean", "std", "sem"])
-    table["start_mean"] = pd.Series(values[:-1]).groupby(labels, observed=False).mean()
+    groups = pd.DataFrame(dict(start=values[:-1], change=np.diff(values))).groupby(labels, observed=False)
+    table = groups.change.agg(["size", "mean", "std", "sem"])
+    table["start_mean"] = groups.start.mean()
     table["left"], table["right"] = edges[:-1], edges[1:]
     table.index = pd.Index((edges[:-1]+edges[1:])/2, name="midpoint")
     table["drift"] = table.pop("mean") / dt
@@ -174,21 +170,20 @@ def diagnostic_figure(table, dt, curves=(), roots=(), step_label=None, unit="bp"
 
 
 def diagnose(s, bins=12, *, dt=None, model=None):
-    if model is not None:
-        if dt is not None and dt != model.dt:
-            raise ValueError("The diagnostic and model time steps must match.")
-        dt = model.dt
-    dt = 1. if dt is None else dt
+    if dt is None:
+        dt = 1. if model is None else model.dt
+    elif model is not None and dt != model.dt:
+        raise ValueError("The diagnostic and model time steps must match.")
     table = buckets(s, bins, dt)
-    curves = []
-    step_label = None
-    if model is not None:
-        table, _ = validation(s, model, table)
-        table["fitted_drift"], table["fitted_diffusion"] = model.coefficients(table.index.to_numpy())
-        grid = np.linspace(s.min(), s.max(), 401)
-        curves.append(("Fitted", grid, *model.coefficients(grid)))
-        step_label = "Exact one-step" if model.transition else "Approximate one-step"
-    return table, diagnostic_figure(table, dt, curves, step_label=step_label, unit=s.attrs.get("unit", "bp"))
+    unit = s.attrs.get("unit", "bp")
+    if model is None:
+        return table, diagnostic_figure(table, dt, unit=unit)
+    table, _ = validation(s, model, table)
+    table["fitted_drift"], table["fitted_diffusion"] = model.coefficients(table.index.to_numpy())
+    grid = np.linspace(s.min(), s.max(), 401)
+    curves = [("Fitted", grid, *model.coefficients(grid))]
+    step_label = "Exact one-step" if model.transition else "Approximate one-step"
+    return table, diagnostic_figure(table, dt, curves, step_label=step_label, unit=unit)
 
 
 def fit(s, model):
@@ -263,8 +258,7 @@ def simulate(model, start, steps, count=10000, seed=None, substeps=1):
     h = model.dt/substeps
     for t in range(steps):
         if model.transition is not None:
-            law = model.transition(x, model.dt, model.params)
-            x = law.rvs(size=count, random_state=rng)
+            x = model.transition(x, model.dt, model.params).rvs(size=count, random_state=rng)
             model.coefficients(x)
         else:
             for _ in range(substeps):

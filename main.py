@@ -18,6 +18,10 @@ from spread import analyze_pair, analyze_series, construct_spread, plot_spread, 
 from strategy import compare_rules, horizon_risk
 
 
+SEED = 42
+PATHS = {"bootstrap": 200, "default": 10000}
+
+
 def run_diagnostics(source, x, y, unit="bp", sessions=None, *, start=None, end=None,
                     y_source=None, clock="session", confirmed=False, dt=1., bins=12, plot=True, **settings):
     """Explicit combined run for Python and the command line."""
@@ -46,19 +50,16 @@ def screening_charts(screen, window=126, *, requested=None):
     pair = screen["pair"]
     x, y = pair.columns
     charts, errors = {}, {}
-    plots = {"X": lambda: analyze_series(pair[x], window),
-             "Y": lambda: analyze_series(pair[y], window),
-             "pair": lambda: analyze_pair(pair, window, return_figure=True)}
-    if screen["spread"] is not None:
-        plots["spread"] = lambda: plot_spread(screen["spread"], window)
-    for name, plot in plots.items():
+    for name in ("X", "Y", "pair", "spread"):
         if requested is not None and name not in requested:
             continue
         try:
-            result = plot()
-            if name == "pair":
-                charts["correlations"], result = result
-            charts[name] = result
+            if name in ("X", "Y"):
+                charts[name] = analyze_series(pair[x if name == "X" else y], window)
+            elif name == "pair":
+                charts["correlations"], charts[name] = analyze_pair(pair, window, return_figure=True)
+            elif screen["spread"] is not None:
+                charts[name] = plot_spread(screen["spread"], window)
         except Exception as exc:
             errors[name] = str(exc)
     return charts, errors
@@ -68,14 +69,15 @@ def regroup(screen, bins, *, plot=True):
     """Changing interval boundaries affects the displays and review, never the likelihood."""
     screen.update(bins=bins, empirical=None, figure=None, approval=None)
     screen.pop("diagnostic_error", None)
-    if screen["decision"] == "Proceed":
-        try:
-            if plot:
-                screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=screen["dt"])
-            else:
-                screen["empirical"] = buckets(screen["spread"], bins, screen["dt"])
-        except (ValueError, TypeError, ArithmeticError, RuntimeError, IndexError) as exc:
-            screen["diagnostic_error"] = str(exc)
+    if screen["decision"] != "Proceed":
+        return
+    try:
+        if plot:
+            screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=screen["dt"])
+        else:
+            screen["empirical"] = buckets(screen["spread"], bins, screen["dt"])
+    except (ValueError, TypeError, ArithmeticError, RuntimeError, IndexError) as exc:
+        screen["diagnostic_error"] = str(exc)
 
 
 def require_diagnostics(screen, dt):
@@ -92,25 +94,21 @@ def preview(screen, spec, components=None):
     require_diagnostics(screen, spec.dt)
     spread = screen["spread"]
     grid, wider = models.grids(spread, spec.space)
-    curves, errors, pair, extended = [None, None], [], [], []
-    for i, kind in enumerate(("Drift", "Diffusion")):
-        if not spec.forms[i]:
+    curves, errors, extended = [None, None], [], []
+    parts = components or spec.components(errors)
+    for i, (kind, function) in enumerate(zip(("Drift", "Diffusion"), parts)):
+        if function is None:
             continue
         try:
-            function = spec.component(kind) if components is None else components[i]
-            if function is None:
-                continue
             params, _ = spec.parameters(function.names)
             models.coefficient(function, spread.to_numpy(), params, kind)
             curves[i] = models.coefficient(function, grid, params, kind)
             extended.append(models.coefficient(function, wider, params, kind))
-            pair.append(function)
         except (ValueError, ArithmeticError) as exc:
             errors.append(f"{kind} · {exc}")
     checks = None
-    if len(pair) == 2:
-        model = models.build_model(spec, pair)
-        checks = models.assess_drift(model, grid, wider, extended[0])
+    if len(extended) == 2:
+        checks = models.assess_drift(models.build_model(spec, parts), grid, wider, extended[0])
     return dict(curve=("Initial", grid, *curves), errors=errors, checks=checks)
 
 
@@ -122,12 +120,12 @@ def _identity(fitted):
             screen["sample"], fitted["spread"].to_numpy().tobytes())
 
 
-def _review(screen, model, fit_id, spec, loglike, checks):
+def _review(screen, model, record):
+    """Only the active review needs observations, grouped predictions and errors."""
     spread = screen["spread"]
     table, errors = validation(spread, model, screen["empirical"])
-    method = models.MLE if model.transition is not None else models.PMLE
-    fitted = dict(id=fit_id, screen=screen, model=model, spec=spec, spread=spread.copy(), method=method,
-                  loglike=loglike, checks=checks, table=table, errors=errors, accepted=False)
+    record.update(mean=errors.mean(), sd=errors.std())
+    fitted = dict(record, screen=screen, model=model, spread=spread.copy(), table=table, errors=errors, accepted=False)
     fitted["identity"] = _identity(fitted)
     return fitted
 
@@ -151,16 +149,15 @@ def fit_model(screen, model, *, reviewed=False, fit_id=None):
         raise ValueError("Nonfinite fitted likelihood. Check the equation and bounds.")
     checks = models.assess(fitted, spread)
     checks["warnings"].extend(models.estimation_warnings(fitted, spread))
-    return _review(screen, fitted, fit_id, spec, loglike, checks)
+    record = dict(id=fit_id, spec=spec, sample=screen["sample"], params=fitted.params.copy(), checks=checks,
+                  loglike=loglike, method=models.MLE if fitted.transition is not None else models.PMLE)
+    return _review(screen, fitted, record)
 
 
 def save_fit(fitted, label=""):
     """History stores definitions and numerical results, never widgets, charts or paths."""
-    errors = fitted["errors"]
-    return deepcopy(dict(id=fitted["id"], label=label, spec=fitted["spec"], method=fitted["method"],
-                         params=fitted["model"].params, loglike=fitted["loglike"],
-                         mean=errors.mean(), sd=errors.std(), checks=fitted["checks"],
-                         sample=fitted["screen"]["sample"]))
+    fields = ("id", "sample", "spec", "params", "checks", "loglike", "method", "mean", "sd")
+    return deepcopy({key: fitted[key] for key in fields} | {"label": label})
 
 
 def stored_model(screen, record):
@@ -171,10 +168,8 @@ def stored_model(screen, record):
 
 
 def restore_fit(screen, record):
-    # Only the grouping can change within a sample. Recompute the interval display.
-    record = deepcopy(record)
     screen["approval"] = None
-    return _review(screen, stored_model(screen, record), record["id"], record["spec"], record["loglike"], record["checks"])
+    return _review(screen, stored_model(screen, record), deepcopy(record))
 
 
 def _check_fit(fitted):
@@ -204,24 +199,19 @@ def run_analysis(fitted, analysis, *, horizons=None, steps=None, level=None, **o
     _check_fit(fitted)
     model, spread = fitted["model"], fitted["spread"]
     accuracy = None
+    start = spread.iloc[0 if analysis == "bootstrap" else -1]
     if model.transition is None:
         n = len(spread)-1 if analysis == "bootstrap" else max(horizons) if horizons is not None else steps
-        start = spread.iloc[0] if analysis == "bootstrap" else spread.iloc[-1]
         substeps = options.get("substeps", 1)
         if options.get("seed") is None:
-            options["seed"] = 42
-        accuracy = refinement(model, start, n, options.get("count", 200 if analysis == "bootstrap" else 10000),
-                              options["seed"], substeps)
+            options["seed"] = SEED
+        count = options.get("count", PATHS.get(analysis, PATHS["default"]))
+        accuracy = refinement(model, start, n, count, options["seed"], substeps)
         options["substeps"] = 2*substeps
-    output = _calculate(model, spread, analysis, horizons, steps, level, options)
-    return dict(output, accuracy=accuracy, fit_id=fitted["id"])
-
-
-def _calculate(model, spread, analysis, horizons, steps, level, options):
-    start = spread.iloc[-1]
+    result = dict(accuracy=accuracy, fit_id=fitted["id"])
     if analysis == "bootstrap":
         table, failed = bootstrap(spread, model, **options)
-        return dict(table=table, failed=failed)
+        return dict(result, table=table, failed=failed)
     if analysis == "passage":
         if level is None or not np.isfinite(level):
             raise ValueError("Enter a finite barrier in basis points.")
@@ -231,12 +221,12 @@ def _calculate(model, spread, analysis, horizons, steps, level, options):
         summary = dict(observations=steps, time=steps*model.dt, barrier=level,
                        p_hit=len(hits)/len(times), censored=len(times)-len(hits),
                        mean_time_given_hit=hits.mean() if len(hits) else np.nan)
-        return dict(table=pd.DataFrame([summary]))
+        return dict(result, table=pd.DataFrame([summary]))
     if analysis == "rules":
         equilibrium = options.get("equilibrium")
         if not options.get("rules") or equilibrium is None or not np.isfinite(equilibrium):
             raise ValueError("Supply an equilibrium and at least one execution rule.")
-        return dict(table=compare_rules(model, start, steps=steps, **options))
+        return dict(result, table=compare_rules(model, start, steps=steps, **options))
     fig = None
     if analysis == "risk":
         table = horizon_risk(model, start, horizons, **options)
@@ -251,7 +241,23 @@ def _calculate(model, spread, analysis, horizons, steps, level, options):
     else:
         raise ValueError("Choose forecast, risk, bootstrap, passage or rules.")
     table.insert(0, "observations", horizons)
-    return dict(table=table, figure=fig)
+    return dict(result, table=table, figure=fig)
+
+
+def sample_summary(pair, report):
+    dates = f"{pair.index[0]:%Y-%m-%d} to {pair.index[-1]:%Y-%m-%d} · " if len(pair) else ""
+    step = "date with both values" if pair.attrs["clock"] == "common" else "scheduled observation"
+    return (f"{len(pair):,} observations · {dates}{report['calendar']} ({report['expected_count']:,} expected dates). "
+            f"One step advances to the next {step}. Elapsed calendar days can vary.")
+
+
+def evidence_groups(screen):
+    groups = {side: (screen["pair"][name], d) for side, (name, d) in zip("XY", screen["diagnostics"].items())}
+    if screen["spread"] is not None:
+        groups["Spread"] = (screen["spread"], screen)
+    limited = [side for side, (_, d) in groups.items() if "at_limit" in d["tests"] and d["tests"].at_limit.any()]
+    warning = f"ADF reached the maximum lag for {', '.join(limited)}. Inspect residual autocorrelation in Details."
+    return groups, warning if limited else ""
 
 
 def decision_label(screen):
@@ -275,23 +281,17 @@ def stability_table(screen):
 def print_screen(screen):
     pair, report = screen["pair"], screen["report"]
     x, y = pair.columns
-    print(f"X = {x}, Y = {y} (bp).")
-    if len(pair):
-        print(f"{pair.index[0]:%Y-%m-%d} to {pair.index[-1]:%Y-%m-%d} · {len(pair)} retained dates.")
-    print(report["examples"].to_string(index=False))
+    print(f"X = {x}, Y = {y} (bp).", sample_summary(pair, report))
+    for key in ("examples", "details"):
+        if not report[key].empty:
+            print(report[key].to_string(index=False))
     for check, dates in date_checks(report).items():
         print(check, len(dates))
-    if "warning" in report:
+    if report.get("warning"):
         print(report["warning"])
-    if not report["details"].empty:
-        print(report["details"].to_string(index=False))
-    if pair.attrs["clock"] == "common":
-        print("One step advances to the next date with both values. Elapsed calendar days can vary.")
-        if not report["gaps"].empty:
-            print(report["gaps"].value_counts().sort_index().to_string())
-    else:
-        print(f"One step per scheduled observation · {report['calendar']} ({report['expected_count']} expected).")
-    groups = list(screen["diagnostics"].items())
+    if pair.attrs["clock"] == "common" and not report["gaps"].empty:
+        print(report["gaps"].value_counts().sort_index().to_string())
+    groups, warning = evidence_groups(screen)
     if groups:
         print(f"A. Individual series · {screen['level']:.2%} significance")
         print(series_table(screen["diagnostics"]).to_string(index=False))
@@ -299,42 +299,38 @@ def print_screen(screen):
     if screen["spread"] is not None:
         print(f"S = {screen['spread'].name} (bp).", weight_description(screen))
         print(spread_table(screen["tests"]).to_string(index=False))
-        groups.append(("Spread", screen))
     print(decision_label(screen), screen["reason"])
-    for name, result in groups:
-        print(f"Details · {name}")
+    if warning:
+        print(warning)
+    for name, (series, result) in groups.items():
+        print(f"Details · {name} · {series.name}")
         print(test_details(result["tests"]).to_string(index=False, na_rep=""))
-        if "at_limit" in result["tests"] and result["tests"].at_limit.any():
-            print("ADF selected the maximum lag. Inspect residual autocorrelation in the dashboard.")
     if screen["spread"] is not None:
         print(stability_table(screen).to_string(na_rep=""))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Screen a dated CSV and plot empirical spread diagnostics.")
-    parser.add_argument("csv", help="CSV with dates and at least two yield columns")
+    parser.add_argument("source", metavar="csv", help="CSV with dates and at least two yield columns")
     parser.add_argument("x")
     parser.add_argument("y")
     parser.add_argument("--unit", choices=["bp", "percent", "decimal"], default="bp")
     parser.add_argument("--beta", help="Fixed weight. Default to 1 for comparable I(0) series or OLS for I(1) series.")
     parser.add_argument("--not-comparable", metavar="REASON", nargs="?", const="",
                         help="If X and Y cannot be directly subtracted, explain the economic basis for --beta.")
-    parser.add_argument("--after-inspection", action="store_true",
+    parser.add_argument("--after-inspection", dest="prespecified", action="store_false",
                         help="Disclose a fixed weight chosen after inspecting the data. Use descriptive tests only.")
-    parser.add_argument("--use-both-values", action="store_true",
+    parser.add_argument("--use-both-values", dest="confirmed", action="store_true",
                         help="Confirm one step per date with both values, even when calendar gaps vary")
     parser.add_argument("--bins", type=int, default=12, help="Number of intervals for the starting spread")
     parser.add_argument("--dt", type=float, default=1., help="Time per observation for the SDE only (default 1)")
     parser.add_argument("--calendar", help="Optional CSV listing expected observation dates in order. Default is every weekday.")
-    args = parser.parse_args(argv)
+    args = vars(parser.parse_args(argv))
+    calendar, reason = args.pop("calendar"), args.pop("not_comparable")
     try:
-        calendar = read_calendar(args.calendar) if args.calendar else None
-        screen = run_diagnostics(args.csv, args.x, args.y, args.unit, calendar,
-                                 beta=args.beta, bins=args.bins, dt=args.dt,
-                                 clock="common" if args.use_both_values else "session",
-                                 confirmed=args.use_both_values,
-                                 prespecified=not args.after_inspection, comparable=args.not_comparable is None,
-                                 justification=args.not_comparable or "")
+        screen = run_diagnostics(**args, sessions=read_calendar(calendar) if calendar else None,
+                                 clock="common" if args["confirmed"] else "session",
+                                 comparable=reason is None, justification=reason or "")
     except (OSError, KeyError, ValueError, ArithmeticError) as exc:
         parser.error(f"Check the CSV columns, dates and calendar. {exc}")
     print_screen(screen)

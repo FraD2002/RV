@@ -11,6 +11,7 @@ from scipy.stats import ncx2, norm
 from mean_reversion import SDE, check_parameters, check_states, coefficient
 
 
+DEGREES = {"Constant": 0, "Linear": 1, "Quadratic": 2, "Cubic": 3}
 DRIFTS = {"Constant": "a0", "Linear": "kappa * (mu - x)", "Quadratic": "a0 + a1*x + a2*x**2",
           "Cubic": "a0 + a1*x + a2*x**2 + a3*x**3", "Custom": ""}
 DIFFUSIONS = {"Constant": "sigma", "Square root": "sigma * sqrt(x)", "Proportional": "sigma * x",
@@ -44,8 +45,8 @@ class Formula:
         except (SyntaxError, RecursionError, ValueError) as exc:
             raise ValueError(f"Check the syntax of {self.source}.") from exc
         self.operations = 0
+        self.has_x = False
         self.latex = self._describe(self.tree)
-        self.has_x = any(isinstance(n, ast.Name) and n.id == "x" for n in ast.walk(self.tree))
 
     def __str__(self):
         return self.source
@@ -65,6 +66,7 @@ class Formula:
         if isinstance(node, ast.Name) and node.id not in FUNCTIONS and not node.id.startswith("_"):
             name = node.id
             if name == "x":
+                self.has_x = True
                 return "S_t"
             if name not in self.names:
                 self.names.append(name)
@@ -120,10 +122,14 @@ class Formula:
             return calculate(self.tree)
 
 
+def _ou_factors(k, h):
+    """Fraction of the equilibrium gap closed and variance per unit of σ²."""
+    return -np.expm1(-k*h), -np.expm1(-2*k*h)/(2*k)
+
+
 def ou(x, h, p):
-    k, mu, sigma = p["kappa"], p["mu"], p["sigma"]
-    mean = x + (mu-x)*(-np.expm1(-k*h))
-    return norm(mean, sigma*np.sqrt(-np.expm1(-2*k*h)/(2*k)))
+    fraction, variance = _ou_factors(p["kappa"], h)
+    return norm(x + (p["mu"]-x)*fraction, p["sigma"]*np.sqrt(variance))
 
 
 def cir(x, h, p):
@@ -140,6 +146,11 @@ EXACT = {("Linear", "Constant"): ou, ("Linear", "Square root"): cir,
          ("Constant", "Constant"): brownian}
 MLE = "Exact conditional MLE"
 PMLE = "Gaussian PMLE (short-step approximation)"
+
+
+def parameter_names(components):
+    """Drift first, counting parameters shared by both functions once."""
+    return list(dict.fromkeys(name for part in components if part for name in part.names))
 
 
 @dataclass(frozen=True)
@@ -165,30 +176,38 @@ class Specification:
             return "positive"
         return self.domain if "Custom" in self.forms else "real"
 
-    def component(self, kind):
+    def component(self, kind, errors=None):
+        """During editing, keep the other component usable after a parse error."""
         form, choices, custom = ((self.drift, DRIFTS, self.drift_formula) if kind == "Drift" else
                                  (self.diffusion, DIFFUSIONS, self.diffusion_formula))
-        if form not in choices:
-            raise ValueError(f"Choose a {kind.lower()} function.")
-        return Formula(custom if form == "Custom" else choices[form])
+        if form is None and errors is not None:
+            return None
+        try:
+            if form not in choices:
+                raise ValueError(f"Choose a {kind.lower()} function.")
+            return Formula(choices[form] or custom)
+        except ValueError as exc:
+            if errors is None:
+                raise
+            errors.append(f"{kind} · {exc}")
+
+    def components(self, errors=None):
+        return self.component("Drift", errors), self.component("Diffusion", errors)
 
     @property
     def names(self):
-        return list(dict.fromkeys(n for k in ("Drift", "Diffusion") for n in self.component(k).names))
+        return parameter_names(self.components())
 
     def limits(self, name):
-        positive = ((name == "kappa" and self.drift == "Linear") or
-                    (name == "mu" and self.forms == ("Linear", "Square root")) or
-                    (name == "sigma" and self.diffusion in ("Constant", "Square root", "Proportional", "Power")) or
-                    (name in ("sigma0", "q") and self.diffusion == "Quadratic variance"))
-        # Explicit conventions for the documented custom example only.
-        if self.drift == "Custom" and self.drift_formula.replace(" ", "") == "kappa*(mu-x)" and name == "kappa":
-            positive = True
-        if (self.diffusion == "Custom" and self.diffusion_formula.replace(" ", "") == EXAMPLE.replace(" ", "")
-                and name in ("sigma0", "q")):
-            positive = True
+        # Extend the built-in restrictions only to the documented custom examples.
+        linear = self.drift == "Custom" and self.drift_formula.replace(" ", "") == "kappa*(mu-x)"
+        quadratic = self.diffusion == "Custom" and self.diffusion_formula.replace(" ", "") == EXAMPLE.replace(" ", "")
         if name == "gamma" and self.diffusion == "Power":
             return -float(POWER_LIMIT), float(POWER_LIMIT)
+        positive = ((name == "kappa" and (self.drift == "Linear" or linear)) or
+                    (name == "mu" and self.forms == ("Linear", "Square root")) or
+                    (name == "sigma" and self.diffusion in ("Constant", "Square root", "Proportional", "Power")) or
+                    (name in ("sigma0", "q") and (self.diffusion == "Quadratic variance" or quadratic)))
         return (FLOOR if positive else None), None
 
     def parameters(self, names):
@@ -207,8 +226,8 @@ class Specification:
 
 
 def build_model(spec, components=None):
-    drift, diffusion = components or (spec.component("Drift"), spec.component("Diffusion"))
-    names = list(dict.fromkeys(drift.names + diffusion.names))
+    drift, diffusion = components or spec.components()
+    names = parameter_names((drift, diffusion))
     if (spec.initial.keys() | spec.bounds.keys()) - set(names):
         raise ValueError("Remove parameters absent from the equation.")
     initial, bounds = spec.parameters(names)
@@ -220,7 +239,7 @@ def suggest(spec, spread, table, drift=None):
     """Count-weighted grouped regression for starts only. Never fit a likelihood to the groups."""
     h = spec.dt
     starts, notes = {}, []
-    degree = {"Constant": 0, "Linear": 1, "Quadratic": 2, "Cubic": 3}.get(spec.drift)
+    degree = DEGREES.get(spec.drift)
     if degree is not None:
         groups = table.loc[table["size"] > 0]
         x, y = groups.start_mean.to_numpy(), groups.drift.to_numpy()
@@ -251,19 +270,19 @@ def suggest(spec, spread, table, drift=None):
         if f is None or any(p.get(name) is None for name in f.names):
             notes.append("Specify the proposed drift first to estimate residual volatility.")
         else:
-            x = spread.to_numpy()[:-1]
-            drift_step, variance_factor = h, h
+            values = spread.to_numpy()
             if spec.drift == "Linear":
                 k = p["kappa"]
                 if k <= 0:
                     raise ValueError("Use positive kappa for an OU volatility suggestion.")
-                drift_step = -np.expm1(-k*h)/k
-                variance_factor = -np.expm1(-2*k*h)/(2*k)
+                fraction, variance_factor = _ou_factors(k, h)
+                drift_step = fraction/k
                 notes.append("Volatility uses the exact OU one-step residual variance.")
             else:
+                drift_step = variance_factor = h
                 notes.append("Volatility uses the short-step approximation with residuals divided by √h.")
-            residuals = np.diff(spread.to_numpy()) - f(x, p)*drift_step
-            sd = residuals.std(ddof=1) if len(x) > 1 else np.nan
+            residuals = np.diff(values) - f(values[:-1], p)*drift_step
+            sd = residuals.std(ddof=1) if len(residuals) > 1 else np.nan
             if np.isfinite(sd) and sd > 0:
                 starts["sigma"] = sd/np.sqrt(variance_factor)
             else:
@@ -290,9 +309,8 @@ def _roots(model, grid, values):
     p = model.params
     if form == "Linear":
         return [p["mu"]], [p["mu"]*p["kappa"], -p["kappa"]]
-    if form in ("Constant", "Quadratic", "Cubic"):
-        degree = {"Constant": 0, "Quadratic": 2, "Cubic": 3}[form]
-        poly = Polynomial([p[f"a{i}"] for i in range(degree+1)]).trim()
+    if form in DEGREES:
+        poly = Polynomial([p[f"a{i}"] for i in range(DEGREES[form]+1)]).trim()
         return [v.real for v in poly.roots() if np.isreal(v)], poly.coef
     if isinstance(model.drift, Formula) and not model.drift.has_x:
         return [], [values[0]]
@@ -326,7 +344,7 @@ def assess_drift(model, grid, wider, f):
     facts = [f"Checked all observations and a wider range from {wider[0]:.6g} to {wider[-1]:.6g} bp."]
     warnings, blocks = [], []
     roots, poly = _roots(model, wider, f)
-    roots = sorted(set(r for r in roots if not positive or r > 0))
+    roots = sorted({r for r in roots if not positive or r > 0})
     restoring = []
     for i, root in enumerate(roots):
         delta = 1e-5*max(1., abs(root))
@@ -339,10 +357,8 @@ def assess_drift(model, grid, wider, f):
         if left > 0 > right:
             restoring.append(root)
             kind = "locally restoring"
-        elif left < 0 < right:
-            kind = "repelling"
         else:
-            kind = "inconclusive"
+            kind = "repelling" if left < 0 < right else "inconclusive"
         facts.append(f"Drift zero at {root:.6g} bp is {kind}.")
         if not grid[0] <= root <= grid[-1]:
             warnings.append(f"The root at {root:.6g} bp is outside the sample.")
@@ -366,7 +382,7 @@ def assess_drift(model, grid, wider, f):
             warnings.append("Drift does not point inward at both ends of the checked range.")
         else:
             facts.append("Drift points inward at both ends of the checked range.")
-        if poly is not None and drift != "Linear" and poly[-1] > 0:
+        if poly is not None and poly[-1] > 0:
             blocks.append("The polynomial drift points outward in the upper tail.")
     if not restoring and not blocks:
         if poly is not None:
@@ -402,7 +418,7 @@ def assess_drift(model, grid, wider, f):
         warnings.append("Stationarity has not been established for this specification.")
     if positive and model.forms not in (("Linear", "Square root"), ("Linear", "Proportional")):
         accessible = False
-        if drift in DRIFTS and drift != "Custom" and diffusion in ("Square root", "Power"):
+        if drift in DEGREES and diffusion in ("Square root", "Power"):
             zero_drift = p["kappa"]*p["mu"] if drift == "Linear" else p["a0"]
             power = .5 if diffusion == "Square root" else p["gamma"]
             accessible = power < .5 or (power == .5 and 2*zero_drift < p["sigma"]**2)
