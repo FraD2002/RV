@@ -255,19 +255,18 @@ def simulate(model, start, steps, count=10000, seed=None, substeps=1):
         p = model.params
         if 2*p["kappa"]*p["mu"] < p["sigma"]**2:
             raise ValueError("CIR can reach zero. This simulation requires a strictly positive path.")
-    model.coefficients(start)
     rng = np.random.default_rng(seed)
     paths = np.empty((count, steps+1))
     paths[:, 0] = start
+    x = paths[:, 0]
+    f, g = model.coefficients(x)
     h = model.dt/substeps
     for t in range(steps):
-        x = paths[:, t]
         if model.transition is not None:
             law = model.transition(x, model.dt, model.params)
             x = law.rvs(size=count, random_state=rng)
             model.coefficients(x)
         else:
-            f, g = model.coefficients(x)
             for _ in range(substeps):
                 with np.errstate(over="raise", invalid="raise"):
                     x = x + f*h + g*np.sqrt(h)*rng.standard_normal(count)

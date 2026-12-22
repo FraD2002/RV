@@ -405,6 +405,9 @@ def analyze_pair(pair, window=126, *, return_figure=False):
     check_grid(pair)
     x, y = pair.columns
     change = pair.diff().dropna()
+    correlations = pd.Series({"levels": pair[x].corr(pair[y]), "differences": change[x].corr(change[y])})
+    if not return_figure:
+        return correlations
     window = _chart_window(len(change), window)
     rolling = change[x].rolling(window).corr(change[y])
     fig, axes = plt.subplots(1, 2, figsize=(10, 3), layout="constrained")
@@ -415,5 +418,4 @@ def analyze_pair(pair, window=126, *, return_figure=False):
         axes[0].set_axis_off()
     axes[1].scatter(change[y], change[x], alpha=.25, s=6)
     axes[1].set(xlabel=f"Δ {y} (bp)", ylabel=f"Δ {x} (bp)")
-    correlations = pd.Series({"levels": pair[x].corr(pair[y]), "differences": change[x].corr(change[y])})
-    return (correlations, fig) if return_figure else correlations
+    return correlations, fig

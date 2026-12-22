@@ -206,8 +206,8 @@ class Specification:
         return initial, bounds
 
 
-def build_model(spec):
-    drift, diffusion = spec.component("Drift"), spec.component("Diffusion")
+def build_model(spec, components=None):
+    drift, diffusion = components or (spec.component("Drift"), spec.component("Diffusion"))
     names = list(dict.fromkeys(drift.names + diffusion.names))
     if (spec.initial.keys() | spec.bounds.keys()) - set(names):
         raise ValueError("Remove parameters absent from the equation.")
@@ -216,7 +216,7 @@ def build_model(spec):
                f"Drift {drift}, diffusion {diffusion}", spec.space, spec.forms)
 
 
-def suggest(spec, spread, table):
+def suggest(spec, spread, table, drift=None):
     """Count-weighted grouped regression for starts only. Never fit a likelihood to the groups."""
     h = spec.dt
     starts, notes = {}, []
@@ -246,7 +246,7 @@ def suggest(spec, spread, table):
     if "Custom" in spec.forms:
         notes.append("Enter custom parameters using your own assumptions.")
     if spec.diffusion == "Constant":
-        f = spec.component("Drift") if spec.drift else None
+        f = drift or (spec.component("Drift") if spec.drift else None)
         p = spec.initial | starts
         if f is None or any(p.get(name) is None for name in f.names):
             notes.append("Specify the proposed drift first to estimate residual volatility.")
@@ -315,6 +315,11 @@ def assess(model, spread):
         f, _ = model.coefficients(wider)
     except (ValueError, ArithmeticError) as exc:
         raise ValueError(f"Extrapolation check failed. {exc}") from exc
+    return assess_drift(model, grid, wider, f)
+
+
+def assess_drift(model, grid, wider, f):
+    """Use coefficients already checked on the sample and both grids."""
     p = model.params
     drift, diffusion = model.forms
     positive = model.domain == "positive"
@@ -372,8 +377,6 @@ def assess(model, spread):
             warnings.append("The numerical search found no restoring root. Check the equation outside this range.")
     if poly is None:
         warnings.append("A numerical search can miss roots and cannot establish tail behavior.")
-    if positive and drift == "Linear" and p["mu"] <= 0:
-        blocks.append("A strictly positive spread needs an equilibrium inside its domain.")
     if model.forms == ("Linear", "Constant"):
         facts.append(f"OU has stationary variance {p['sigma']**2/(2*p['kappa']):.6g} bp². "
                      "Finite-horizon risk depends on the horizon.")

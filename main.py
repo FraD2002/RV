@@ -11,7 +11,7 @@ import pandas as pd
 
 from data import check_grid, date_checks, load_pair, read_calendar
 import models
-from mean_reversion import SDE, bootstrap, diagnose, fit, forecasts, passage, refinement, simulate, validation
+from mean_reversion import SDE, bootstrap, buckets, diagnose, fit, forecasts, passage, refinement, simulate, validation
 from spread import analyze_pair, analyze_series, construct_spread, plot_spread, test_tables
 from strategy import compare_rules, horizon_risk
 
@@ -24,7 +24,7 @@ def run_diagnostics(source, x, y, unit="bp", sessions=None, *, start=None, end=N
 
 
 def screen_pair(pair, report, *, beta=1., bins=12, dt=1., regression=("c", "c"), level=.05,
-                breaks=(), check_spread_break=False, sensitivity=False, prespecified=True):
+                breaks=(), check_spread_break=False, sensitivity=False, prespecified=True, plot=True):
     """Screen exactly the reviewed data. Never run tests on an unresolved clock or grid."""
     calendar = "Dates with both values" if pair.attrs["clock"] == "common" else report["calendar"]
     try:
@@ -37,11 +37,11 @@ def screen_pair(pair, report, *, beta=1., bins=12, dt=1., regression=("c", "c"),
         screen = construct_spread(pair, beta, regression, level, breaks, check_spread_break,
                                   sensitivity=sensitivity, prespecified=prespecified)
     screen.update(pair=pair, report=report, dt=dt, calendar=calendar, level=level, sample=uuid4().hex)
-    regroup(screen, bins)
+    regroup(screen, bins, plot=plot)
     return screen
 
 
-def screening_charts(screen, window=126, lags=30):
+def screening_charts(screen, window=126, lags=30, *, requested=None):
     """Keep optional plots independent of the screening decision."""
     pair = screen["pair"]
     x, y = pair.columns
@@ -52,6 +52,8 @@ def screening_charts(screen, window=126, lags=30):
     if screen["spread"] is not None:
         plots["spread"] = lambda: plot_spread(screen["spread"], window, lags)
     for name, plot in plots.items():
+        if requested is not None and name not in requested:
+            continue
         try:
             result = plot()
             if name == "pair":
@@ -63,13 +65,16 @@ def screening_charts(screen, window=126, lags=30):
     return charts, errors
 
 
-def regroup(screen, bins):
+def regroup(screen, bins, *, plot=True):
     """Changing interval boundaries affects the displays and review, never the likelihood."""
     screen.update(bins=bins, empirical=None, figure=None, approval=None)
     screen.pop("diagnostic_error", None)
     if screen["decision"] == "Proceed":
         try:
-            screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=screen["dt"])
+            if plot:
+                screen["empirical"], screen["figure"] = diagnose(screen["spread"], bins, dt=screen["dt"])
+            else:
+                screen["empirical"] = buckets(screen["spread"], bins, screen["dt"])
         except (ValueError, TypeError, ArithmeticError, RuntimeError, IndexError) as exc:
             screen["diagnostic_error"] = str(exc)
 
@@ -83,29 +88,30 @@ def require_diagnostics(screen, dt):
     check_grid(screen["spread"])
 
 
-def preview(screen, spec):
+def preview(screen, spec, components=None):
     """Return each valid initial curve even when the other side is incomplete."""
     require_diagnostics(screen, spec.dt)
     spread = screen["spread"]
     grid, wider = models.grids(spread, spec.space)
-    curves, errors = [], []
-    for kind, selection in zip(("Drift", "Diffusion"), spec.forms):
-        curve = None
-        if selection:
-            try:
-                function = spec.component(kind)
-                params, _ = spec.parameters(function.names)
-                models.coefficient(function, spread.to_numpy(), params, kind)
-                curve = models.coefficient(function, grid, params, kind)
-                models.coefficient(function, wider, params, kind)
-            except (ValueError, ArithmeticError) as exc:
-                errors.append(f"{kind} · {exc}")
-        curves.append(curve)
+    curves, errors, pair, extended = [None, None], [], [], []
+    for i, kind in enumerate(("Drift", "Diffusion")):
+        if not spec.forms[i]:
+            continue
+        try:
+            function = spec.component(kind) if components is None else components[i]
+            if function is None:
+                continue
+            params, _ = spec.parameters(function.names)
+            models.coefficient(function, spread.to_numpy(), params, kind)
+            curves[i] = models.coefficient(function, grid, params, kind)
+            extended.append(models.coefficient(function, wider, params, kind))
+            pair.append(function)
+        except (ValueError, ArithmeticError) as exc:
+            errors.append(f"{kind} · {exc}")
     checks = None
-    if all(spec.forms) and not errors:
-        model = models.build_model(spec)
-        checks = models.assess(model, spread)
-        curves = model.coefficients(grid)
+    if len(pair) == 2:
+        model = models.build_model(spec, pair)
+        checks = models.assess_drift(model, grid, wider, extended[0])
     return dict(curve=("Initial", grid, *curves), errors=errors, checks=checks)
 
 
@@ -117,15 +123,12 @@ def _identity(fitted):
             screen["sample"], fitted["spread"].to_numpy().tobytes())
 
 
-def _review(screen, model, fit_id, spec, loglike, warnings):
+def _review(screen, model, fit_id, spec, loglike, checks):
     spread = screen["spread"]
-    checks = models.assess(model, spread)
-    checks["warnings"].extend(warnings)
     table, errors = validation(spread, model, screen["empirical"])
     method = models.MLE if model.transition is not None else models.PMLE
     fitted = dict(id=fit_id, screen=screen, model=model, spec=spec, spread=spread.copy(), method=method,
-                  loglike=loglike, checks=checks, table=table, errors=errors, accepted=False,
-                  warnings=warnings)
+                  loglike=loglike, checks=checks, table=table, errors=errors, accepted=False)
     fitted["identity"] = _identity(fitted)
     return fitted
 
@@ -147,7 +150,9 @@ def fit_model(screen, model, *, reviewed=False, fit_id=None):
     loglike = float(np.sum(fitted.conditional(values[:-1]).logpdf(values[1:])))
     if not np.isfinite(loglike):
         raise ValueError("Nonfinite fitted likelihood. Check the equation and bounds.")
-    return _review(screen, fitted, fit_id, spec, loglike, models.estimation_warnings(fitted, spread))
+    checks = models.assess(fitted, spread)
+    checks["warnings"].extend(models.estimation_warnings(fitted, spread))
+    return _review(screen, fitted, fit_id, spec, loglike, checks)
 
 
 def save_fit(fitted, label=""):
@@ -156,7 +161,7 @@ def save_fit(fitted, label=""):
     return deepcopy(dict(id=fitted["id"], label=label, spec=fitted["spec"], method=fitted["method"],
                          params=fitted["model"].params, loglike=fitted["loglike"],
                          mean=errors.mean(), sd=errors.std(), checks=fitted["checks"],
-                         warnings=fitted["warnings"], sample=fitted["screen"]["sample"]))
+                         sample=fitted["screen"]["sample"]))
 
 
 def stored_model(screen, record):
@@ -167,9 +172,10 @@ def stored_model(screen, record):
 
 
 def restore_fit(screen, record):
-    model = stored_model(screen, record)
+    # Only the grouping can change within a sample. Recompute the interval display.
+    record = deepcopy(record)
     screen["approval"] = None
-    return _review(screen, model, record["id"], deepcopy(record["spec"]), record["loglike"], record["warnings"])
+    return _review(screen, stored_model(screen, record), record["id"], record["spec"], record["loglike"], record["checks"])
 
 
 def _check_fit(fitted):
