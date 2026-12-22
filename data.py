@@ -1,21 +1,20 @@
-"""Read raw exports without changing them. Align only the selected quotes."""
+"""Read local CSVs in place and align only the legs used for subtraction."""
 
 import csv
-from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from hashlib import sha256
-from io import BytesIO, StringIO
+from io import StringIO
 from pathlib import Path
 import re
-from typing import cast
 
 import numpy as np
 import pandas as pd
-from pandas.util import hash_pandas_object
 
 
 RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
-FACTORS = {"bp": 1, "percent": 100, "decimal": 10000}
+AS_QUOTED = "as quoted"
+FACTORS = {"bp": 1, "%": 100, "decimal": 10000}
 MISSING = {"", "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "."}
 DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
@@ -28,37 +27,43 @@ def local_files():
 
 def read_local(name):
     path = RAW_DIR / name
-    if (path.name != name or path.suffix.lower() != ".csv" or path.is_symlink()
-            or path.resolve().parent != RAW_DIR.resolve()):
-        raise ValueError(f"Choose a CSV directly inside {RAW_DIR}.")
+    if path.name != name or path.suffix.lower() != ".csv" or path.is_symlink():
+        raise ValueError("Choose a CSV directly inside data/raw.")
     return path.read_bytes()
 
 
 @dataclass
 class CSVFile:
-    """Raw row numbers and zero-based column positions survive parsing and renaming."""
     name: str
     digest: str
     raw: pd.DataFrame
-    dates: pd.Series
-    values: pd.DataFrame
-    labels: dict
-    settings: dict
-    issues: dict
+    labels: dict[int, str]
+    date: int
+    blanks: int
 
-    def position(self, column):
-        if isinstance(column, int) and column in self.labels:
-            return column
-        matches = [pos for pos, label in self.labels.items() if label == column]
-        if len(matches) == 1:
-            return matches[0]
-        raise ValueError(f"Choose a unique column in {self.name} by position or name from {list(self.labels.values())}.")
+
+class Ambiguous(ValueError):
+    def __init__(self, field, options, message):
+        super().__init__(message)
+        self.field = field
+        self.options = options
+
+
+def _decode(content):
+    if content.startswith((b"\xff\xfe\0\0", b"\0\0\xfe\xff")):
+        return content.decode("utf-32")
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return content.decode("utf-16")
+    try:
+        return content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return content.decode("cp1252")
 
 
 def _delimiter(sample):
     """Prefer a consistent split that isolates dates, including beside decimal commas."""
     def score(sep):
-        rows = [r for r in csv.reader(sample, delimiter=sep) if r]
+        rows = [r for r in csv.reader(sample, delimiter=sep, skipinitialspace=True) if r]
         dates = sum(any(DATE.fullmatch(v.strip()) for v in row) for row in rows)
         widths = {len(row) for row in rows}
         return dates, len(widths) == 1, min(widths, default=0)
@@ -66,389 +71,179 @@ def _delimiter(sample):
     return max(",;\t|", key=score)
 
 
-def _records(text, delimiter, skip):
-    stream = StringIO(text, newline="")
-    for _ in range(skip):
-        stream.readline()
-    if not delimiter:
-        offset = stream.tell()
-        delimiter = _delimiter(stream.readlines(4096))
-        stream.seek(offset)
-    reader = csv.reader(stream, delimiter=delimiter, strict=True)
+def parse_csv(content, name):
+    """Identify numeric columns without imposing a decimal convention on the file."""
+    text = re.sub(r'" +(?=[,;|\t\r\n]|$)', '"', _decode(content))
+    sep = _delimiter(text[:4096].splitlines())
+    reader = csv.reader(StringIO(text, newline=""), delimiter=sep, skipinitialspace=True, strict=True)
     records = {}
-    number = skip + 1
+    number, blanks = 1, 0
     try:
-        for row in reader:
-            if row and any(v.strip() for v in row):
+        for record in reader:
+            row = [value.strip() for value in record]
+            if any(row):
                 records[number] = row
-            number = skip + reader.line_num + 1
+            else:
+                blanks += 1
+            number = reader.line_num + 1
     except csv.Error as exc:
-        raise ValueError(f"Check quotes at row {skip + reader.line_num}. {exc}") from exc
-    if not records:
-        raise ValueError("No rows found. Check the file and skipped lines.")
-    width = len(next(iter(records.values())))
+        raise ValueError(f"Check quotes at row {reader.line_num}.") from exc
+    if not records or len(next(iter(records.values()))) < 2:
+        raise ValueError("A date column and at least one value column are required.")
+    first = next(iter(records.values()))
     for number, row in records.items():
-        if len(row) != width:
-            raise ValueError(f"Row {number} has {len(row)} fields, expected {width}. "
-                             "Check delimiter, quotes and skipped metadata.")
-    return pd.DataFrame.from_dict(records, orient="index").rename_axis("Row"), delimiter
-
-
-def _dates(column, choice):
-    text = column.str.strip().str.replace(r"[./]", "-", regex=True)
-    iso = "%Y%m%d" if text.str.fullmatch(r"\d{8}").any() else "%Y-%m-%d"
-    formats = {"ISO": iso, "Day first": "%d-%m-%Y", "Month first": "%m-%d-%Y"}
-    if choice:
-        return pd.to_datetime(text, format=formats[choice], errors="coerce"), choice, ""
-    parsed = {k: pd.to_datetime(text, format=f, errors="coerce") for k, f in formats.items()}
-    best = max(parsed, key=lambda k: parsed[k].count())
-    day, month = parsed["Day first"], parsed["Month first"]
-    issue = ""
-    if best != "ISO" and day.count() == month.count() and not day.equals(month):
-        issue = "Ambiguous dates. Preview uses day first. Select a date format to confirm."
-    return parsed[best], best, issue
-
-
-def _numbers(column, decimal, thousands):
-    text = column.str.strip()
-    issue = ""
-    if decimal is None:
-        # A single group of three digits may be either a fraction or a thousands group.
-        evidence = text.str.extract(r"([.,])\d+(?:[Ee][+-]?\d+)?$", expand=False).dropna()
-        grouped = text.str.fullmatch(r"[+-]?[1-9]\d{0,2}[.,]\d{3}")
-        strong = set(evidence[~grouped.loc[evidence.index]])
-        if thousands is None:
-            marks = text.str.extract(r"^[+-]?\d{1,3}([.,])\d{3}(?:\1\d{3})+$", expand=False)
-            thousands = next((mark for mark in ",." if marks.eq(mark).any()), None)
-        if thousands in (",", "."):
-            decimal = "." if thousands == "," else ","
-        elif len(strong) == 1:
-            decimal = strong.pop()
-        else:
-            decimal = "," if set(evidence) == {","} else "."
-            if len(evidence):
-                issue = f"Ambiguous numbers. Preview uses decimal {decimal!r}. Select separators to confirm."
-    if thousands == decimal:
-        raise ValueError("Decimal and thousands separators must differ.")
-    other = "," if decimal == "." else "."
-    if thousands is None and (text.str.contains(other, regex=False) & text.str.contains(decimal, regex=False)).any():
-        thousands = other
-    if thousands:
-        pattern = rf"[+-]?\d{{1,3}}(?:{re.escape(thousands)}\d{{3}})+(?:{re.escape(decimal)}\d+)?"
-        grouped = text.str.fullmatch(pattern)
-        text = text.mask(grouped, text.str.replace(thousands, "", regex=False))
-    if decimal == ",":
-        text = text.mask(text.str.contains(".", regex=False)).str.replace(",", ".", regex=False)
-    return pd.to_numeric(text, errors="coerce").astype(float), issue
-
-
-def parse_csv(source, name=None, *, delimiter=None, header=None, date_column=None, date_format=None,
-              decimal=None, thousands=None, skip=0, encoding="utf-8-sig", parse_values=True):
-    """Keep raw fields for selection. A full numerical preview can include ambiguous values."""
-    if isinstance(source, (str, Path)):
-        path = Path(source)
-        name, source = name or path.name, path.read_bytes()
-    if isinstance(source, (BytesIO, StringIO)):
-        name = name or getattr(source, "name", None)
-        source = source.getvalue()
-    if isinstance(source, str):
-        source = source.encode(encoding)
-    raw, sep = _records(source.decode(encoding), delimiter, skip)
-    if date_column is None:
-        date_column = raw.apply(lambda column: column.str.strip().str.fullmatch(DATE.pattern).sum()).idxmax()
-    if date_column not in raw:
-        raise ValueError("Select an existing date column.")
-    if header is None:
-        header = not bool(re.fullmatch(r"[\d./-]+", raw.iloc[0, date_column].strip()))
-    headings = raw.iloc[0].str.strip() if header else {}
-    if header:
-        raw = raw.iloc[1:]
+        if len(row) != len(first):
+            raise ValueError(f"Row {number} has {len(row)} fields, expected {len(first)}.")
+    raw = pd.DataFrame.from_dict(records, orient="index")
+    date = next((i for i, label in enumerate(first) if label.lower() in ("date", "observation_date")), None)
+    if date is None:
+        counts = raw.head(100).apply(lambda col: col.str.fullmatch(DATE.pattern).sum())
+        if not counts.max() or counts.eq(counts.max()).sum() > 1:
+            raise ValueError("Identify one date column with a Date header.")
+        date = int(counts.idxmax())
+    headings = [""] * len(first)
+    if not DATE.fullmatch(first[date]):
+        headings, raw = first, raw.iloc[1:]
     if raw.empty:
-        raise ValueError("No data rows. Check header and skipped lines.")
-    dates, fmt, warning = _dates(raw[date_column], date_format)
-    issues = {date_column: warning} if warning else {}
-    labels, values = {}, {}
-    for i, pos in enumerate(raw.columns.drop(date_column), 1):
-        label = headings.get(pos) or f"Series {i}"
-        labels[pos] = label if label not in labels.values() else f"{label} ({i})"
-        if parse_values:
-            values[pos], warning = _numbers(raw[pos], decimal, thousands)
-            if warning:
-                issues[pos] = warning
-    settings = dict(delimiter=sep, header=header, date_column=date_column, date_format=fmt,
-                    decimal=decimal, skip=skip, encoding=encoding, thousands=thousands)
-    return CSVFile(name or "CSV", sha256(source).hexdigest(), raw, dates, pd.DataFrame(values),
-                   labels, settings, issues)
+        raise ValueError("No data rows.")
+    names = [heading or f"Column {i+1}" for i, heading in enumerate(headings)]
+    labels = {}
+    for i, label in enumerate(names):
+        if i == date:
+            continue
+        text = raw[i].str.removesuffix("%").str.strip()
+        if any(np.isfinite(_numbers(text, mark)).any() for mark in (".", ",")):
+            labels[i] = label if names.count(label) == 1 else f"{label} (column {i+1})"
+    if not labels:
+        raise ValueError("No numeric series found.")
+    return CSVFile(name, sha256(content).hexdigest(), raw, labels, date, blanks)
 
 
-def read_calendar(source):
-    parsed = source if isinstance(source, CSVFile) else parse_csv(source, parse_values=False)
-    pos = parsed.settings["date_column"]
-    if pos in parsed.issues:
-        raise ValueError(parsed.issues[pos])
-    return _calendar(parsed.dates)
+def _choose(a, b, field, options, message):
+    """Require a choice when interpretations disagree and neither fits strictly more rows."""
+    if a.equals(b):
+        return a
+    only_a = (a.notna() & b.isna()).any()
+    only_b = (b.notna() & a.isna()).any()
+    if only_a == only_b:
+        raise Ambiguous(field, options, message)
+    return a if only_a else b
 
 
-def _calendar(sessions):
-    dates = pd.DatetimeIndex(sessions)
-    if dates.empty or dates.hasnans or not dates.equals(dates.normalize()):
-        raise ValueError("Use a nonempty calendar with valid dates and no times.")
-    if not dates.is_monotonic_increasing or not dates.is_unique:
-        raise ValueError("Calendar dates must be sorted and unique.")
-    return dates
+def _dates(text, date_format):
+    text = text.str.replace(r"[./]", "-", regex=True)
+    iso = pd.to_datetime(text.where(text.str.fullmatch(DATE.pattern)), format="ISO8601", errors="coerce")
+    if iso.notna().all():
+        return iso
+    formats = {"Day first": "%d-%m-", "Month first": "%m-%d-"}
+
+    def parse(order):
+        result = iso.fillna(pd.to_datetime(text, format=formats[order] + "%Y", errors="coerce"))
+        if text.str.fullmatch(r"\d{1,2}-\d{1,2}-\d{2}").any():
+            result = result.fillna(pd.to_datetime(text, format=formats[order] + "%y", errors="coerce"))
+        return result
+
+    if date_format:
+        return parse(date_format)
+    return _choose(parse("Day first"), parse("Month first"), "date_format", tuple(formats),
+                   "Ambiguous dates. Choose the date format.")
 
 
-def check_grid(series):
-    """One step advances to the next agreed observation date."""
-    index = series.index
-    if series.attrs.get("incomplete"):
-        raise ValueError("Incomplete series for the requested period.")
-    if not index.is_monotonic_increasing or not index.is_unique:
-        raise ValueError("Dates are duplicated or out of order.")
-    if pd.api.types.is_numeric_dtype(index) and not np.all(np.diff(index) == 1):
-        raise ValueError("Irregular observation intervals.")
-    if isinstance(index, pd.DatetimeIndex) and len(index) and "sessions" in series.attrs:
-        sessions = pd.DatetimeIndex(series.attrs["sessions"])
-        expected = sessions[(sessions >= index[0]) & (sessions <= index[-1])]
-        if not index.equals(expected):
-            raise ValueError("Check for missing or unexpected observation dates.")
-    if not np.isfinite(series.to_numpy(dtype=float)).all():
-        raise ValueError("Missing or non-finite values.")
+def _numbers(text, decimal):
+    text = text.str.replace(r"[\u00a0\u202f]", " ", regex=True)
+
+    def parse(mark):
+        other = "," if mark == "." else "."
+        grouped = rf"[1-9]\d{{0,2}}([{other} '])\d{{3}}(?:\1\d{{3}})*"
+        number = rf"[+-]?(?:(?:\d+|{grouped})(?:[{mark}]\d*)?|[{mark}]\d+)(?:[Ee][+-]?\d+)?"
+        valid = text.where(text.str.fullmatch(number))
+        plain = valid.str.replace(f"[{other} ']", "", regex=True)
+        return plain.str.replace(mark, ".", regex=False).astype(float)
+
+    if decimal:
+        return parse(decimal)
+    return _choose(parse("."), parse(","), "decimal", (".", ","),
+                   "Ambiguous numbers. Choose the decimal separator.")
 
 
-def series_key(series):
-    """Bind results to the selected values, dates and quote definition."""
-    hashes = cast(Callable, hash_pandas_object)(series)
-    digest = sha256(hashes.to_numpy().tobytes())
-    digest.update(repr((series.name, series.attrs)).encode())
-    return digest.hexdigest()
+def _frequency(index):
+    if len(index) < 3:
+        return ""
+    gaps = index.to_series().diff().dt.days.dropna()
+    if gaps.eq(1).all() or pd.infer_freq(index) == "B":
+        return "Daily"
+    # Daily market schedules also skip holidays, often next to a weekend.
+    if index.day_of_week.max() < 5 and gaps.median() == 1 and gaps.max() <= 5 and gaps.sum() >= 7:
+        return "Daily"
+    if gaps.eq(7).all():
+        return "Weekly"
+    months = np.diff(index.to_period("M").asi8)
+    if (months == months[0]).all() and (index.is_month_end.all() or index.day.nunique() == 1):
+        return {1: "Monthly", 3: "Quarterly", 12: "Annual"}.get(months[0], "")
+    return ""
 
 
-def _leg(source, column):
-    if isinstance(source, pd.DataFrame):
-        quote = source.get(column)
-        if not isinstance(quote, pd.Series):
-            raise ValueError(f"Select an existing, unique DataFrame column. Check {column!r}.")
-        dates = pd.to_datetime(source.index, errors="coerce")
-        if not dates.equals(dates.normalize()):
-            raise ValueError("Daily dates without times are required.")
-        raw = quote.astype("string").fillna("").to_numpy()
-        values = pd.to_numeric(quote, errors="coerce").to_numpy(dtype=float)
-        leg = pd.DataFrame(dict(date=dates, raw=raw, value=values, original_date=source.index))
-        leg.index += 1
-        identity = (series_key(quote), source.columns.get_loc(column))
-        return leg, str(column), str(source.attrs.get("source") or "DataFrame"), identity
-    pos = source.position(column)
-    date_pos = source.settings["date_column"]
-    for key in (date_pos, pos):
-        if key in source.issues:
-            raise ValueError(f"{source.name} · column {key+1}. {source.issues[key]}")
-    if pos not in source.values:
-        values, issue = _numbers(source.raw[pos], source.settings["decimal"], source.settings["thousands"])
-        if issue:
-            raise ValueError(f"{source.name} · column {pos+1}. {issue}")
-    else:
-        values = source.values[pos]
-    leg = pd.DataFrame(dict(date=source.dates, raw=source.raw[pos], value=values,
-                            original_date=source.raw[date_pos]))
-    return leg, source.labels[pos], source.name, (source.digest, pos)
+def clean(file, pos, unit=None, date_format=None, decimal=None):
+    """Drop invalid rows before comparing duplicates, so a blank can never replace a quote."""
+    unit = (unit or "").strip()
+    unit = {"percent": "%", "bp": "bp", "bps": "bp", "decimal": "decimal"}.get(unit.lower(), unit)
+    dates = _dates(file.raw[file.date], date_format)
+    text = file.raw[pos]
+    values = _numbers(text.str.removesuffix("%").str.strip(), decimal)
+    missing = text.str.lower().isin(MISSING)
+    valid = dates.notna() & np.isfinite(values)
+    percent = text[valid].str.endswith("%")
+    if percent.any():
+        if not unit and not percent.all():
+            raise ValueError("Only some quotes have a percent sign. Confirm the unit of this series.")
+        if unit and unit != "%":
+            raise ValueError("Percent signs require the % unit.")
+        unit = "%"
+    rows = pd.DataFrame({"date": dates[valid], "value": values[valid]})
+    name = file.labels[pos]
+    if rows.empty:
+        raise ValueError(f"{file.name} · {name} has no finite quotes with valid dates.")
+    conflict = rows.groupby("date").value.transform("nunique").gt(1)
+    if conflict.any():
+        day = rows.date[conflict].iloc[0]
+        numbers = ", ".join(map(str, rows.index[rows.date == day]))
+        raise ValueError(f"{file.name} · {name}. Conflicting values on {day:%Y-%m-%d} in rows "
+                         f"{numbers}. Resolve them in the source.")
+    quotes = rows.drop_duplicates("date").set_index("date").value.sort_index().rename(name)
+    quotes.attrs.update(unit=unit or AS_QUOTED, frequency=_frequency(quotes.index), source=file.name)
+    counts = {"blank rows": file.blanks, "invalid dates": dates.isna().sum(),
+              "missing quotes": (dates.notna() & missing).sum(),
+              "invalid numbers": (dates.notna() & ~missing & ~valid).sum(),
+              "identical duplicates": len(rows) - len(quotes)}
+    excluded = " · ".join(f"{reason} {n}" for reason, n in counts.items() if n)
+    return quotes, f"Excluded · {excluded}" if excluded else ""
 
 
-def _clean(leg, name, file, factor, details):
-    def flag(mask, reason, fix, field="raw"):
-        rows = leg.loc[mask]
-        if len(rows):
-            details.append(pd.DataFrame({"File": file, "Column": name, "Row": rows.index,
-                                         "Date": rows.date, "Value": rows[field].astype(str),
-                                         "Reason": reason, "Action": fix}))
-
-    flag(leg.date.isna(), "Invalid date", "Correct date or format", "original_date")
-    missing = leg.raw.str.strip().str.lower().isin(MISSING)
-    flag(missing, "Missing quote", "Check the source")
-    flag(~missing & leg.value.isna(), "Malformed quote", "Check the number separators")
-    leg["value"] *= factor
-    flag(np.isinf(leg.value), "Infinite quote", "Supply a finite value")
-    leg.loc[~np.isfinite(leg.value), "value"] = np.nan
-    duplicate = leg.date.notna() & leg.date.duplicated(keep="last")
-    conflicts = leg.groupby("date").value.transform("nunique", dropna=False) > 1
-    flag(duplicate & conflicts, "Conflicting duplicate", "Last original row kept")
-    flag(duplicate & ~conflicts, "Duplicate", "Last original row kept")
-    return leg.loc[~duplicate & leg.date.notna()].sort_values("date").set_index("date")
-
-
-def _flags(series):
-    stale = series.diff().eq(0).rolling(5).sum().eq(5)
-    reference = series.abs().shift().rolling(20, min_periods=5).median()
-    ratio = series.abs() / reference.clip(lower=1)
-    suspect = (series.abs() > 5000) | (ratio > 20) | ((reference >= 20) & (ratio < .05))
-    return list(series.index[stale]), list(series.index[suspect])
-
-
-def _frequency(offset):
-    """Match equivalent schedules, including quarter starts and quarter ends."""
-    code = offset.rule_code.split("-")[0]
-    if code in ("D", "B"):
-        return ("days", offset.n)
-    if code.startswith(("M", "BM", "Q", "BQ", "Y", "BY")):
-        months = 12 if "Y" in code else 3 if "Q" in code else 1
-        return ("months", offset.n * months)
-    return (code, offset.n)
-
-
-def _check_frequency(dates, report, calendar=None):
-    gaps = [d.to_series().diff().dt.days.dropna() for d in dates]
-    spacing = report["spacing"] = tuple(g.median() if len(g) >= 2 else None for g in gaps)
-    observed = [gap for gap in spacing if gap is not None]
-    if len(observed) == 2 and max(observed) >= 2 * min(observed):
-        report["warning"] = "Typical date gaps differ. Check the original sampling frequencies."
-
-    # Compare regular schedules and check for entirely disjoint ranges of elapsed days.
-    schedules = dates if calendar is None else [*dates, calendar]
-    regular = [pd.DatetimeIndex(d, freq="infer").freq for d in schedules if len(d) >= 3]
-    frequencies = {_frequency(freq) for freq in regular if freq}
-    disjoint = (all(len(g) >= 3 for g in gaps)
-                and max(g.min() for g in gaps) > min(g.max() for g in gaps))
-    if len(frequencies) > 1 or disjoint:
-        report["issues"].append("Incompatible sampling frequencies. Choose series and expected dates at the same frequency.")
-
-
-def _overlap(legs, start, end, report):
-    first = max(s.first_valid_index() for s in legs)
-    last = min(s.last_valid_index() for s in legs)
-    first = max(first, pd.Timestamp(start)) if start is not None else first
-    last = min(last, pd.Timestamp(end)) if end is not None else last
-    report["interval"] = (first, last)
-    aligned = pd.concat(dict(zip("XY", legs)), axis=1, sort=True)
-    dates = pd.DatetimeIndex(aligned.index)
-    report["earlier rows excluded"] = list(dates[dates < first])
-    report["later rows excluded"] = list(dates[dates > last])
-    if first > last:
-        report["issues"].append("No overlap. Select series and dates with a shared history.")
-    aligned = aligned.loc[first:last]
-    if len(legs) == 1:
-        report["counts"] = {"available": int(aligned.X.count()), "missing": int(aligned.X.isna().sum())}
-    else:
-        a, b = aligned.X.notna(), aligned.Y.notna()
-        report["counts"] = {"both": int((a & b).sum()), "only X": int((a & ~b).sum()),
-                            "only Y": int((~a & b).sum()), "neither": int((~a & ~b).sum())}
-    report["incomplete rows excluded"] = list(aligned.index[aligned.isna().any(axis=1)])
-    return aligned
-
-
-def _align(legs, sessions, start, end, clock, confirmed, report):
-    issues = report["issues"]
-    if any(s.count() == 0 for s in legs):
-        issues.append("Each series needs dated numeric quotes. Check the import settings and missing values.")
-        return pd.DataFrame(columns=list("XY"[:len(legs)]), index=pd.DatetimeIndex([]), dtype=float), pd.DatetimeIndex([])
-    aligned = _overlap(legs, start, end, report)
-    first, last = report["interval"]
-    joint = aligned.dropna()
-    if sessions is not None:
-        expected = _calendar(sessions)
-        expected = expected[(expected >= first) & (expected <= last)]
-    else:
-        expected = aligned.index
-    report["expected_count"] = len(expected)
-    absent = "absent from both" if len(legs) == 2 else "Expected dates absent from the source"
-    report[absent] = list(expected.difference(aligned.index))
-    off_calendar = "off-calendar dates excluded" if clock == "session" else "off-calendar dates"
-    report[off_calendar] = list(aligned.index.difference(expected))
-    report["missing sessions"] = list(expected.difference(joint.index))
-    for side, s in zip("XY", legs):
-        report[f"{side} absent rows"] = list(aligned.index.difference(s.index))
-        report[f"Series {side} missing values on recorded dates"] = list(expected.intersection(s.index[s.isna()]))
-    dates = [s.dropna().index for _, s in aligned.items()]
-    if clock == "session":
-        if report["missing sessions"]:
-            issues.append("Quotes are missing on expected dates. Check the data, supply an observation "
-                          "calendar or choose a shorter complete period.")
-        joint = joint.loc[joint.index.isin(expected)]
-    elif clock == "common":
-        expected = joint.index
-        if not confirmed:
-            issues.append("Inspect the gaps and confirm that each retained date represents one observation.")
-    else:
-        raise ValueError("Choose a calendar or use common observation dates.")
-    gaps = joint.index.to_series().diff().dt.days
-    report["gaps"] = gaps[gaps > 1].astype(int).rename("Calendar days since the previous observation")
-    _check_frequency(dates, report, expected if clock == "session" else None)
-    if joint.empty and not issues:
-        issues.append("No complete observations. Check the selected dates and quotes.")
-    return joint, expected
-
-
-def load_pair(source, x, y=None, unit="bp", sessions=None, *, y_source=None, to_bp=False,
-              start=None, end=None, clock=None, confirmed=True, return_report=False):
-    """Normalize curve yields to bp. Preserve a supplied series unless conversion is requested."""
-    def read(raw):
-        return raw if isinstance(raw, (CSVFile, pd.DataFrame)) else parse_csv(raw, parse_values=False)
-
-    if clock is None:
-        clock = "common" if sessions is None else "session"
-    if clock == "session" and sessions is None:
-        raise ValueError("Supply the expected dates or use common observation dates.")
-    if y is None and y_source is not None:
-        raise ValueError("Select a second quote for the second file.")
-    left = read(source)
-    selected = [_leg(left, x)]
-    if y is not None:
-        selected.append(_leg(left if y_source is None else read(y_source), y))
-        if selected[0][3] == selected[1][3]:
-            raise ValueError("Choose two distinct series, including across identical files.")
-    sides = "XY"[:len(selected)]
-    names = [s[1] for s in selected]
-    if len(set(names)) < len(names):
-        names = [f"{side} · {name}" for side, name in zip(sides, names)]
-    if isinstance(unit, str):
-        unit = (unit,) * len(selected)
-    elif isinstance(unit, dict):
-        unit = tuple(unit.get(column) for column in (x, y) if column is not None)
-    if (not isinstance(unit, (tuple, list)) or len(unit) != len(selected)
-            or not all(isinstance(u, str) and u.strip() for u in unit)):
-        raise ValueError("Specify a unit for each selected quote.")
-    convert = y is not None or to_bp
-    if convert and not all(u in FACTORS for u in unit):
-        raise ValueError("To convert yields to bp, choose bp, percent or decimal for each yield.")
-    output = "bp" if convert else unit[0]
-    invalid = dict.fromkeys(file for raw, _, file, _ in selected if raw.date.isna().any())
-    issues = [f"{file} has invalid dates. Check the row details." for file in invalid]
-    details, legs, examples = [], [], []
-    calendar = "Recorded observation dates" if clock == "common" else "Supplied observation dates"
-    report: dict = dict(issues=issues, counts={}, interval=None, gaps=pd.Series(dtype=int), expected_count=0,
-                        calendar=calendar)
-    for side, (raw, _, file, _), name, scale in zip(sides, selected, names, unit):
-        leg = _clean(raw, name, file, FACTORS[scale] if convert else 1, details)
-        legs.append(leg)
-        stale, suspect = _flags(leg.value)
-        report[f"Series {side} unchanged for 5 observations"] = stale
-        if output == "bp":
-            report[f"{side} possible scale errors"] = suspect
-    pair, expected = _align([leg.value for leg in legs], sessions, start, end, clock, confirmed, report)
-    pair.columns = names
-    for side, leg, (_, _, file, _), name, scale in zip(sides, legs, selected, names, unit):
-        day = pair.index[0] if len(pair) else leg.value.first_valid_index()
-        examples.append(dict(Series=f"Series {side}", File=file, Column=name, Unit=scale,
-                             Date=day, Original=leg.at[day, "raw"] if day is not None else None,
-                             normalized=leg.at[day, "value"] if day is not None else None))
-    report["examples"] = pd.DataFrame(examples).rename(columns={"normalized": f"Value ({output})"})
-    rows = pd.concat(details, ignore_index=True) if details else pd.DataFrame(columns=["Reason", "File", "Row", "Date"])
-    report["details"] = rows
-    duplicates = rows[rows.Reason.isin(["Conflicting duplicate", "Duplicate"])]
-    report["duplicates excluded"] = list(duplicates.drop_duplicates(["File", "Row"]).Date)
-    sources = tuple((file, *identity, label) for _, label, file, identity in selected)
-    pair.attrs = dict(unit=output, input_units=dict(zip(names, unit)), sources=sources, clock=clock,
-                      sessions=tuple(expected), incomplete=bool(issues))
-    if return_report:
-        return pair, report
-    if issues or report.get("off-calendar dates excluded"):
-        raise ValueError(" ".join(issues) or "Dates outside the calendar were excluded. Check the expected dates.")
-    return pair
-
-
-def date_checks(report):
-    """Nonempty date lists with distinct meanings, for both interfaces."""
-    labels = {"absent from both": "Expected dates absent from both sources",
-              "off-calendar dates": "Dates outside the reference calendar",
-              "off-calendar dates excluded": "Dates outside the calendar excluded"}
-    return {labels.get(key, key): dates for key, dates in report.items()
-            if key not in ("issues", "missing sessions") and isinstance(dates, list) and dates}
+def spread(x, y):
+    """Subtract comparable quotes on common dates without shortening either history."""
+    a, b = x.attrs["unit"], y.attrs["unit"]
+    if AS_QUOTED in (a, b):
+        raise ValueError("Declare the units for X and Y before subtracting.")
+    rates = a in FACTORS and b in FACTORS
+    if not rates and a != b:
+        raise ValueError("Choose two rates or two series in the same unit.")
+    fx, fy = x.attrs["frequency"], y.attrs["frequency"]
+    if fx and fy and fx != fy:
+        raise ValueError(f"Incompatible frequencies. X is {fx.lower()} and Y is {fy.lower()}.")
+    left, right = x.name, y.name
+    if left == right:
+        if x.attrs["source"] == y.attrs["source"]:
+            raise ValueError("Choose two distinct series.")
+        left, right = (f"{s.name} ({s.attrs['source']})" for s in (x, y))
+    dates = x.index.intersection(y.index)
+    if dates.empty:
+        raise ValueError("The selected series have no common dates.")
+    # Convert quoted decimals before subtraction to preserve exact equal moves in bp.
+    mx, my = FACTORS.get(a, 1), FACTORS.get(b, 1)
+    values = [float(Decimal(str(u)) * mx - Decimal(str(v)) * my)
+              for u, v in zip(x.loc[dates], y.loc[dates])]
+    if not np.isfinite(values).all():
+        raise ValueError("The spread exceeds the numeric range. Check the quotes and units.")
+    result = pd.Series(values, index=dates, name=f"{left} − {right} spread")
+    result.attrs.update(unit="bp" if rates else a, frequency=_frequency(dates))
+    return result
