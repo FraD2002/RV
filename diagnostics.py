@@ -1,4 +1,4 @@
-"""Histories and first-order empirical estimates in observation time (Figures 2.18–2.21)."""
+"""Histories, bucket diagnostics, model comparisons and estimation precision."""
 
 from decimal import Decimal
 from math import ceil
@@ -6,6 +6,8 @@ from textwrap import fill
 
 import numpy as np
 import pandas as pd
+
+import models
 
 
 def changes(series):
@@ -17,7 +19,7 @@ def changes(series):
 def summary(values):
     lower, median, upper = values.quantile([.25, .5, .75], interpolation="linear")
     stats = {"Average": values.mean(), "Median": median, "25%": lower, "75%": upper,
-             "Min": values.min(), "Max": values.max(), "Std. dev.": values.std(ddof=1)}
+             "Min": values.min(), "Max": values.max(), "Std. dev.": (values - median).std(ddof=1)}
     return "   ".join(f"{key} {value:.5g}" if pd.notna(value) else f"{key} —"
                       for key, value in stats.items())
 
@@ -34,10 +36,12 @@ def buckets(series, count=10):
         raise ValueError("All starting levels are identical.")
     # Keep quoted boundaries exact, e.g. 4.70 must not fall to the right of 4.70.
     edges = [low + (high - low) * i / count for i in range(count + 1)]
-    labels = np.searchsorted(np.array(edges[1:-1], dtype=float), starts, side="left")
+    bounds = np.array(edges, dtype=float)
+    labels = np.searchsorted(bounds[1:-1], starts, side="left")
     groups = changes(series).groupby(labels)
     table = groups.agg(count="size", drift="mean", diffusion="std").reindex(range(count))
     table["count"] = table["count"].fillna(0).astype(int)
+    table["lower"], table["upper"] = bounds[:-1], bounds[1:]
     table.index = pd.Index([float((a + b) / 2) for a, b in zip(edges, edges[1:])], name="level")
     assert table["count"].sum() == len(series) - 1
     return table
@@ -70,7 +74,7 @@ def chart(values, x_axis, y_label, style, *, scale=False):
                 axisLine=dict(onZero=False, lineStyle=dict(color="#51565A")))
     return dict(
         animation=False, useUTC=True, backgroundColor="white",
-        grid=dict(left=100, right=35, top=20, bottom=55),
+        grid=dict(left=110, right=35, top=26, bottom=55),
         xAxis=dict(**axis, **x_axis),
         yAxis=dict(**axis, type="value", scale=scale, name=y_label,
                    nameLocation="middle", nameGap=60),
@@ -79,11 +83,20 @@ def chart(values, x_axis, y_label, style, *, scale=False):
     )
 
 
-def change_label(series, name):
+def change_unit(series):
     unit = series.attrs["unit"]
+    return "percentage points" if unit == "%" else unit
+
+
+def change_label(series, name):
     frequency = series.attrs["frequency"]
     change = f"{frequency} change in {name}" if frequency else f"Change between observations in {name}"
-    return f"{change} ({'percentage points' if unit == '%' else unit})"
+    return f"{change} ({change_unit(series)})"
+
+
+def zero_line():
+    return dict(symbol="none", z=0, label=dict(show=False), data=[dict(yAxis=0)],
+                lineStyle=dict(type="solid", color="#777", width=1))
 
 
 def history(series):
@@ -94,8 +107,7 @@ def history(series):
     def plot(values, label, difference=False):
         line: dict = dict(type="line", showSymbol=len(values) == 1, lineStyle=dict(color="#495962", width=1.2))
         if difference:
-            line["markLine"] = dict(symbol="none", label=dict(show=False), data=[dict(yAxis=0)],
-                                    lineStyle=dict(type="solid", color="#777", width=1))
+            line["markLine"] = zero_line()
         points = pd.Series(values.to_numpy(), index=values.index.as_unit("ms").asi8, name="value")
         return chart(points, axis, label, line, scale=not difference), summary(values)
 
@@ -103,18 +115,52 @@ def history(series):
     yield plot(changes(series), change_label(series, series.name), difference=True)
 
 
-def estimates(series, table, paired):
+def estimates(series, table, paired, overlay=None):
+    """Compare bucket estimates with one-step OU moments or piecewise constant estimates."""
     name = "spread" if paired else series.name
+    bounds = [table.lower.iloc[0], table.upper.iloc[-1]]
     axis = dict(type="value", name=fill(f"Level of {name} ({series.attrs['unit']})", width=34),
-                nameLocation="middle", nameGap=34, scale=True,
-                min=float(series.iloc[:-1].min()), max=float(series.iloc[:-1].max()))
+                nameLocation="middle", nameGap=34, scale=True, min=bounds[0], max=bounds[1])
     change = change_label(series, name)
     diamond = dict(type="scatter", symbol="diamond", symbolSize=10, itemStyle=dict(color="#454545"),
                    label=dict(show=True, position="top", formatter="n={@count}", color="#454545"),
                    labelLayout=dict(hideOverlap=True))
-    for field, prefix in [("drift", "Average"), ("diffusion", "Standard deviation of")]:
+    line = dict(silent=True, z=1, lineStyle=dict(color="#2563eb", width=1.5, opacity=1))
+    ou = models.moments(overlay, bounds) if isinstance(overlay, dict) else None
+    for i, (field, prefix) in enumerate([("drift", "Average"), ("diffusion", "Standard deviation of")]):
         label = f"{prefix} {change[0].lower() + change[1:]}"
-        figure = chart(table[[field, "count"]].dropna(), axis, label, diamond)
-        if field == "diffusion":
+        supported = table.dropna(subset=[field])
+        figure = chart(supported[[field, "count"]], axis, label, diamond)
+        if field == "drift":
+            figure["series"][0]["markLine"] = zero_line()
+        else:
             figure["yAxis"]["min"] = 0
+        if ou is not None:
+            points = [[x, y] for x, y in zip(bounds, ou[i])]
+            figure["series"].append(dict(type="line", showSymbol=False, data=points, **line))
+        elif overlay == "Nonparametric" and not supported.empty:
+            rows = supported[["lower", "upper", field]].itertuples(index=False)
+            segments = [dict(coords=[[a, y], [b, y]]) for a, b, y in rows]
+            figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments, **line))
         yield figure, f"First-order nonparametric estimate of the {field} coefficient."
+
+
+def histogram(values, observed, label):
+    """Count refitted estimates in equal-width intervals and mark the original estimate."""
+    try:
+        counts, edges = np.histogram(values, bins="sturges")
+    except ValueError:
+        # Adjacent floating-point values may leave no room for an interior boundary.
+        edges = [np.nextafter(min(values), -np.inf), np.nextafter(max(values), np.inf)]
+        counts, edges = np.histogram(values, bins=edges)
+    midpoints = pd.Index((edges[:-1] + edges[1:]) / 2, name="midpoint")
+    axis = dict(type="value", name=label, nameLocation="middle", nameGap=34,
+                min=min(edges[0], observed), max=max(edges[-1], observed),
+                axisLabel=dict(hideOverlap=True, showMinLabel=False, showMaxLabel=False))
+    # ECharts otherwise rounds the marker coordinate to two decimal places.
+    marker = dict(symbol="none", precision=-1, data=[dict(xAxis=observed)], label=dict(formatter="Observed"),
+                  lineStyle=dict(type="dashed", color="#27333d", width=2))
+    bars = dict(type="bar", barWidth="100%", itemStyle=dict(color="#7da9d8"), markLine=marker)
+    figure = chart(pd.Series(counts, index=midpoints, name="count"), axis, "Valid refits", bars)
+    figure["yAxis"].update(min=0, minInterval=1)
+    return figure

@@ -1,0 +1,90 @@
+"""Exact conditional Ornstein–Uhlenbeck estimates in observation time."""
+
+import numpy as np
+
+
+PARAMETERS = ("mu", "k", "sigma", "half_life")
+
+
+def _estimate(levels):
+    """Fit one or more histories along the last axis, conditioning on the first level."""
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        # Shift first so rounding the mean of a constant series cannot create variation.
+        x = levels[..., :-1] - levels[..., :1]
+        y = levels[..., 1:] - levels[..., :1]
+        x_mean = x.mean(axis=-1)
+        x -= x_mean[..., None]
+        y -= y.mean(axis=-1, keepdims=True)
+        ss = (x * x).sum(axis=-1)
+        b = (x * y).sum(axis=-1) / ss
+        residuals = y - b[..., None] * x
+        v = (residuals * residuals).mean(axis=-1)
+
+        # The mean change telescopes. Avoid subtracting two nearly equal means.
+        change = (levels[..., -1] - levels[..., 0]) / x.shape[-1]
+        gap = 1 - b
+        mu = levels[..., 0] + x_mean + change / gap
+        k = -np.log(b)
+        sigma = np.sqrt(v) * np.sqrt((2 * k / gap) / (1 + b))
+        half_life = np.log(2) / k
+
+    fit = dict(mu=mu, k=k, sigma=sigma, half_life=half_life, b=b, v=v)
+    # Allow for a few rounding errors from centering, regression and subtraction.
+    roundoff = 8 * np.finfo(float).eps
+    tolerance = roundoff * np.max(np.abs(levels), axis=-1)
+    checks = (
+        (ss > 0, "Starting levels must vary."),
+        ((b > roundoff) & (gap > roundoff),
+         "The fitted slope must lie strictly between zero and one."),
+        (np.sqrt(v) > tolerance, "Residual variance is zero or numerically negligible."),
+        (np.isfinite(list(fit.values())).all(axis=0), "OU estimates must be finite."),
+    )
+    valid = True
+    for ok, message in checks:
+        if levels.ndim == 1 and not ok:
+            raise ValueError(message)
+        valid = valid & ok
+    return fit, valid
+
+
+def fit_ou(series):
+    """Estimate OU parameters by exact Gaussian conditional maximum likelihood."""
+    levels = np.asarray(series, dtype=float)
+    if levels.ndim != 1 or len(levels) < 4:
+        raise ValueError("OU estimation requires at least four levels.")
+    if not np.isfinite(levels).all():
+        raise ValueError("OU estimation requires finite levels.")
+    return _estimate(levels)[0]
+
+
+def moments(fit, x):
+    """Conditional mean and standard deviation of the next change at each level."""
+    x = np.asarray(x, dtype=float)
+    return (1 - fit["b"]) * (fit["mu"] - x), np.full_like(x, np.sqrt(fit["v"]))
+
+
+def precision(series, fit, simulations=10_000, seed=42):
+    """Simulate exact OU histories and keep valid refits in PARAMETERS order."""
+    levels = np.asarray(series, dtype=float)
+    rng = np.random.default_rng(seed)
+    mu, b, sd = fit["mu"], fit["b"], np.sqrt(fit["v"])
+    batch = max(1, 2_000_000 // len(levels))
+    estimates = []
+    for start in range(0, simulations, batch):
+        size = min(batch, simulations - start)
+        # Contiguous histories keep the reductions identical to a single fit.
+        paths = np.empty((len(levels), size), order="F")
+        paths[0] = levels[0]
+        paths[1:] = mu * (1 - b) + sd * rng.standard_normal((size, len(levels) - 1)).T
+        for previous, current in zip(paths, paths[1:]):
+            current += b * previous
+        params, valid = _estimate(paths.T)
+        estimates.append(np.column_stack([params[key][valid] for key in PARAMETERS]))
+
+    refits = np.concatenate(estimates)
+    summary = None
+    if len(refits) >= 2:
+        se = refits.std(axis=0, ddof=1)
+        quantiles = np.quantile(refits, [0.025, 0.975], axis=0)
+        summary = np.column_stack((se, quantiles.T))
+    return dict(refits=refits, attempted=simulations, seed=seed, summary=summary)
