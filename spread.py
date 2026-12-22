@@ -1,6 +1,7 @@
 """Unit-root evidence and spread construction on one ordered sample."""
 
 import warnings
+from numbers import Real
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,7 +15,7 @@ from statsmodels.tsa.stattools import adfuller, coint, kpss
 from data import check_grid
 
 
-TEST_ERRORS = (ValueError, ArithmeticError, np.linalg.LinAlgError, IndexError, RuntimeError)
+TEST_ERRORS = (TypeError, ValueError, ArithmeticError, np.linalg.LinAlgError, IndexError, RuntimeError)
 TERMS = {"c": "Constant", "ct": "Constant and linear trend"}
 
 
@@ -123,8 +124,7 @@ def stationarity_tests(s, regression="c", level=.05, *, test_differences=True):
     reason = f"{sample} · {INTERPRETATION[outcome]}"
     if outcome == "Unavailable":
         reason += " " + " ".join(f"{r['test']} · {r['error']}" for r in rows if "error" in r)
-    return dict(order=order, status=status, outcome=outcome, reason=reason, tests=pd.DataFrame(rows),
-                residuals=residuals, settings=(regression, level))
+    return dict(order=order, status=status, outcome=outcome, reason=reason, tests=pd.DataFrame(rows), residuals=residuals)
 
 
 def format_p(row):
@@ -172,10 +172,25 @@ def test_details(tests):
     return table.join(tests.filter(items=list(columns)).rename(columns=columns)).convert_dtypes()
 
 
-def curve(pair, beta=1.0):
+def normalize_beta(beta):
+    """Only an explicit request to estimate can leave the slope unknown."""
+    if isinstance(beta, str) and beta.strip() == "estimate":
+        return None
+    try:
+        if isinstance(beta, (str, Real)) and not isinstance(beta, bool):
+            weight = float(beta)
+            if np.isfinite(weight) and weight != 0:
+                return weight
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError("Specify beta as a finite, nonzero number or 'estimate'.")
+
+
+def curve(pair, beta):
     x, y = pair.columns
-    label = f"{x} - {y}" if beta == 1 else f"{x} - ({beta:.8g}) × {y}"
-    spread = (pair[x] - beta * pair[y]).rename(label)
+    label = f"{x} - {y}" if beta == 1 else f"{x} - ({beta}) × {y}"
+    with np.errstate(over="ignore", invalid="ignore"):
+        spread = (pair[x] - beta * pair[y]).rename(label)
     spread.attrs.update(legs=(x, y), beta=beta)
     return spread
 
@@ -218,67 +233,62 @@ def _cointegration(pair, level):
             warnings.simplefilter("error", CollinearityWarning)
             stat, p, critical = coint(pair[x], pair[y], trend="c", autolag="aic")
         row = _test("Engle-Granger", f"{x}, {y}", "c", stat, p, None, len(pair),
-                    dict(zip(["1%", "5%", "10%"], critical)), level)
+                    dict(zip(["1%", "5%", "10%"], critical, strict=True)), level)
     except (CollinearityWarning, *TEST_ERRORS) as exc:
         row = _unavailable("Engle-Granger", f"{x}, {y}", "c", exc)
     return dict(row, transformation="Levels")
 
 
-def construct_spread(pair, beta=None, regression=("c", "c"), level=.05, breaks=(), check_spread_break=False,
-                     *, prespecified=True, comparable=True, justification="", _previous=None):
-    """Resolve both orders before evaluating one fixed or one OLS combination."""
+def construct_spread(pair, beta, regression=("c", "c"), level=.05, breaks=(), check_spread_break=False,
+                     *, prespecified=True, comparable=True, justification=""):
+    """Test a fixed level spread directly, or estimate X on Y only for two plausible I(1) series."""
+    beta = normalize_beta(beta)
+    estimated = beta is None
     x, y = pair.columns
     diagnostics, orders = {}, {}
-    result = dict(method="pending", beta=beta, alpha=None, diagnostics=diagnostics, orders=orders, cointegration=None,
+    result = dict(method="Engle-Granger" if estimated else "fixed", beta=beta, alpha=None,
+                  diagnostics=diagnostics, orders=orders, cointegration=None,
                   spread=None, stability=None, tests=pd.DataFrame(), residuals={}, decision="Review",
-                  prespecified=prespecified, justification=justification)
+                  prespecified=prespecified, justification="" if estimated else justification)
     try:
         check_grid(pair)
     except ValueError as exc:
         return dict(result, reason=str(exc))
 
-    concerns = []
-    for name, spec in zip(pair.columns, regression, strict=True):
-        evidence = (_previous or {}).get(name, {})
-        series = pair[name]
-        if evidence.get("settings") != (spec, level) or not series.equals(evidence.get("sample")):
-            evidence = dict(stationarity_tests(series, spec, level), sample=series.copy())
-        diagnostics[name] = evidence
-        orders[name] = evidence["order"]
-        if evidence["order"] not in ("I(0)", "I(1)"):
-            concerns.append(f"{name} · {evidence['reason']}")
-        if name in breaks:
-            concerns.append(f"Investigate the suspected break in {name}.")
-    if concerns:
-        return dict(result, reason=" ".join(concerns))
-    if orders[x] != orders[y]:
-        return dict(result, decision="Reject", reason="With one I(0) and one I(1) series, the stochastic trend remains.")
-    if not comparable and (beta is None or not (justification or "").strip()):
-        return dict(result, reason="Specify a fixed economic weight and explain why it is appropriate.")
-    if beta is None and not prespecified:
-        return dict(result, reason="Enter the exploratory weight chosen after inspection.")
-    if np.linalg.matrix_rank(np.column_stack((np.ones(len(pair)), pair))) < 3:
-        return dict(result, decision="Reject", reason="Perfect collinearity prevents a meaningful spread.")
-
-    estimated = beta is None and orders[x] == "I(1)"
-    try:
-        if estimated:
+    if x == y or np.array_equal(pair[x], pair[y]):
+        return dict(result, decision="Reject", reason="Choose two distinct series.")
+    concerns = [f"Investigate the suspected break in {name}." for name in pair if name in breaks]
+    if estimated:
+        for name, spec in zip(pair, regression, strict=True):
+            evidence = diagnostics[name] = stationarity_tests(pair[name], spec, level)
+            orders[name] = evidence["order"]
+            if orders[name] not in ("I(0)", "I(1)"):
+                concerns.append(f"{name} · {evidence['reason']}")
+        if concerns:
+            return dict(result, reason=" ".join(concerns))
+        if orders[x] != orders[y]:
+            return dict(result, decision="Reject", reason="With one I(0) and one I(1) series, the stochastic trend remains.")
+        if orders[x] == "I(0)":
+            return dict(result, decision="Reject", reason="Both series are I(0). Cointegration is inapplicable. "
+                        "A separately justified fixed spread remains possible.")
+        try:
+            if np.linalg.matrix_rank(np.column_stack((np.ones(len(pair)), pair))) < 3:
+                return dict(result, decision="Reject", reason="Perfect collinearity prevents a meaningful spread.")
             result["alpha"], beta = _weight(pair)
-        else:
-            beta = 1. if beta is None else float(beta)
-    except (TypeError, *TEST_ERRORS) as exc:
-        if estimated:
+        except TEST_ERRORS as exc:
             return dict(result, reason=f"Weight estimation failed. {exc}")
-        return dict(result, decision="Reject", reason="Invalid input. Enter a numeric weight.")
-    if not np.isfinite(beta) or beta == 0:
-        return dict(result, decision="Reject", reason="Invalid weight. A finite, nonzero β is required.")
+        if not np.isfinite(beta) or beta == 0:
+            return dict(result, decision="Reject", reason="The estimated weight must be finite and nonzero.")
+    elif not comparable and not (justification or "").strip():
+        return dict(result, reason="Explain the economic basis for the fixed weight.")
+
     s = curve(pair, beta)
     if not np.isfinite(s).all() or s.nunique() < 2:
         return dict(result, decision="Reject", reason="The spread needs finite values and nonzero variation.")
 
     if estimated:
         row = _cointegration(pair, level)
-        result.update(method="Engle-Granger", cointegration=row, tests=pd.DataFrame([row]))
+        result.update(cointegration=row, tests=pd.DataFrame([row]))
         if row["reject"] is None:
             decision, reason = "Review", f"Cointegration test unavailable. {row['error']}"
         elif row["reject"]:
@@ -286,17 +296,17 @@ def construct_spread(pair, beta=None, regression=("c", "c"), level=.05, breaks=(
         else:
             decision, reason = "Reject", "There is insufficient evidence of cointegration."
     else:
-        evidence = stationarity_tests(s, "c", level, test_differences=False)
-        result.update(method="fixed", tests=evidence["tests"], residuals=evidence["residuals"])
+        evidence = stationarity_tests(s, regression="c", level=level, test_differences=False)
+        result.update(tests=evidence["tests"], residuals=evidence["residuals"])
         decision = {"I(0)": "Proceed", "Unit root": "Reject"}.get(evidence["status"], "Review")
         reason = evidence["reason"]
     stability = _stability(pair, s, beta if estimated and decision == "Proceed" else None)
-    if "reason" in stability:
-        concerns.append("A period slope is unavailable. Check the stability comparison in Details.")
+    if "reason" in stability or not np.isfinite(stability[["mean", "sd"]]).all().all():
+        concerns.append("A stability comparison is unavailable. Check Details.")
     if check_spread_break:
-        concerns.append("Investigate the suspected spread break.")
+        concerns.append("Resolve the spread stability concern before modelling.")
     if not prespecified:
-        concerns.append("The weight was chosen after inspection. This exploratory result needs independent review.")
+        concerns.append("Choices made after inspection are exploratory and need independent review.")
     if concerns and decision == "Proceed":
         decision = "Review"
     return dict(result, beta=beta, spread=s, stability=stability, decision=decision, reason=" ".join([reason, *concerns]))

@@ -14,7 +14,8 @@ import pandas as pd
 from data import check_grid, date_checks, load_pair, read_calendar
 import models
 from mean_reversion import SDE, bootstrap, buckets, diagnose, fit, forecasts, passage, refinement, simulate, validation
-from spread import analyze_pair, analyze_series, construct_spread, plot_spread, series_table, spread_table, test_details
+from spread import (analyze_pair, analyze_series, construct_spread, normalize_beta, plot_spread,
+                    series_table, spread_table, test_details)
 from strategy import compare_rules, horizon_risk
 
 
@@ -22,25 +23,25 @@ SEED = 42
 PATHS = {"bootstrap": 200, "default": 10000}
 
 
-def run_diagnostics(source, x, y, unit="bp", sessions=None, *, start=None, end=None,
+def run_diagnostics(source, x, y, unit="bp", sessions=None, *, beta, start=None, end=None,
                     y_source=None, clock="session", confirmed=False, dt=1., bins=12, plot=True, **settings):
-    """Explicit combined run for Python and the command line."""
+    """Supply beta=1.0 for X minus Y or beta="estimate" for Engle–Granger."""
     pair, report = load_pair(source, x, y, unit, sessions, start=start, end=end, y_source=y_source,
                              clock=clock, confirmed=confirmed, return_report=True)
-    screen = screen_pair(pair, report, **settings)
+    screen = screen_pair(pair, report, beta=beta, **settings)
     if screen["decision"] == "Proceed":
         screen["dt"] = dt
         regroup(screen, bins, plot=plot)
     return screen
 
 
-def screen_pair(pair, report, *, level=.05, **settings):
+def screen_pair(pair, report, *, beta, level=.05, **settings):
     """End at the spread decision. The dashboard requests Chapter 2 separately."""
     if report["issues"]:
-        screen = dict(decision="Review", reason=" ".join(report["issues"]), beta=settings.get("beta"),
+        screen = dict(decision="Review", reason=" ".join(report["issues"]), beta=normalize_beta(beta),
                       method="pending", spread=None, orders={}, diagnostics={}, tests=pd.DataFrame())
     else:
-        screen = construct_spread(pair, level=level, **settings)
+        screen = construct_spread(pair, beta, level=level, **settings)
     return dict(screen, pair=pair, report=report, level=level, sample=uuid4().hex,
                 bins=12, dt=1., empirical=None, figure=None, approval=None)
 
@@ -264,11 +265,16 @@ def decision_label(screen):
     return "Stop" if screen["decision"] == "Reject" else screen["decision"]
 
 
-def weight_description(screen):
-    if screen["method"] == "Engle-Granger":
-        return f"OLS with intercept {screen['alpha']:.6g} bp. The spread retains the intercept."
-    timing = "Prespecified" if screen["prespecified"] else "Exploratory"
-    return f"{timing} fixed weight. {screen['justification']}".strip()
+def screening_tables(screen):
+    """Present only the evidence collected for the selected method."""
+    if screen["diagnostics"]:
+        yield "Individual series · Δ means first differences · — means skipped", series_table(screen["diagnostics"])
+    if screen["spread"] is not None:
+        if screen["alpha"] is None:
+            weight = "Prespecified fixed weight" if screen["prespecified"] else "Exploratory fixed weight"
+        else:
+            weight = f"OLS · The spread retains the intercept of {screen['alpha']:.6g} bp"
+        yield f"S = {screen['spread'].name} (bp) · {weight}", spread_table(screen["tests"])
 
 
 def stability_table(screen):
@@ -292,20 +298,18 @@ def print_screen(screen):
     if pair.attrs["clock"] == "common" and not report["gaps"].empty:
         print(report["gaps"].value_counts().sort_index().to_string())
     groups, warning = evidence_groups(screen)
-    if groups:
-        print(f"A. Individual series · {screen['level']:.2%} significance")
-        print(series_table(screen["diagnostics"]).to_string(index=False))
-        print("B. Spread")
-    if screen["spread"] is not None:
-        print(f"S = {screen['spread'].name} (bp).", weight_description(screen))
-        print(spread_table(screen["tests"]).to_string(index=False))
-    print(decision_label(screen), screen["reason"])
+    for title, table in screening_tables(screen):
+        print(title)
+        print(table.to_string(index=False))
+    print(decision_label(screen), f"at {screen['level']:.2%} significance.", screen["reason"])
     if warning:
         print(warning)
     for name, (series, result) in groups.items():
         print(f"Details · {name} · {series.name}")
         print(test_details(result["tests"]).to_string(index=False, na_rep=""))
     if screen["spread"] is not None:
+        if screen["justification"]:
+            print("Economic justification for β", screen["justification"])
         print(stability_table(screen).to_string(na_rep=""))
 
 
@@ -315,11 +319,11 @@ def main(argv=None):
     parser.add_argument("x")
     parser.add_argument("y")
     parser.add_argument("--unit", choices=["bp", "percent", "decimal"], default="bp")
-    parser.add_argument("--beta", help="Fixed weight. Default to 1 for comparable I(0) series or OLS for I(1) series.")
+    parser.add_argument("--beta", required=True, help="Finite nonzero fixed weight or 'estimate' for Engle–Granger.")
     parser.add_argument("--not-comparable", metavar="REASON", nargs="?", const="",
                         help="If X and Y cannot be directly subtracted, explain the economic basis for --beta.")
     parser.add_argument("--after-inspection", dest="prespecified", action="store_false",
-                        help="Disclose a fixed weight chosen after inspecting the data. Use descriptive tests only.")
+                        help="Disclose choices made after inspecting the sample. Results are exploratory only.")
     parser.add_argument("--use-both-values", dest="confirmed", action="store_true",
                         help="Confirm one step per date with both values, even when calendar gaps vary")
     parser.add_argument("--bins", type=int, default=12, help="Number of intervals for the starting spread")
@@ -332,7 +336,7 @@ def main(argv=None):
                                  clock="common" if args["confirmed"] else "session",
                                  comparable=reason is None, justification=reason or "")
     except (OSError, KeyError, ValueError, ArithmeticError) as exc:
-        parser.error(f"Check the CSV columns, dates and calendar. {exc}")
+        parser.error(f"Check the input data and spread settings. {exc}")
     print_screen(screen)
     if "diagnostic_error" in screen:
         parser.error(screen["diagnostic_error"])

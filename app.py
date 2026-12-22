@@ -12,7 +12,7 @@ import data
 import main
 import models
 from mean_reversion import diagnostic_figure, error_plot, validation
-from spread import TERMS, plot_details, plot_inputs, series_table, spread_table, test_details
+from spread import TERMS, plot_details, plot_inputs, test_details
 
 
 state = st.session_state
@@ -219,40 +219,46 @@ def data_view():
         st.warning(" ".join(report["issues"]))
         return
 
-    def levels():
-        if "levels" not in state.prepared:
-            state.prepared["levels"] = plot_inputs(pair)
-        return state.prepared["levels"]
-
-    figure(levels, "Aligned X and Y levels and first differences in basis points")
-    st.caption("First differences measure changes between consecutive observations. ΔXₜ = Xₜ − Xₜ₋₁ and ΔYₜ = Yₜ − Yₜ₋₁.")
-    st.write("Leave β blank to use X − Y for comparable I(0) series or estimate β by OLS and test "
-             "cointegration for two I(1) series.")
-    with st.container(horizontal=True, vertical_alignment="bottom"):
-        beta = st.number_input("Fixed β override", value=None, placeholder="Use the standard rule",
-                               format="%.8g", key="beta", persist_state="session")
-        comparable = st.checkbox("A simple difference makes economic sense in bp", value=True,
-                                 key="comparable", persist_state="session")
-    justification = "" if comparable else st.text_input("Economic justification for β", key="basis", persist_state="session")
-    prespecified = beta is None or not st.checkbox("I chose β after inspecting these data", key="after", persist_state="session")
-    with st.expander("Test settings and suspected breaks"):
-        st.caption("Choose a trend only if justified beforehand. ADF and KPSS use the same terms for each series.")
-        with st.container(horizontal=True):
-            regression = tuple(st.selectbox(f"Series {side} terms", list(TERMS), format_func=TERMS.__getitem__,
-                                            key=f"terms_{side}", persist_state="session") for side in "XY")
-            level = st.number_input("Significance (%)", 1., 10., 5., .5, key="level", persist_state="session") / 100
-        breaks = st.multiselect("Suspected break in a series", list(pair.columns), key="breaks", persist_state="session")
-        spread_break = st.checkbox("Suspected break in the spread", key="spread_break", persist_state="session",
-                                   help="Flag a possible lasting change in the relationship. One extreme observation is insufficient.")
-    settings = dict(beta=beta, regression=regression, level=level, breaks=breaks, check_spread_break=spread_break,
-                    prespecified=prespecified, comparable=comparable, justification=justification)
+    st.caption("Choose the relationship, sample, method, significance and any fixed weight before inspecting the data.")
+    if st.checkbox("Preview levels and first differences"):
+        figure(lambda: plot_inputs(pair), "Aligned X and Y levels and first differences in basis points")
+    choice = st.radio("Spread definition", ["Fixed β", "Estimate β"], index=None, horizontal=True,
+                      key="spread_mode", persist_state="session")
+    if choice is None:
+        reset("screen")
+        return
+    fixed = choice == "Fixed β"
+    for key in (("terms_X", "terms_Y", "breaks") if fixed else ("beta", "comparable", "basis")):
+        state.pop(key, None)
+    if fixed:
+        beta = st.number_input("Fixed β", value=1., format="%.12g", key="beta", persist_state="session")
+        st.text(f"S = {pair.columns[0]} − ({beta}) × {pair.columns[1]} (bp)")
+    else:
+        beta = "estimate"
+        st.write("Regress X on Y with an intercept.")
+    after = st.checkbox("I made choices after inspecting this sample", key="after", persist_state="session")
+    settings: dict = dict(beta=beta, prespecified=not after)
+    with st.expander("Details"):
+        settings["level"] = st.number_input("Significance (%)", 1., 10., 5., .5, key="level", persist_state="session") / 100
+        if fixed:
+            settings["comparable"] = st.checkbox("A simple difference makes economic sense in bp", value=True,
+                                                 key="comparable", persist_state="session")
+            if not settings["comparable"]:
+                settings["justification"] = st.text_input("Economic justification for β", key="basis", persist_state="session")
+        else:
+            st.caption("Choose a trend only if justified beforehand. ADF and KPSS use the same terms for each series.")
+            settings["regression"] = tuple(st.selectbox(f"Series {side} terms", list(TERMS), format_func=TERMS.__getitem__,
+                                                        key=f"terms_{side}", persist_state="session") for side in "XY")
+            settings["breaks"] = st.multiselect("Suspected break in a series", list(pair.columns),
+                                                key="breaks", persist_state="session")
+        settings["check_spread_break"] = st.checkbox(
+            "Unresolved spread stability concern", key="spread_break", persist_state="session",
+            help="Flag a possible break or independent evidence of different integration orders.")
     if "screen" in state and state.screen["inputs"] != settings:
         reset("screen")
     if st.button("Run diagnostics", type="primary"):
         if "screen" not in state:
-            screen = main.screen_pair(pair, report, _previous=state.prepared.get("diagnostics"), **settings)
-            state.prepared["diagnostics"] = screen["diagnostics"]
-            state.screen = dict(screen, inputs=settings)
+            state.screen = dict(main.screen_pair(pair, report, **settings), inputs=settings)
         state.step = "Spread"
         st.rerun()
 
@@ -284,23 +290,17 @@ def inspect_model(screen):
 
 
 def spread_view(screen):
-    spread = screen["spread"]
     groups, warning = main.evidence_groups(screen)
-    st.subheader("A. Individual series")
-    st.caption(f"{screen['level']:.2%} significance · Δ denotes first differences · A dash means the test was skipped.")
-    st.dataframe(series_table(screen["diagnostics"]), hide_index=True, alt="Level and first-difference tests for X and Y")
-    st.subheader("B. Spread")
-    if spread is not None:
-        st.text(f"S = {spread.name} (bp)")
-        st.caption(main.weight_description(screen))
-        st.dataframe(spread_table(screen["tests"]), hide_index=True, alt="Evidence for the selected spread")
+    for title, table in main.screening_tables(screen):
+        st.text(title)
+        st.dataframe(table, hide_index=True, alt=title)
     alert = st.success if screen["decision"] == "Proceed" else st.warning
-    alert(screen["reason"], title=main.decision_label(screen))
+    alert(screen["reason"], title=f"{main.decision_label(screen)} · {screen['level']:.2%} significance")
     if warning:
         st.warning(warning)
-    if spread is not None:
+    if screen["spread"] is not None:
         show_chart(screen, "spread")
-    if st.toggle("Details", key="details"):
+    if groups and st.toggle("Details", key="details"):
         show_details(screen, groups)
     if screen["decision"] == "Proceed":
         if "diagnostic_error" in screen:
@@ -322,6 +322,13 @@ def show_chart(screen, chart):
 
 
 def show_details(screen, groups):
+    if screen["decision"] == "Review" and screen["spread"] is not None and st.button("Explore drift and diffusion"):
+        st.caption("Exploratory only")
+        dt = screen["dt"]
+        figure(lambda: diagnostic_figure(main.buckets(screen["spread"], screen["bins"], dt), dt),
+               "Exploratory spread diagnostics")
+    if not screen["diagnostics"]:
+        groups.update({side: (screen["pair"][name], {}) for side, name in zip("XY", screen["pair"])})
     with st.container(horizontal=True):
         group = st.selectbox("More evidence", [*groups, "Correlations"])
         st.number_input("Rolling window", 2, value=126, key="window", persist_state="session")
@@ -329,21 +336,24 @@ def show_details(screen, groups):
         show_chart(screen, "pair")
         return
     values, evidence = groups[group]
-    st.dataframe(test_details(evidence["tests"]), hide_index=True, alt=f"{group} hypotheses, tests and critical values")
+    if evidence:
+        st.dataframe(test_details(evidence["tests"]), hide_index=True, alt=f"{group} hypotheses, tests and critical values")
+        if evidence.get("cointegration") is None:
+            st.caption("ADF selects lagged changes by AIC to account for serial dependence. "
+                       "KPSS selects its own bandwidth for the long-run variance.")
+        else:
+            st.caption("Engle–Granger uses MacKinnon p-values and cointegration critical values because OLS estimated β.")
     if group == "Spread":
+        if screen["justification"]:
+            st.text(f"Economic justification for β · {screen['justification']}")
         st.dataframe(main.stability_table(screen), alt="Spread stability at the full-sample weight")
         st.caption("All moments use the same spread. Similar halves alone cannot establish stability.")
-    if evidence.get("cointegration") is None:
-        st.caption("AIC balances fit against parameter count and can select zero lagged changes. These lags account "
-                   "for serial dependence in ADF. KPSS selects its own bandwidth for the long-run variance.")
-    else:
-        st.caption("Engle–Granger uses MacKinnon p-values and cointegration critical values because OLS estimated β.")
     if st.checkbox("Autocorrelation", key=f"acf_{group}"):
         with st.container(horizontal=True):
             lags = st.number_input("Lags", 1, value=30)
             pacf = st.checkbox("Partial autocorrelation")
             distribution = st.checkbox("Histogram and normal Q–Q plot of changes")
-        figure(lambda: plot_details(values, evidence["residuals"], lags, pacf=pacf, distribution=distribution),
+        figure(lambda: plot_details(values, evidence.get("residuals", {}), lags, pacf=pacf, distribution=distribution),
                "Dependence in levels, changes and available ADF residuals")
     elif group != "Spread" and st.checkbox("Rolling series chart"):
         show_chart(screen, group)
