@@ -16,9 +16,15 @@ PAGES = {
     "estimation": "Model Specification & Estimation",
     "precision": "Precision of the Estimates",
 }
-OU = "Ornstein–Uhlenbeck"
 NONPARAMETRIC = "Nonparametric"
-PARAMETER_LABELS = ("Long-run mean", "Speed of mean reversion", "Instantaneous volatility", "Half-life")
+MODELS = {
+    1: "1 · Linear drift, constant variance (Ornstein–Uhlenbeck)",
+    2: "2 · Linear drift, quadratic variance",
+    3: "3 · Cubic drift, constant variance",
+    4: "4 · Cubic drift, quadratic variance",
+    NONPARAMETRIC: NONPARAMETRIC,
+}
+PERIODS = {"Daily": "trading days", "Weekly": "weeks", "Monthly": "months", "Quarterly": "quarters", "Annual": "years"}
 state = st.session_state
 parse = st.cache_data(show_spinner=False)(data.parse_csv)
 
@@ -159,13 +165,26 @@ def load_series():
     return series, None
 
 
-def clear_fit():
-    state.pop("fit", None)
+def clear_results():
+    state.pop("results", None)
     state.pop("simulation", None)
 
 
+def select_frequency(series):
+    inferred = series.attrs["frequency"] or None
+    if on_sources:
+        st.selectbox("Data frequency", list(data.FREQUENCIES), index=None, key="frequency",
+                     persist_state="session", placeholder="Choose a frequency", width=250,
+                     on_change=clear_results, help="Applies to the retained series or aligned spread.")
+        if not inferred:
+            st.info("The schedule is unclear. Treating irregular observations as equally spaced is an assumption.")
+        if data.has_gaps(series.index, state.frequency):
+            st.caption("Some periods have no observations. Holidays may explain gaps. No quotes were added.")
+    series.attrs["frequency"] = state.frequency or ""
+
+
 def stop():
-    clear_fit()
+    clear_results()
     sidebar(None, False)
     st.stop()
 
@@ -190,7 +209,10 @@ def sidebar(series, paired):
             st.divider()
             st.text(f"{series.name} ({series.attrs['unit']})")
             st.caption(period(series))
-            st.caption("Observation time assumes one step per retained observation, regardless of calendar gaps.")
+            if state.frequency:
+                steps = data.FREQUENCIES[state.frequency]
+                st.caption(f"{state.frequency} · {steps} step{'s' if steps != 1 else ''} per year")
+            st.caption("Each retained transition counts as one step, regardless of calendar gaps.")
 
 
 def show_history(series):
@@ -227,66 +249,94 @@ def show_spread(series, x, y):
     show_history(series)
 
 
-def show_parameters(series, summary=None):
-    unit = series.attrs["unit"]
-    values = pd.DataFrame({
-        "Parameter": PARAMETER_LABELS,
-        "Symbol": ["μ", "k", "σ", "t½"],
-        "Unit": [unit, "per observation", f"{diagnostics.change_unit(series)} per √observation", "observations"],
-        "Estimate": [state.fit[key] for key in models.PARAMETERS],
-    })
+def show_parameters(series, fit, summary=None):
+    unit, change = series.attrs["unit"], diagnostics.change_unit(series)
+    cubic, quadratic = "a" in fit, fit.get("q", 0) > 0
+    labels = {
+        "mu": ("Drift equilibrium" if cubic else "Long-run mean", "μ", unit),
+        "k": ("Linear drift coefficient" if cubic else "Speed of mean reversion", "k", "per year"),
+        "a": ("Cubic drift coefficient", "a", f"1/({unit}² · year)"),
+        "sigma": ("Minimum diffusion" if quadratic else "Instantaneous volatility",
+                  "σ₀" if quadratic else "σ", f"{change} per √year"),
+        "q": ("Quadratic variance coefficient", "q", "per year"),
+        "c": ("Location of minimum variance", "c", unit),
+        "half_life": ("Half-life", "t½", PERIODS[state.frequency]),
+        "half_life_years": ("Half-life", "t½", "years"),
+    }
+    periods = data.FREQUENCIES[state.frequency]
+    estimates = models.annualize(fit, periods)
+    values = pd.DataFrame([(*labels[key], estimate) for key, estimate in estimates.items()],
+                          index=list(estimates), columns=["Parameter", "Symbol", "Unit", "Estimate"])
     if summary is not None:
-        values[["Bootstrap SE", "2.5% quantile", "97.5% quantile"]] = summary
+        stats = models.annualize(dict(zip(models.PARAMETERS, summary)), periods)
+        values[["Bootstrap SE", "2.5% quantile", "97.5% quantile"]] = pd.DataFrame(stats).T
     numbers = {col: st.column_config.NumberColumn(format="%.6g") for col in values.columns[3:]}
-    st.dataframe(values, hide_index=True, column_config=numbers, alt="OU estimates in observation time")
+    st.dataframe(values, hide_index=True, column_config=numbers, alt="Annualized model estimates and units")
     return values
 
 
-def select_model():
+def select_model(series):
     with st.container(horizontal=True, vertical_alignment="bottom"):
-        model = st.selectbox("Select model", [OU, NONPARAMETRIC], index=None, key="model", width=320,
-                             persist_state="session", on_change=clear_fit)
-        estimate = st.button("Estimate", key="estimate", disabled=model is None)
-    if model == OU:
-        st.latex(r"dS_t=k(\mu-S_t)\,dt+\sigma\,dW_t")
-    elif model == NONPARAMETRIC:
+        if st.button("Estimate parametric models", key="estimate", type="primary", disabled=not state.frequency):
+            clear_results()
+            with st.spinner("Estimating four specifications…"):
+                state.results = models.fit_all(series)
+        fits, errors = state.get("results", ({}, {}))
+        model = st.selectbox("Select model", list(MODELS), index=None, key="model", persist_state="session",
+                             format_func=lambda key: MODELS[key] + (" · Failed" if key in errors else ""))
+    if not state.frequency:
+        st.info("Choose Data frequency on Sources & Dates before estimating annualized models.")
+    if errors:
+        st.caption("  \n".join(f"Model {key} failed · {reason}" for key, reason in errors.items()))
+    if model is not None:
+        show_estimate(series, model, fits.get(model))
+    return model, fits
+
+
+def show_estimate(series, model, fit):
+    if model == NONPARAMETRIC:
         st.latex(r"f(x)\approx\overline{d}_i,\qquad g(x)\approx s_i,\qquad x\in\mathrm{bucket}\ i")
-    return model if estimate else None
-
-
-def show_estimate(series, requested):
-    if requested is not None:
-        clear_fit()
-        try:
-            state.fit = models.fit_ou(series) if requested == OU else NONPARAMETRIC
-        except ValueError as exc:
-            st.warning(str(exc))
-    if "fit" not in state:
+        st.caption("Segments and diamonds use the same observations. Their agreement gives no independent evidence of fit.")
         return
-    if state.fit == NONPARAMETRIC:
-        st.caption("Segments and diamonds use the same observations. "
-                   "Their agreement gives no independent evidence of fit.")
+    cubic = model in (3, 4) and (fit is None or fit["a"] > 0)
+    quadratic = model in (2, 4) and (fit is None or fit["q"] > 0)
+    drift = r"(kz+az^3)" if cubic else "kz"
+    diffusion = r"\sqrt{\sigma_0^2+q(S_t-c)^2}" if quadratic else r"\sigma"
+    st.latex(rf"dS_t={drift}\,dt+{diffusion}\,dW_t,\qquad z=\mu-S_t")
+    if model == 1:
+        st.caption("Exact conditional maximum likelihood with exact one-step moments.")
     else:
-        show_parameters(series)
-        st.caption("Exact conditional maximum likelihood. Blue lines show one-step moments at each starting level. "
-                   "Diamonds summarize changes within each interval.")
-    return state.fit
+        st.caption("Gaussian PMLE uses a short-step approximation. Coarse observations or rapidly varying "
+                   "coefficients can reduce accuracy.")
+    if fit is None:
+        return
+    if fit.get("a") == 0:
+        st.caption("The fitted drift is linear (a = 0).")
+    if fit.get("q") == 0:
+        st.caption("The fitted diffusion is constant (q = 0). Its minimum location is unidentified.")
+    if model == 2 and 2 * fit["k"] <= fit["q"]:
+        st.warning("The fitted process has no finite stationary variance because 2k ≤ q.")
+    st.subheader("Model Summary")
+    show_parameters(series, fit)
+    st.caption("Curves condition on a starting level. Diamonds summarize changes within each interval. "
+               "Annualized instantaneous volatility differs from the standard deviation of a one-year change.")
 
 
 def show_diagnostics(series, paired):
-    model = select_model() if page == "estimation" else None
+    model, fits = None, {}
     if page == "diagnostics":
         st.number_input("Number of buckets", 1, 1000, 10, key="buckets", width=200, persist_state="session")
+    else:
+        model, fits = select_model(series)
     try:
         table = diagnostics.buckets(series, state.get("buckets", 10))
     except ValueError as exc:
         st.warning(str(exc))
         return
-    overlay = show_estimate(series, model) if page == "estimation" else None
-    for figure, caption in diagnostics.estimates(series, table, paired, overlay):
+    for figure, caption in diagnostics.estimates(series, table, paired, model, fits):
         st.echarts_chart(figure, height=335, theme=None, alt=figure["yAxis"]["name"] + " by starting level")
         st.caption(caption)
-    if page == "diagnostics" or overlay == NONPARAMETRIC:
+    if page == "diagnostics" or model == NONPARAMETRIC:
         with st.expander("Bucket estimates"):
             st.caption(f"Levels in {series.attrs['unit']} · Changes in {diagnostics.change_unit(series)} · "
                        "Shared boundaries belong to the lower interval.")
@@ -297,8 +347,9 @@ def show_diagnostics(series, paired):
 
 
 def show_precision(series):
-    if not isinstance(state.get("fit"), dict):
-        st.info("Precision requires a valid Ornstein–Uhlenbeck estimate on page 05.")
+    fits, _ = state.get("results", ({}, {}))
+    if state.get("model") != 1 or 1 not in fits:
+        st.info("Estimate the parametric models and select a valid Ornstein–Uhlenbeck fit on page 05.")
         return
     with st.container(horizontal=True, vertical_alignment="bottom"):
         count = st.number_input("Number of simulations", min_value=1, value=10_000, key="simulations",
@@ -308,7 +359,7 @@ def show_precision(series):
                "It does not measure forecast risk or test the model.")
     if run:
         with st.spinner("Simulating and refitting OU histories…"):
-            state.simulation = models.precision(series, state.fit, count)
+            state.simulation = models.precision(series, fits[1], count)
     if "simulation" not in state:
         return
     result = state.simulation
@@ -320,12 +371,13 @@ def show_precision(series):
         st.info("At least two valid refits are needed to summarize precision.")
         return
     st.caption("Bootstrap SE and quantiles describe the refitted estimates. SE is their sample standard deviation.")
-    values = show_parameters(series, result["summary"])
-    label = st.selectbox("Parameter", PARAMETER_LABELS, key="parameter", persist_state="session", width=320)
-    i = PARAMETER_LABELS.index(label)
-    axis = f"{label} ({values.Unit[i]})"
-    figure = diagnostics.histogram(result["refits"][:, i], values.Estimate[i], axis)
-    st.echarts_chart(figure, height=325, theme=None, alt=f"Refitted {label.lower()} with the observed estimate marked")
+    values = show_parameters(series, fits[1], result["summary"])
+    samples = models.annualize(dict(zip(models.PARAMETERS, result["refits"].T)), data.FREQUENCIES[state.frequency])
+    labels = values.Parameter + " (" + values.Unit + ")"
+    key = st.selectbox("Parameter", list(labels.index), format_func=labels.get,
+                       key="parameter", persist_state="session", width=420)
+    figure = diagnostics.histogram(samples[key], values.Estimate[key], labels[key])
+    st.echarts_chart(figure, height=325, theme=None, alt=f"Refitted {labels[key]} with the observed estimate marked")
 
 
 st.set_page_config(page_title="Chapter 2 · Mean Reversion", layout="wide")
@@ -342,12 +394,14 @@ with st.container(width=1050):
     except (OSError, ValueError) as exc:
         st.error(str(exc))
         stop()
-    if inputs != state.get("inputs"):
-        state.pop("selected_leg", None)
-        clear_fit()
-        state.inputs = inputs
-    elif active is None:
-        clear_fit()
+    if active is None or inputs != state.get("inputs"):
+        clear_results()
+        state.inputs = inputs if active is not None else None
+        if active is not None:
+            state.pop("selected_leg", None)
+            state.frequency = active.attrs["frequency"] or None
+    if active is not None:
+        select_frequency(active)
     paired = len(series) == 2
     sidebar(active, paired)
 

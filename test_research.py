@@ -14,7 +14,6 @@ import models
 
 TREASURY = "US_Treasury_2000-2025.csv"
 REFERENCE_DATES = (date(2005, 1, 3), date(2025, 12, 31))
-OU = "Ornstein–Uhlenbeck"
 
 
 def dashboard():
@@ -64,6 +63,14 @@ def plotted(chart):
 
 
 class DataChecks(unittest.TestCase):
+    def test_inferred_frequency_and_gaps(self):
+        for freq, code in zip(data.FREQUENCIES, ("B", "W", "MS", "QS", "YS")):
+            dates = pd.date_range("2020-01-03", periods=5, freq=code)
+            self.assertEqual(data._frequency(dates), freq)
+            self.assertFalse(data.has_gaps(dates, freq))
+            self.assertTrue(data.has_gaps(dates.delete(1), freq))
+        self.assertEqual(data._frequency(pd.to_datetime(["2024-01-03", "2024-02-08", "2024-02-09"])), "")
+
     def test_formats_exclusions_and_conflicts(self):
         raw = ('observation_date;Rate;Rate;\n2024-01-03;"1.234,50";"1,234.50";0\n'
                '2024-01-01;-1;-1;0\n2024-01-01;;-1;1\n\nbad;0;0;0\n2024-01-05;bad;.;0')
@@ -205,6 +212,18 @@ class DiagnosticChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 diag.buckets(pd.Series(levels))
 
+    def test_mean_whiskers_only_where_supported(self):
+        levels = pd.Series([49, 50, 52, 49, 50, 53, 100], name="x")
+        levels.attrs.update(unit="bp", frequency="")
+        table = diag.buckets(levels, 4)
+        (mean, caption), (sd, _) = diag.estimates(levels, table, False)
+        self.assertIn("±1 SE, assuming independent changes", caption)
+        whiskers = mean["series"][-1]["data"]
+        self.assertEqual(len(whiskers), 1)
+        se = np.std([1, 2, 1, 3], ddof=1) / 2
+        np.testing.assert_allclose(whiskers[0]["coords"], [[49.5, 1.75-se], [49.5, 1.75+se]])
+        self.assertEqual(len(sd["series"]), 1)
+
     def test_summary_and_quarterly_dates(self):
         self.assertEqual(diag.summary(pd.Series([-1, 0, 1])),
                          "Average 0   Median 0   25% -0.5   75% 0.5   Min -1   Max 1   Std. dev. 1")
@@ -243,7 +262,7 @@ class DiagnosticChecks(unittest.TestCase):
         open_files(app, TREASURY)
         self.assertEqual(len(app.selectbox[-1].options), 8)
         select(app, "Series X", "DGS10")
-        self.assertNotIn("DGS10", app.selectbox[-1].options)
+        self.assertNotIn("DGS10", next(b.options for b in app.selectbox if b.label.startswith("Series Y")))
         select(app, "Series Y", "DGS2")
         select(app, "Unit X", "%")
         select(app, "Unit Y", "%")
@@ -255,11 +274,12 @@ class DiagnosticChecks(unittest.TestCase):
         self.assertEqual(spread.iloc[-1], 71)
         self.assertEqual(diag.buckets(spread)["count"].sum(), len(spread)-1)
         click(app, "estimation")
-        select(app, "Select model", OU)
         click(app, "estimate")
+        select(app, "Select model", 1)
         observed = app.dataframe[0].value
-        np.testing.assert_allclose(observed.Estimate, [115.29012802, .0008625848455, 3.915011845, 803.56985656])
-        self.assertEqual(observed.Unit[0], "bp")
+        np.testing.assert_allclose(observed.Estimate, [115.29012802, .0008625848455 * 252,
+                                   3.915011845 * np.sqrt(252), 803.56985656, 803.56985656 / 252])
+        self.assertEqual(observed.Unit["mu"], "bp")
         click(app, "diagnostics")
         self.assertEqual(app.title[0].value, "Diagnostics for Model Selection")
         self.assertEqual(app.number_input[0].value, 10)
@@ -273,7 +293,7 @@ class DiagnosticChecks(unittest.TestCase):
             app.number_input[0].set_value(n).run()
             self.assertEqual([len(plotted(c)) for c in app.echarts_chart], [n, n])
         click(app, "sources")
-        self.assertEqual([box.value for box in app.selectbox], [TREASURY, None, "DGS10", "%", "DGS2", "%"])
+        self.assertEqual([box.value for box in app.selectbox], [TREASURY, None, "DGS10", "%", "DGS2", "%", "Daily"])
         open_files(app, "DGS10.csv", TREASURY)
         select(app, "Series Y", "DGS2")
         select(app, "Unit X", "%")
@@ -317,6 +337,76 @@ class ModelChecks(unittest.TestCase):
             with self.subTest(levels=levels), self.assertRaisesRegex(ValueError, reason):
                 models.fit_ou(levels)
 
+    def test_gaussian_objective_gradient_and_reductions(self):
+        x, d = np.array([-.7, -.1, .2, .5]), np.array([.03, .02, -.03, .01])
+        params = dict(mu=.2, k=.03, v0=.01, a=.02, q=.2, c=-.1)
+        loss, grad = models.gaussian_loss(params, x, d)
+        variance = .01 + .2*(x+.1)**2
+        mean = .03*(.2-x) + .02*(.2-x)**3
+        expected = .5 * np.sum(np.log(2*np.pi*variance) + (mean-d)**2/variance)
+        self.assertAlmostEqual(loss, expected)
+        for key, g in zip(params, grad):
+            def shifted(h):
+                return models.gaussian_loss({**params, key: params[key] + h}, x, d)[0]
+            self.assertAlmostEqual(g, (shifted(1e-7)-shifted(-1e-7))/2e-7, places=6)
+        fit = dict(mu=.2, k=.03, sigma=.1)
+        simple = models.pmle_moments(fit, x)
+        np.testing.assert_allclose(models.pmle_moments(dict(fit, a=0, q=0, c=2), x), simple)
+        np.testing.assert_allclose(simple[0], .03*(.2-x))
+        np.testing.assert_allclose(simple[1], .1)
+
+    def test_identification_and_local_failures(self):
+        self.assertFalse(models.fit_all([128, 64, 32, 16, 8, 4, 2, 1])[0])
+        fits, errors = models.fit_all([.63, .63, .63, .62, .61, .61, .61, .62, .63])
+        self.assertEqual(set(errors), {3, 4})
+        self.assertEqual(fits[2]["q"], 0)
+        self.assertNotIn("c", fits[2])
+        fits, errors = models.fit_all([1, -3, 5, -4, 7, -2, 3, -4, 7, -2, 5, -4])
+        self.assertIn(1, errors)
+        self.assertIn(3, fits)
+        self.assertAlmostEqual(fits[3]["a"], 0)
+        self.assertNotIn("half_life", fits[3])
+
+    @unittest.skipUnless("T10Y2Y.csv" in data.local_files(), "Local CSV unavailable")
+    def test_unit_equivalence_and_curves(self):
+        file = data.parse_csv(data.read_local("T10Y2Y.csv"), "T10Y2Y.csv")
+        series = data.clean(file, 1, "%")[0].loc["2023"]
+        fits, errors = models.fit_all(series)
+        self.assertFalse(errors)
+        bp, errors = models.fit_all(series * 100)
+        self.assertFalse(errors)
+        for model, fit in fits.items():
+            for key, value in fit.items():
+                factor = {"mu": 100, "c": 100, "sigma": 100, "a": 1e-4, "v": 1e4}.get(key, 1)
+                np.testing.assert_allclose(bp[model][key], value * factor, rtol=1e-5)
+        table = diag.buckets(series)
+        axes = []
+        for model, fit in fits.items():
+            charts = list(diag.estimates(series, table, False, model, fits))
+            axes.append([chart["yAxis"] for chart, _ in charts])
+            for i, (chart, _) in enumerate(charts):
+                x, curve = np.array(chart["series"][1]["data"]).T
+                np.testing.assert_allclose(x[[0, -1]], [series.iloc[:-1].min(), series.iloc[:-1].max()])
+                if model == 1:
+                    expected = models.moments(fit, x)
+                else:
+                    z = fit["mu"] - x
+                    expected = (fit["k"]*z + fit.get("a", 0)*z**3,
+                                np.sqrt(fit["sigma"]**2 + fit.get("q", 0)*(x-fit.get("c", 0))**2))
+                np.testing.assert_allclose(curve, expected[i])
+                self.assertLessEqual(chart["yAxis"]["min"], min(curve))
+                self.assertGreaterEqual(chart["yAxis"]["max"], max(curve))
+        self.assertTrue(all(axis == axes[0] for axis in axes))
+        # Independent profile-likelihood estimates on the same 2023 observations.
+        np.testing.assert_allclose([fits[4][p] for p in ("mu", "k", "a", "sigma", "q", "c")],
+                                   [-.59153602, .013837107, .18128595, .052234034, .008461926, -.47628027],
+                                   rtol=1e-5)
+        step = models.pmle_moments(fits[4], x)
+        for periods in data.FREQUENCIES.values():
+            annual = models.annualize(fits[4], periods)
+            m, s = models.pmle_moments(annual, x)
+            np.testing.assert_allclose((m/periods, s/np.sqrt(periods)), step)
+
     def test_precision_paths_and_failures(self):
         levels = [1, 2, 4, 3, 2, 1]
         fit = models.fit_ou(levels)
@@ -354,24 +444,34 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_fit_precision_and_navigation(self):
         app = self.app
-        with (patch.object(models, "fit_ou", wraps=models.fit_ou) as fit,
+        self.assertIsNone(app.selectbox(key="frequency").value)
+        click(app, "estimation")
+        self.assertTrue(app.button(key="estimate").disabled)
+        self.assertEqual(len(app.echarts_chart), 2)
+        click(app, "sources")
+        select(app, "Data frequency", "Daily")
+        with (patch.object(models, "fit_ou", wraps=models.fit_ou) as ou,
+              patch.object(models, "fit_pmle", wraps=models.fit_pmle) as pmle,
               patch.object(models, "precision", wraps=models.precision) as simulate):
             click(app, "precision")
             self.assertTrue(app.info)
             click(app, "diagnostics")
             empirical = list(map(plotted, app.echarts_chart))
             click(app, "estimation")
-            self.assertIsNone(app.selectbox[0].value)
-            self.assertTrue(app.button(key="estimate").disabled)
-            select(app, "Select model", OU)
-            self.assertTrue(app.latex)
-            self.assertFalse(app.dataframe)
-            fit.assert_not_called()
+            ou.assert_not_called()
+            pmle.assert_not_called()
             click(app, "estimate")
+            self.assertIsNone(app.selectbox[0].value)
+            self.assertFalse(app.dataframe)
+            self.assertEqual([call.args[1] for call in pmle.call_args_list], [2, 3, 4])
+            select(app, "Select model", 2)
+            self.assertIn("Failed", app.selectbox[0].options[1])
+            self.assertFalse(app.dataframe)
+            select(app, "Select model", 1)
+            self.assertTrue(app.latex)
             observed = app.dataframe[0].value.Estimate
             for chart, points in zip(app.echarts_chart, empirical):
                 pd.testing.assert_frame_equal(plotted(chart), points)
-                self.assertEqual([x for x, _ in chart.spec["series"][1]["data"]], [1, 4])
             click(app, "precision")
             self.assertEqual(app.number_input[0].value, 10_000)
             app.number_input[0].set_value(20).run()
@@ -379,34 +479,50 @@ class WorkflowChecks(unittest.TestCase):
             click(app, "run")
             self.assertIn("11 valid refits · 20 attempted", app.text[0].value)
             self.assertIn("biased", app.warning[0].value)
-            for i in range(4):
-                app.selectbox[0].select_index(i).run()
+            raw = app.session_state["simulation"]["refits"]
+            for i, key in enumerate(observed.index):
+                draws = raw[:, min(i, 3)] * [1, 252, np.sqrt(252), 1, 1/252][i]
+                app.selectbox[0].select(key).run()
+                row = app.dataframe[0].value.loc[key]
+                expected = [draws.std(ddof=1), *np.quantile(draws, [.025, .975])]
+                np.testing.assert_allclose(row.iloc[-3:].astype(float), expected)
                 chart = app.echarts_chart[0]
                 self.assertEqual(plotted(chart)["count"].sum(), 11)
-                self.assertEqual(chart.spec["series"][0]["markLine"]["data"][0]["xAxis"], observed[i])
+                self.assertEqual(chart.spec["series"][0]["markLine"]["data"][0]["xAxis"], observed[key])
+            click(app, "estimation")
+            select(app, "Select model", 3)
+            self.assertNotIn("half_life", app.dataframe[0].value.index)
+            click(app, "precision")
+            self.assertFalse(app.number_input or app.echarts_chart)
             click(app, "diagnostics")
             app.number_input[0].set_value(3).run()
             click(app, "estimation")
+            select(app, "Select model", 1)
             pd.testing.assert_series_equal(observed, app.dataframe[0].value.Estimate)
             click(app, "precision")
             self.assertTrue(app.echarts_chart)
             app.number_input[0].set_value(2).run()
             self.assertFalse(app.dataframe or app.echarts_chart)
-            fit.assert_called_once()
+            ou.assert_called_once()
+            self.assertEqual(pmle.call_count, 3)
             simulate.assert_called_once()
             click(app, "run")
             self.assertTrue(app.info)
             self.assertFalse(app.dataframe or app.echarts_chart)
-            click(app, "estimation")
-            select(app, "Select model", "Nonparametric")
+            click(app, "sources")
+            select(app, "Data frequency", "Weekly")
             self.assertNotIn("simulation", app.session_state)
-            self.assertNotIn("fit", app.session_state)
+            self.assertNotIn("results", app.session_state)
+            click(app, "estimation")
+            click(app, "estimate")
+            weekly = app.dataframe[0].value.Estimate
+            np.testing.assert_allclose(weekly, observed * [1, 52/252, np.sqrt(52/252), 1, 252/52])
 
     def test_nonparametric_segments_follow_buckets(self):
         app = self.app
         click(app, "estimation")
         select(app, "Select model", "Nonparametric")
-        click(app, "estimate")
+        self.assertNotIn("results", app.session_state)
         self.assertEqual(len(app.dataframe[0].value), 10)
         click(app, "diagnostics")
         app.number_input[0].set_value(6).run()
@@ -422,30 +538,34 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_inputs_and_failed_estimates_clear_results(self):
         app = self.app
+        select(app, "Data frequency", "Daily")
         click(app, "estimation")
-        select(app, "Select model", OU)
+        select(app, "Select model", 1)
         click(app, "estimate")
         self.assertTrue(app.dataframe)
         click(app, "sources")
         select(app, "Unit X", "%")
-        self.assertNotIn("fit", app.session_state)
+        self.assertNotIn("results", app.session_state)
+        select(app, "Data frequency", "Weekly")
         click(app, "estimation")
         click(app, "estimate")
-        self.assertIn("percentage points", app.dataframe[0].value.Unit[2])
+        self.assertIn("percentage points", app.dataframe[0].value.Unit["sigma"])
         click(app, "sources")
         app.date_input[0].set_value((date(2024, 1, 2), date(2024, 1, 5))).run()
-        self.assertNotIn("fit", app.session_state)
+        self.assertNotIn("results", app.session_state)
+        select(app, "Data frequency", "Daily")
         click(app, "estimation")
         click(app, "estimate")
-        self.assertIn("four", app.warning[0].value)
+        self.assertIn("four", app.session_state["results"][1][1])
         self.assertEqual(len(app.echarts_chart), 2)
         self.assertFalse(app.dataframe)
         click(app, "sources")
         app.date_input[0].set_value(()).run()
+        select(app, "Data frequency", "Daily")
         click(app, "estimation")
         click(app, "estimate")
         self.assertTrue(app.dataframe)
         self.raw = self.raw.replace(b"05,4", b"05,5")
         app.run()
         self.assertFalse(app.dataframe)
-        self.assertNotIn("fit", app.session_state)
+        self.assertNotIn("results", app.session_state)

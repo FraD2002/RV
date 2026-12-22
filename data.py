@@ -15,6 +15,7 @@ import pandas as pd
 RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
 AS_QUOTED = "as quoted"
 FACTORS = {"bp": 1, "%": 100, "decimal": 10000}
+FREQUENCIES = {"Daily": 252, "Weekly": 52, "Monthly": 12, "Quarterly": 4, "Annual": 1}
 MISSING = {"", "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "."}
 DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
@@ -183,6 +184,18 @@ def _frequency(index):
     return ""
 
 
+def has_gaps(index, frequency):
+    """Flag intervening weekdays or empty calendar periods without assuming a holiday calendar."""
+    if not frequency:
+        return False
+    if frequency == "Daily":
+        days = index.to_numpy(dtype="datetime64[D]")
+        skipped = np.busday_count(days[:-1] + np.timedelta64(1, "D"), days[1:])
+        return bool((skipped > 0).any())
+    period = {"Weekly": "W", "Monthly": "M", "Quarterly": "Q", "Annual": "Y"}[frequency]
+    return bool((np.diff(index.to_period(period).asi8) > 1).any())
+
+
 def clean(file, pos, unit=None, date_format=None, decimal=None):
     """Drop invalid rows before comparing duplicates, so a blank can never replace a quote."""
     unit = (unit or "").strip()
@@ -222,8 +235,8 @@ def clean(file, pos, unit=None, date_format=None, decimal=None):
 def date_span(series, start, end):
     """Keep both endpoints and the original quotes, without filling gaps."""
     selected = series.loc[pd.Timestamp(start):pd.Timestamp(end)]
-    if not series.attrs["frequency"]:
-        selected.attrs["frequency"] = _frequency(selected.index)
+    selected.attrs.setdefault("source_frequency", series.attrs["frequency"])
+    selected.attrs["frequency"] = _frequency(selected.index)
     return selected
 
 
@@ -235,7 +248,8 @@ def spread(x, y):
     rates = a in FACTORS and b in FACTORS
     if not rates and a != b:
         raise ValueError("Choose two rates or two series in the same unit.")
-    fx, fy = x.attrs["frequency"], y.attrs["frequency"]
+    # A short window can obscure a known conflict between the original schedules.
+    fx, fy = (s.attrs["frequency"] or s.attrs.get("source_frequency") for s in (x, y))
     if fx and fy and fx != fy:
         raise ValueError(f"Incompatible frequencies. X is {fx.lower()} and Y is {fy.lower()}.")
     left, right = x.name, y.name

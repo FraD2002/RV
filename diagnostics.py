@@ -115,34 +115,69 @@ def history(series):
     yield plot(changes(series), change_label(series, series.name), difference=True)
 
 
-def estimates(series, table, paired, overlay=None):
-    """Compare bucket estimates with one-step OU moments or piecewise constant estimates."""
+def _whiskers(rows):
+    error = rows.diffusion / np.sqrt(rows["count"])
+    lower, upper = rows.drift - error, rows.drift + error
+    bars = [dict(coords=[[x, a], [x, b]]) for x, a, b in zip(rows.index, lower, upper)]
+    style = dict(type="lines", name="±1 SE, assuming independent changes", coordinateSystem="cartesian2d",
+                 data=bars, silent=True, z=0, symbol="rect", symbolSize=[[7, 1], [7, 1]],
+                 lineStyle=dict(color="#80868b", opacity=1))
+    return style, lower, upper
+
+
+def estimates(series, table, paired, selected=None, fits=None):
+    """Compare one-step changes on the same scales for every fitted model."""
     name = "spread" if paired else series.name
     bounds = [table.lower.iloc[0], table.upper.iloc[-1]]
+    grid = np.linspace(*bounds, 201)
+    curves = {key: models.moments(fit, grid) if key == 1 else models.pmle_moments(fit, grid)
+              for key, fit in (fits or {}).items()}
     axis = dict(type="value", name=fill(f"Level of {name} ({series.attrs['unit']})", width=34),
                 nameLocation="middle", nameGap=34, scale=True, min=bounds[0], max=bounds[1])
     change = change_label(series, name)
     diamond = dict(type="scatter", symbol="diamond", symbolSize=10, itemStyle=dict(color="#454545"),
-                   label=dict(show=True, position="top", formatter="n={@count}", color="#454545"),
+                   label=dict(show=True, position="right", distance=3, offset=[0, -9], formatter="n={@count}",
+                              color="#454545", textBorderColor="white", textBorderWidth=3),
                    labelLayout=dict(hideOverlap=True))
     line = dict(silent=True, z=1, lineStyle=dict(color="#2563eb", width=1.5, opacity=1))
-    ou = models.moments(overlay, bounds) if isinstance(overlay, dict) else None
     for i, (field, prefix) in enumerate([("drift", "Average"), ("diffusion", "Standard deviation of")]):
         label = f"{prefix} {change[0].lower() + change[1:]}"
         supported = table.dropna(subset=[field])
         figure = chart(supported[[field, "count"]], axis, label, diamond)
-        if field == "drift":
-            figure["series"][0]["markLine"] = zero_line()
-        else:
-            figure["yAxis"]["min"] = 0
-        if ou is not None:
-            points = [[x, y] for x, y in zip(bounds, ou[i])]
+        figure["grid"]["right"] = 60
+        if selected in curves:
+            points = [[x, y] for x, y in zip(grid, curves[selected][i])]
             figure["series"].append(dict(type="line", showSymbol=False, data=points, **line))
-        elif overlay == "Nonparametric" and not supported.empty:
+        elif selected == "Nonparametric" and not supported.empty:
             rows = supported[["lower", "upper", field]].itertuples(index=False)
             segments = [dict(coords=[[a, y], [b, y]]) for a, b, y in rows]
             figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments, **line))
-        yield figure, f"First-order nonparametric estimate of the {field} coefficient."
+
+        extent = [[0], supported[field], *(pair[i] for pair in curves.values())]
+        caption = f"First-order nonparametric estimate of the {field} coefficient."
+        if field == "drift":
+            figure["series"][0]["markLine"] = zero_line()
+            rows = table[table["count"] >= 2]
+            if not rows.empty:
+                bars, lower, upper = _whiskers(rows)
+                figure["series"].append(bars)
+                extent.extend((lower, upper))
+                caption += f" Whiskers show {bars['name']}. Serial dependence can affect this approximation."
+        elif len(table) > 1:
+            counts = table["count"]
+            caption += f" Lowest bucket · n={counts.iloc[0]:,}. Highest bucket · n={counts.iloc[-1]:,}."
+
+        # ECharts does not include line segments in the automatic axis limits.
+        values = np.concatenate(extent)
+        finite = values[np.isfinite(values)]
+        low, high = finite.min(), finite.max()
+        margin = (high - low) * .06
+        if margin:
+            figure["yAxis"].update(min=low - margin if i == 0 else 0, max=high + margin,
+                                   axisLabel=dict(showMinLabel=i == 1, showMaxLabel=False))
+        elif field == "diffusion":
+            figure["yAxis"]["min"] = 0
+        yield figure, caption
 
 
 def histogram(values, observed, label):
