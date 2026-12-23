@@ -3,9 +3,12 @@
 from decimal import Decimal
 from math import ceil
 from textwrap import fill
+import warnings
 
 import numpy as np
 import pandas as pd
+from statsmodels.tools.sm_exceptions import InterpolationWarning, SingularMatrixWarning
+from statsmodels.tsa.stattools import adfuller, kpss
 
 import models
 
@@ -22,6 +25,41 @@ def summary(values):
              "Min": values.min(), "Max": values.max(), "Std. dev.": (values - median).std(ddof=1)}
     return "   ".join(f"{key} {value:.5g}" if pd.notna(value) else f"{key} —"
                       for key, value in stats.items())
+
+
+def stationarity(series):
+    """Test levels with an intercept and no trend. An undefined test leaves the other usable."""
+    levels = np.asarray(series, dtype=float)
+    if len(levels) < 3 or not np.isfinite(levels).all() or levels.min() == levels.max():
+        return None, None
+
+    def run(test, **options):
+        try:
+            with warnings.catch_warnings(), np.errstate(divide="raise", invalid="raise", over="raise"):
+                warnings.simplefilter("ignore", InterpolationWarning)
+                warnings.simplefilter("ignore", SingularMatrixWarning)
+                result = test(levels, regression="c", result_object=True, **options)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            return None
+        stat, p = result.statistic, result.pvalue
+        if not np.isfinite([stat, p]).all():
+            return None
+
+        bound = ""
+        if test is adfuller:
+            # A singular or perfectly fitted regression has no usable unit-root t statistic.
+            fit = result.resstore.resols
+            roundoff = fit.nobs * np.finfo(float).eps
+            if fit.model.rank < result.lags + 2 or fit.ssr <= roundoff**2 * fit.uncentered_tss:
+                return None
+        # KPSS clips probabilities outside its table. Equality at an endpoint is exact.
+        elif stat > result.critical_values["1%"]:
+            bound = "<"
+        elif stat < result.critical_values["10%"]:
+            bound = ">"
+        return stat, result.lags, p, bound, p <= .05
+
+    return run(adfuller, autolag="AIC", store=True), run(kpss, nlags="auto")
 
 
 def buckets(series, count=10):
@@ -118,11 +156,12 @@ def history(series):
     yield plot(changes(series), change_label(series, series.name), difference=True)
 
 
-def _whiskers(rows):
-    error = rows.diffusion / np.sqrt(rows["count"])
-    lower, upper = rows.drift - error, rows.drift + error
+def _whiskers(rows, field):
+    n = rows["count"]
+    error = rows.diffusion / np.sqrt(n if field == "drift" else 2 * (n - 1))
+    lower, upper = rows[field] - error, rows[field] + error
     bars = [dict(coords=[[x, a], [x, b]]) for x, a, b in zip(rows.index, lower, upper)]
-    style = dict(type="lines", name="±1 SE, assuming independent changes", coordinateSystem="cartesian2d",
+    style = dict(type="lines", name="±1 SE", coordinateSystem="cartesian2d",
                  data=bars, silent=True, z=0, symbol="rect", symbolSize=[[7, 1], [7, 1]],
                  lineStyle=dict(color="#80868b", opacity=1))
     return style, lower, upper
@@ -167,6 +206,7 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
                    label=dict(show=True, position="right", distance=3, offset=[0, -9], formatter="n={@count}",
                               color="#454545", textBorderColor="white", textBorderWidth=3),
                    labelLayout=dict(hideOverlap=True))
+    repeated = table[table["count"] >= 2]
     for i, (field, prefix) in enumerate([("drift", "Average"), ("diffusion", "Standard deviation of")]):
         label = f"{prefix} {change[0].lower() + change[1:]}"
         supported = table.dropna(subset=[field])
@@ -188,17 +228,22 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
             elif steps:
                 caption = "Steps and diamonds use the same observations. Their agreement gives no independent evidence of fit."
             figure["series"][0]["markLine"] = zero_line()
-            rows = table[table["count"] >= 2]
-            if not rows.empty:
-                bars, lower, upper = _whiskers(rows)
-                figure["series"].append(bars)
-                extent.extend((lower, upper))
-                caption += f" Whiskers show {bars['name']}. Serial dependence can affect this approximation."
         else:
             caption = "Each standard deviation requires at least two observations."
             if len(table) > 1:
                 counts = table["count"]
                 caption += f" Lowest bucket · n={counts.iloc[0]:,}. Highest bucket · n={counts.iloc[-1]:,}."
+
+        if not repeated.empty:
+            bars, lower, upper = _whiskers(repeated, field)
+            figure["series"].append(bars)
+            extent.extend((lower, upper))
+            if field == "drift":
+                caption += (" Whiskers show ±1 SE, assuming independent changes. "
+                            "Serial dependence can affect this approximation.")
+            else:
+                caption += (" Whiskers show approximately ±1 SE, assuming independent, normally distributed changes "
+                            "within each interval. Heavy tails and volatility clustering can affect accuracy.")
 
         _limits(figure, np.concatenate(extent), from_zero=field == "diffusion")
         yield figure, caption

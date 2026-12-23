@@ -153,7 +153,7 @@ class DataChecks(unittest.TestCase):
             open_files(app, "a.csv")
             read.assert_called_once_with("a.csv")
             self.assertFalse(any(box.label.startswith("Series") for box in app.selectbox))
-            self.assertTrue(app.button(key="spread").disabled)
+            self.assertFalse(app.button(key="spread").disabled)
             self.assertEqual(histories(app)[0].value.tolist(), [0, -1])
             files["a.csv"] = b"bad"
             app.run()
@@ -192,6 +192,7 @@ class DataChecks(unittest.TestCase):
             app.date_input[0].set_value((period[1], period[1])).run()
             click(app, "spread")
             self.assertTrue(app.text[0].value.endswith("—"))
+            self.assertTrue(app.dataframe[0].value["Decision at 5%"].isna().all())
             click(app, "sources")
             app.date_input[0].set_value(()).run()
             self.assertEqual([len(c) for c in histories(app)], [5, 4, 4, 3, 4, 3])
@@ -212,17 +213,29 @@ class DiagnosticChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 diag.buckets(pd.Series(levels))
 
-    def test_mean_whiskers_only_where_supported(self):
+    def test_stationarity_unavailable_and_degenerate_levels(self):
+        for levels in ([1, 2], [.1] * 5, [1, 2, np.nan, 3]):
+            self.assertEqual(diag.stationarity(levels), (None, None))
+        adf, kpss = diag.stationarity([1, 2, 3, 4])
+        self.assertIsNone(adf)  # Constant changes give a perfect fit.
+        stat, lags, p, bound, reject = kpss
+        np.testing.assert_allclose([stat, p], [.425, .06637931])
+        self.assertEqual((lags, bound, reject), (0, "", False))
+
+    def test_whiskers_only_where_supported(self):
         levels = pd.Series([49, 50, 52, 49, 50, 53, 100], name="x")
         levels.attrs.update(unit="bp", frequency="")
         table = diag.buckets(levels, 4)
-        (mean, caption), (sd, _) = diag.estimates(levels, table, False)
+        (mean, caption), (sd, note) = diag.estimates(levels, table, False)
         self.assertIn("±1 SE, assuming independent changes", caption)
-        whiskers = mean["series"][-1]["data"]
-        self.assertEqual(len(whiskers), 1)
-        se = np.std([1, 2, 1, 3], ddof=1) / 2
-        np.testing.assert_allclose(whiskers[0]["coords"], [[49.5, 1.75-se], [49.5, 1.75+se]])
-        self.assertEqual(len(sd["series"]), 1)
+        self.assertIn("independent, normally distributed changes", note)
+        s = np.std([1, 2, 1, 3], ddof=1)
+        for figure, center, se in ((mean, 1.75, s / 2), (sd, s, s / np.sqrt(6))):
+            bars = figure["series"][-1]["data"]
+            self.assertEqual(len(bars), 1)
+            np.testing.assert_allclose(bars[0]["coords"], [[49.5, center - se], [49.5, center + se]])
+            self.assertGreater(figure["yAxis"]["max"], center + se)
+            self.assertLessEqual(figure["yAxis"]["min"], center - se)
 
     def test_summary_and_quarterly_dates(self):
         self.assertEqual(diag.summary(pd.Series([-1, 0, 1])),
@@ -261,6 +274,16 @@ class DiagnosticChecks(unittest.TestCase):
         select(app, "Unit X", "%")
         app.date_input[0].set_value((date(2024, 1, 1), date(2024, 12, 31))).run()
         starts = histories(app)[0].value.iloc[:-1]
+        self.assertFalse(app.dataframe)
+        click(app, "spread")
+        self.assertFalse(any("Pearson" in text.value for text in app.text))
+        self.assertEqual(app.subheader[1].value, "Stationarity tests")
+        tests = app.dataframe[0].value
+        self.assertEqual(tests.Test.tolist(), ["ADF", "KPSS"])
+        np.testing.assert_allclose(tests.Statistic, [-.198316703, 1.896235973])
+        self.assertEqual(tests.Lags.tolist(), [2, 10])
+        self.assertEqual(tests["p-value"].tolist(), ["0.93872", "p < 0.01"])
+        self.assertEqual(tests["Decision at 5%"].tolist(), ["Do not reject H0", "Reject H0"])
         click(app, "estimation")
         click(app, "estimate")
         fit = app.session_state["fit"]
@@ -350,6 +373,9 @@ class DiagnosticChecks(unittest.TestCase):
         views = histories(app)[::2]
         self.assertEqual([len(c) for c in views], [5253, 5253, 5253])
         pair = views[-1]
+        tests = app.dataframe[0].value
+        np.testing.assert_allclose(tests.Statistic, [-1.54138482, 4.00828697])
+        self.assertEqual(tests.Lags.tolist(), [26, 43])
         click(app, "estimation")
         click(app, "estimate")
         click(app, "distributions")
@@ -479,6 +505,17 @@ class WorkflowChecks(unittest.TestCase):
         self.app = dashboard()
         open_files(self.app, "a.csv")
 
+    def test_single_series_spread(self):
+        app = self.app
+        level, change = histories(app)
+        click(app, "spread")
+        for chart, expected in zip(app.echarts_chart, (level, change), strict=True):
+            pd.testing.assert_frame_equal(plotted(chart), expected)
+        self.assertFalse(any("Pearson" in text.value for text in app.text))
+        tests = app.dataframe[0].value
+        self.assertEqual(tests["p-value"].tolist(), ["0.41468", "p > 0.10"])
+        self.assertNotIn("fit", app.session_state)
+
     def test_frequency_follows_the_retained_dates(self):
         app = self.app
         self.assertIsNone(app.selectbox(key="frequency").value)
@@ -552,6 +589,7 @@ class WorkflowChecks(unittest.TestCase):
             self.assertTrue(app.info)
             click(app, "diagnostics")
             empirical = list(map(plotted, app.echarts_chart))
+            whiskers = [chart.spec["series"][-1] for chart in app.echarts_chart]
             click(app, "estimation")
             ou.assert_not_called()
             self.assertFalse(app.dataframe)
@@ -560,6 +598,9 @@ class WorkflowChecks(unittest.TestCase):
                 pd.testing.assert_frame_equal(plotted(chart), points)
             click(app, "estimate")
             self.assertEqual(app.segmented_control[0].value, "Observed and fitted changes")
+            for chart, bars in zip(app.echarts_chart, whiskers):
+                self.assertEqual(bars["type"], "lines")
+                self.assertEqual(chart.spec["series"][-1], bars)
             self.assertEqual(app.dataframe[0].value.Unit["half_life"], "observations")
             self.assertTrue(any("252" in c.value and "weekend" in c.value.lower() for c in app.sidebar.caption))
             observed = app.dataframe[0].value.Estimate

@@ -189,7 +189,7 @@ def observation_unit(series):
 def stop():
     clear_results()
     state.pop("inputs", None)
-    sidebar(None, False)
+    sidebar(None)
     if page == "distributions":
         source_panel.info(FIT_REQUIRED)
     st.stop()
@@ -200,7 +200,7 @@ def period(series):
     return f"{dates} · {len(series):,} observation{'s' if len(series) != 1 else ''}"
 
 
-def sidebar(series, paired):
+def sidebar(series):
     short = {"diagnostics": "Diagnostics", "estimation": "Specification & Estimation", "precision": "Precision"}
     with st.sidebar:
         for i, (key, title) in enumerate(PAGES.items(), 1):
@@ -209,7 +209,7 @@ def sidebar(series, paired):
             if key == "diagnostics":
                 st.subheader("Mean Reversion")
             st.button(f"{i:02} {short.get(key, title)}", key=key, width="stretch",
-                      type="primary" if page == key else "tertiary", disabled=key == "spread" and not paired,
+                      type="primary" if page == key else "tertiary",
                       on_click=state.update, kwargs={"page": key})
         if series is not None:
             st.divider()
@@ -224,6 +224,31 @@ def sidebar(series, paired):
                 st.caption(clock)
 
 
+def show_stationarity(series):
+    def row(name, null, result):
+        if result is None:
+            return name, null, None, None, None, None
+        stat, lags, p, bound, reject = result
+        label = f"p {bound} {p:.2f}" if bound else f"{p:.5g}"
+        return name, null, stat, lags, label, "Reject H0" if reject else "Do not reject H0"
+
+    st.subheader("Stationarity tests", help=(
+        "Both tests include an intercept and no trend. ADF uses AIC to select lags. Its alternative is "
+        "stationarity around a constant mean. KPSS uses automatic bandwidth selection. Its alternative is nonstationarity."
+    ))
+    adf, kpss = diagnostics.stationarity(series)
+    table = pd.DataFrame([
+        row("ADF", "The series has a unit root.", adf),
+        row("KPSS", "The series is stationary around a constant mean.", kpss),
+    ], columns=["Test", "Null hypothesis", "Statistic", "Lags", "p-value", "Decision at 5%"])
+    st.dataframe(table, hide_index=True, placeholder="—",
+                 column_config={"Statistic": st.column_config.NumberColumn(format="%.5g"),
+                                "Lags": st.column_config.NumberColumn(format="%d")},
+                 alt="ADF and KPSS results for the displayed levels at the 5% significance level")
+    if table.Statistic.isna().any():
+        st.caption("A dash indicates too few observations, constant levels or an undefined statistic.")
+
+
 def show_history(series):
     if series.empty:
         return
@@ -233,9 +258,11 @@ def show_history(series):
         gaps = series.index.to_series().diff().dt.days
         description += f" · Days between observations · Min {gaps.min():g}   Max {gaps.max():g}"
     st.caption(description)
-    for figure, line in diagnostics.history(series):
+    for i, (figure, line) in enumerate(diagnostics.history(series)):
         st.echarts_chart(figure, height=315, theme=None, alt=figure["yAxis"]["name"] + " by date")
         st.text(line)
+        if page == "spread" and i == 0:
+            show_stationarity(series)
 
 
 def show_individual(series):
@@ -250,12 +277,11 @@ def show_individual(series):
                 show_history(values)
 
 
-def show_spread(series, x, y):
+def show_correlation(series, x, y):
     x, y = x.loc[series.index], y.loc[series.index]
     r = x.corr(y) if x.nunique() > 1 and y.nunique() > 1 else None
     correlation = "—" if pd.isna(r) else f"{r:.4f}"
     st.text(f"Pearson correlation of X and Y levels on common dates · {correlation}")
-    show_history(series)
 
 
 def show_parameters(series, summary=None):
@@ -446,7 +472,7 @@ with st.container(width=1050):
     if active is not None:
         select_frequency(active)
     paired = len(series) == 2
-    sidebar(active, paired)
+    sidebar(active)
 
     if page == "individual":
         show_individual(series)
@@ -454,8 +480,10 @@ with st.container(width=1050):
         source_panel.info(FIT_REQUIRED)
     elif active is None:
         st.stop()
-    elif page == "spread" and paired:
-        show_spread(active, *series)
+    elif page == "spread":
+        if paired:
+            show_correlation(active, *series)
+        show_history(active)
     elif page in ("diagnostics", "estimation"):
         show_diagnostics(active, paired)
     elif page == "precision":
