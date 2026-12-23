@@ -1,12 +1,13 @@
-"""Two-stage AR(1) level shift search with fixed innovation weights and an mBIC penalty."""
+"""Adaptive Student-t AR(1) level shifts with a separate shock comparison."""
 
 from itertools import combinations
-from math import log
+from math import lgamma, log, pi
+from operator import itemgetter
 
 import numpy as np
 
 
-SPECIFICATION = "AR(1) two-stage J_mBIC v1"
+SPECIFICATION = "AR(1) adaptive Student-t mBIC 2.75 D>2 v2"
 LIMIT = .99999
 
 
@@ -117,68 +118,224 @@ def _candidates(x, residual, h):
     return sorted(dates)
 
 
-def _design(x, weights, dates):
-    """Compress all weighted regressions once. Orthogonal QR preserves norms and inner products."""
-    t = np.arange(1, len(x))[:, None]
-    ends = np.array([*dates, len(x)])
-    # Cumulative indicators for the lag and current level differ on the boundary transition.
-    centered = x - x.mean()
-    basis = np.column_stack((centered[:-1], centered[1:], t <= ends, t < ends))
-    r = np.linalg.qr(np.sqrt(weights[:, None]) * basis, mode="r")
-    previous, current = np.hsplit(r[:, 2:], 2)
-    return r[:, 0], r[:, 1], previous, current
+def _partitions(n, dates, h):
+    """Enumerate in tie-breaking order, with at least h levels in each segment."""
+    for m in range(1, 6):
+        for cuts in combinations(dates, m):
+            if all(b-a >= h for a, b in zip((0, *cuts), (*cuts, n))):
+                yield cuts
 
 
-def _wrss(design, indices, rho):
-    lag, y, previous, current = design
-    columns = [*indices, -1]
-    before = np.diff(previous[:, columns], axis=1, prepend=0.)
-    after = np.diff(current[:, columns], axis=1, prepend=0.)
-    # Reject exact fits obscured by roundoff in the compressed system.
-    roundoff = (len(y) * np.finfo(float).eps)**2 * (lag @ lag + y @ y)
-    best = np.inf
-    for _ in range(15):
-        means, _, rank, _ = np.linalg.lstsq(after - rho * before, y - rho * lag, rcond=None)
-        if rank < len(columns):
+def _prefix(x, w):
+    """Weighted moments of the lag and change for the within-period transitions."""
+    lag, change = x[:-1], np.diff(x)
+    terms = np.array([w, w*lag, w*change, w*lag**2, w*lag*change, w*change**2])
+    return np.column_stack((np.zeros(6), terms.cumsum(axis=1)))
+
+
+def _fit(x, w, cuts, rho, *, broad=True, fixed=False, omit=None, prefix=None):
+    """Profile segment means at each trial slope. Return rho, means and weighted RSS."""
+    if omit is not None:
+        w = w.copy()
+        w[omit-1] = 0
+        prefix = None
+    if not cuts and not fixed:
+        rho, e = _ar1(x, w)
+        mean = np.average(x[1:] - rho*x[:-1], weights=w) / (1 - rho)
+        rss = w @ e**2
+        if not np.isfinite(rss) or rss <= 0:
+            raise ValueError("the weighted innovation variance is zero or undefined")
+        return rho, np.array([mean]), rss
+
+    # Collapse the interior rows to weighted averages. Preserve each boundary as a separate row.
+    if prefix is None:
+        prefix = _prefix(x, w)
+    edges = np.array((0, *cuts, len(x)))
+    mass, sx, sd, xx, xd, dd = prefix[:, edges[1:]-1] - prefix[:, edges[:-1]]
+    if np.any(mass <= 0):
+        raise ValueError("a level period has no usable transitions")
+    lag, change = sx / mass, sd / mass
+    var = (xx - lag*sx).sum()
+    cov = (xd - lag*sd).sum()
+    delta = (dd - change*sd).sum()
+    if var <= len(x) * np.finfo(float).eps * xx.sum():
+        raise ValueError("the within-period slope is undefined")
+
+    rows = edges[1:-1] - 1
+    root = np.sqrt(np.r_[mass, w[rows]])
+    lag = root * np.r_[lag, x[rows]]
+    change = root * np.r_[change, x[rows+1] - x[rows]]
+    eye = np.eye(len(mass))
+    before = root[:, None] * np.vstack((eye, eye[:-1]))
+    after = root[:, None] * np.vstack((eye, eye[1:]))
+
+    def profile(b):
+        design = after - (1 - b) * before
+        y = change + b * lag
+        means, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
+        if rank != len(mass):
             raise ValueError("the weighted level regression is singular")
-        u, v = lag - before @ means, y - after @ means
-        denominator = u @ u
-        if denominator <= roundoff:
-            raise ValueError("the weighted AR(1) slope is undefined")
-        updated = np.clip((u @ v) / denominator, -LIMIT, LIMIT)
-        residual = v - updated * u
-        score = residual @ residual
-        if score <= roundoff or not np.isfinite(score):
+        error = y - design @ means
+        rss = error @ error + delta + b * (2 * cov + b * var)
+        if not np.isfinite(rss) or rss <= 0:
             raise ValueError("the weighted residual variance is zero or undefined")
-        if score >= best * (1 + 1e-12):
+        return rss, b, means
+
+    if fixed:
+        rss, b, means = profile(1 - rho)
+        return rho, means, rss
+
+    trials = [max(.00001, 1 - rho), np.clip(-cov / var, .00001, 1.99999), .00001]
+    if broad:
+        trials.extend((.00025, .001, .004, .015, .05, .18, .5, 1., 1.5, 1.99999))
+    best = min(map(profile, trials), key=itemgetter(0))
+    # Local golden-section search, retaining the best trial including either bound.
+    left = max(.00001, .25 * best[1])
+    right = min(1.99999, max(.00045, 3 * best[1]))
+    ratio = (5**.5 - 1) / 2
+    low = profile(right - ratio * (right - left))
+    high = profile(left + ratio * (right - left))
+    for _ in range(21 if broad else 15):
+        if low[0] <= high[0]:
+            right, high = high[1], low
+            low = profile(right - ratio * (right - left))
+        else:
+            left, low = low[1], high
+            high = profile(left + ratio * (right - left))
+    rss, b, means = min(best, low, high, key=itemgetter(0))
+    return 1 - b, means, rss
+
+
+def _residuals(x, cuts, fit, omit=None):
+    rho, means, _ = fit
+    if cuts:
+        u = x - np.repeat(means, np.diff((0, *cuts, len(x))))
+        e = u[1:] - rho * u[:-1]
+    else:
+        e = x[1:] - rho*x[:-1] - (1 - rho)*means[0]
+    if omit is not None:
+        e[omit-1] = 0  # Profile the pulse. x[omit] is still the following transition's lag.
+    return e
+
+
+def _loss(u, nu):
+    return (nu + 1) * np.log1p(u / nu)
+
+
+def _refine(x, w, cuts, fit, nu, scale, omit=None):
+    """Student-t IRLS at the frozen squared scale. Count the starting objective as evaluation one."""
+    best = np.inf
+    for i in range(11):
+        e = _residuals(x, cuts, fit, omit)
+        u = w * e**2 / scale
+        loss = _loss(u, nu).sum()
+        if not np.isfinite(loss) or loss <= 0:
+            raise ValueError("the Student-t loss is undefined")
+        improvement = best - loss
+        best = min(best, loss)
+        if improvement < 1e-6 or i == 10:
             break
-        best = min(best, score)
-        if abs(updated - rho) < 1e-9:
-            break
-        rho = updated
+        working = w * (nu + 1) / (nu + u)
+        fit = _fit(x, working, cuts, fit[0], broad=i == 0, omit=omit)
     return best
 
 
-def _search(x, weights, dates, h, rho):
-    n = len(x)
-    transitions = n - 1
-    _, residual = _ar1(x, weights)
-    wrss = weights @ residual**2
-    if wrss <= 0 or not np.isfinite(wrss):
-        raise ValueError("the weighted residual variance is zero or undefined")
-    best, selected = transitions * log(wrss / transitions), ()
-    design = _design(x, weights, dates)
+def _deviance(loss, size, nu, scale):
+    """Negative twice log-likelihood apart from the common minus sum of log weights."""
+    return loss + size * (log(pi * nu * scale) + 2 * lgamma(nu/2) - 2 * lgamma((nu+1)/2))
+
+
+def _distribution(x, w, initial_scale):
+    """Choose one innovation distribution for all partitions, retaining the update-12 pilot."""
+    if initial_scale <= 0 or not np.isfinite(initial_scale):
+        raise ValueError("the initial Student-t scale is undefined")
+    initial = _fit(x, w, (), 0.)
+    best = np.inf
+    for nu in (3, 4, 5, 6, 8, 10, 15, 30):
+        fit, scale = initial, initial_scale
+        for _ in range(12):
+            squared = w * _residuals(x, (), fit)**2
+            r = (nu + 1) / (nu + squared / scale)
+            scale = max(.05 * initial_scale, np.mean(r * squared))
+            fit = _fit(x, w * r, (), fit[0])
+        loss = _refine(x, w, (), fit, nu, scale)
+        objective = _deviance(loss, len(w), nu, scale)
+        if not np.isfinite(objective):
+            raise ValueError("the Student-t likelihood is undefined")
+        if objective < best:
+            best, winner = objective, (nu, scale, fit, loss)
+    return winner
+
+
+def _shortlist(x, w, dates, h, rho, nu, scale, pooled):
+    """Screen admissible nonempty partitions. The empty model is always scored separately."""
+    a = _residuals(x, (), pooled)
+    u = w * a**2 / scale
+    q = w * (nu + 1) / (nu + u)
+    correction = q * a**2 / scale - _loss(u, nu)
+    base, robust = _prefix(x, w), _prefix(x, q)
+    gaussian, adjusted, starts = {}, {}, {}
+    n = len(w)
+    for cuts in _partitions(len(x), dates, h):
+        g = _fit(x, w, cuts, rho, prefix=base)
+        # Only interior sums use q. The boundary rows of this partition retain w.
+        f = _fit(x, w, cuts, pooled[0], prefix=robust)
+        rows = np.array(cuts) - 1
+        v = w[rows] * _residuals(x, cuts, f)[rows]**2 / scale
+        adjustment = np.log(_counts(len(x), cuts) / n).sum()
+        penalty = 3 * len(cuts) * log(n) + adjustment
+        gaussian[cuts] = n * log(g[2] / n) + penalty
+        adjusted[cuts] = f[2] / scale + penalty + (correction[rows] + _loss(v, nu) - v).sum()
+        starts[cuts] = f, g, adjustment
+
+    if not starts:
+        return
+    keep = set(sorted(adjusted, key=adjusted.__getitem__)[:3])
+    best = min(gaussian.values())
     for m in range(1, 6):
-        for indices in combinations(range(len(dates)), m):
-            cuts = tuple(dates[i] for i in indices)
-            if any(b-a < h for a, b in zip(cuts, cuts[1:])):
-                continue
-            wrss = _wrss(design, indices, rho)
-            penalty = 3 * m * log(transitions) + np.log(_counts(n, cuts) / transitions).sum()
-            score = transitions * log(wrss / transitions) + penalty
-            if score < best:
-                best, selected = score, cuts
+        group = [c for c in starts if len(c) == m]
+        if not group:
+            break
+        keep.add(min(group, key=adjusted.__getitem__))
+        winner = min(group, key=gaussian.__getitem__)
+        if gaussian[winner] < best + 6:
+            keep.add(winner)
+    for cuts in sorted(keep, key=lambda c: (len(c), c)):
+        yield cuts, *starts[cuts]
+
+
+def _search(x, w, dates, h, rho, distribution):
+    nu, scale, pooled, best = distribution
+    selected = ()
+    for cuts, f, g, adjustment in _shortlist(x, w, dates, h, rho, nu, scale, pooled):
+        loss = _refine(x, w, cuts, f, nu, scale)
+        if abs(f[0] - g[0]) > .001:
+            loss = min(loss, _refine(x, w, cuts, g, nu, scale))
+        score = loss + 2.75 * len(cuts) * log(len(w)) + adjustment
+        if score < best:
+            best, selected = score, cuts
     return selected
+
+
+def _comparison_loss(x, w, cuts, rho, nu, scale, omit=None):
+    """Refit both the slope and means from the same two starts for either explanation."""
+    starts = (_fit(x, w, cuts, rho, omit=omit), _fit(x, w, cuts, .999, fixed=True, omit=omit))
+    return min(_refine(x, w, cuts, fit, nu, scale, omit) for fit in starts)
+
+
+def _confirm(x, w, cuts, rho, nu, scale):
+    if not cuts:
+        return ()
+    baseline = _comparison_loss(x, w, cuts, rho, nu, scale)
+    confirmed = []
+    for i, cut in enumerate(cuts):
+        remaining = cuts[:i] + cuts[i+1:]
+        difference = _comparison_loss(x, w, remaining, rho, nu, scale, omit=cut) - baseline
+        if not np.isfinite(difference):
+            raise ValueError("the shock comparison is undefined")
+        if difference > 2:
+            confirmed.append(cut)
+    return tuple(confirmed)
 
 
 def level_breaks(full):
@@ -194,6 +351,9 @@ def level_breaks(full):
             rho, residual = _ar1(x)
             weights = _weights(residual, h)
             dates = _candidates(x, residual, h)
-            return _search(x, weights, dates, h, rho)
+            x = x - x.mean()
+            distribution = _distribution(x, weights, _capped_squares(residual).mean())
+            cuts = _search(x, weights, dates, h, rho, distribution)
+            return _confirm(x, weights, cuts, rho, *distribution[:2])
     except (FloatingPointError, np.linalg.LinAlgError) as exc:
         raise ValueError("the weighted AR(1) calculation is numerically undefined") from exc

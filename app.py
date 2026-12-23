@@ -150,11 +150,13 @@ def select_period(full):
     if state.splits:
         for row in state.periods.itertuples():
             ranges[f"{row.Start} to {row.End}"] = (row.Start, row.End)
+    options = [*ranges, "Custom dates"]
+    default = len(ranges) - 1  # Latest confirmed period, or full history if none.
     if page == "spread":
-        selected = st.selectbox("Analysis period", [*ranges, "Custom dates"],
+        selected = st.selectbox("Analysis period", options, index=default,
                                 key="analysis_period", persist_state="session")
     else:
-        selected = state.get("analysis_period", "Full history")
+        selected = state.get("analysis_period", options[default])
     if selected == "Custom dates":
         dates = state.get("dates", ())
         if page == "spread":
@@ -304,9 +306,10 @@ def show_changes(series):
 
 def show_full(full, periods, sample):
     st.subheader("Full history", help=(
-        "AR mBIC looks for shifts in the spread level. It allows the volatility of the shocks to change separately. "
-        "Each period must contain at least 15% of the observations, rounded to the nearest observation. "
-        "The dashed lines show estimated level changes. The horizontal lines show sample means. "
+        "The model compares a lasting change in the spread with a temporary shock. Dashed lines mark estimated "
+        "level changes. Horizontal lines show sample means. Each estimated period must cover at least 15% of "
+        "the observations, rounded to the nearest observation, so recent or gradual changes may go undetected. "
+        "The stationarity tests apply to the selected period. "
         "Choosing dates after inspecting this history makes subsequent tests exploratory. "
         "A pass permits model research. It cannot establish a stable future equilibrium or a profitable trade."
     ))

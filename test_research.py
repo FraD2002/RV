@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from scipy.stats import t
 from statsmodels.datasets import macrodata, sunspots
 from streamlit.testing.v1 import AppTest
 
@@ -61,6 +62,7 @@ def histories(app):
             app.run()
         elif view == "spread":
             click(app, "spread")
+            select(app, "Analysis period", "Full history")
         level, change = map(plotted, app.echarts_chart)
         views.extend((level, change))
         summaries = [text.value for text in app.text]
@@ -96,6 +98,7 @@ class DataChecks(unittest.TestCase):
                 pd.testing.assert_frame_equal(plotted(chart), expected)
                 np.testing.assert_array_equal(call.args[0], expected.value)
             self.assertEqual(app.selectbox(key="analysis_period").options, ["Full history", "Custom dates"])
+            self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
             self.assertNotIn("markLine", app.echarts_chart[0].spec["series"][0])
             self.assertIn("Level break analysis unavailable · fewer than 150 observations in the full history",
                           [c.value for c in app.main.caption])
@@ -253,61 +256,88 @@ class BreakChecks(unittest.TestCase):
         t = np.array([30, 31, 59, 60, 90])
         self.assertEqual(breaks._peaks(t, np.array([2., 2., 1., 1., 0.]), 30, 6), {30, 60})
         np.testing.assert_array_equal(breaks._weights(np.ones(199), 30), np.ones(199))
-        # Equality at h is admissible in both the first and the final segment.
-        x = macrodata.load_pandas().data.infl.to_numpy()
-        with patch.object(breaks, "_wrss", return_value=1000.) as fit:
-            breaks._search(x, np.ones(len(x)-1), [30, 59, 60, 173], 30, .5)
-            choices = [call.args[1] for call in fit.call_args_list]
-            self.assertIn((0, 2, 3), choices)
-            self.assertNotIn((0, 1), choices)
+        # Equality at h is admissible at both endpoints and between cuts.
+        choices = list(breaks._partitions(203, [29, 30, 59, 60, 173, 174], 30))
+        self.assertIn((30, 60, 173), choices)
+        self.assertNotIn((30, 59), choices)
+        self.assertNotIn((29,), choices)
+        self.assertNotIn((174,), choices)
 
-    def test_two_stage_search(self):
-        # Independent exhaustive variance search and direct weighted regressions on observed data.
+    def test_student_likelihood_and_level_search(self):
         x = macrodata.load_pandas().data.infl.to_numpy()
-        rho, e = breaks._ar1(x)
+        _, e = breaks._ar1(x)
         w = breaks._weights(e, 30)
         np.testing.assert_allclose(w, np.repeat([2.41119842, .671322424, 6.58167545, .51386058], [55, 73, 41, 33]))
         dates = breaks._candidates(x, e, 30)
         self.assertEqual(dates, [34, 37, 55, 56, 58, 64, 70, 71, 85, 90, 94, 105, 108, 110, 127, 128])
-        self.assertEqual(breaks.level_breaks(x), (58, 94))
+        nu, scale, pooled, loss = breaks._distribution(x, w, breaks._capped_squares(e).mean())
+        # Independent dense regressions, with the scale frozen after twelve updates.
+        self.assertEqual(nu, 30)
+        np.testing.assert_allclose([scale, pooled[0], loss], [5.44636394652, .637062262928, 212.389169326])
+        residual = breaks._residuals(x, (), pooled)
+        q = breaks._loss(w * residual**2 / scale, nu).sum()
+        reference = -2 * t.logpdf(residual, df=nu, scale=np.sqrt(scale / w)).sum()
+        self.assertAlmostEqual(breaks._deviance(q, len(w), nu, scale) - np.log(w).sum(), reference)
+        for levels in (x, 100*x, x + 500):
+            self.assertEqual(breaks.level_breaks(levels), (58, 94))
 
-        # Construct every transition explicitly, including the two changes of regime.
-        regime = np.eye(3)[np.searchsorted([58, 94], np.arange(len(x)), side="right")]
-        rho = .42011378349  # Common slope from the independent fit.
-        design = regime[1:] - rho * regime[:-1]
-        response = x[1:] - rho * x[:-1]
-        means = np.linalg.lstsq(design * np.sqrt(w[:, None]), response * np.sqrt(w), rcond=None)[0]
-        u = x - regime @ means
-        expected = w @ (u[1:] - rho*u[:-1])**2
-        compressed = breaks._design(x, w, dates)
-        indices = (dates.index(58), dates.index(94))
-        self.assertAlmostEqual(expected, 965.02972090232)
-        self.assertAlmostEqual(breaks._wrss(compressed, indices, rho), expected)
+    def test_level_indicators_and_profiled_pulse(self):
+        x = macrodata.load_pandas().data.infl.to_numpy()
+        rho0, e = breaks._ar1(x)
+        w = breaks._weights(e, 30)
+        for cuts, omit in [((58, 94), None), ((94,), 58)]:
+            fit = breaks._fit(x, w, cuts, rho0, omit=omit)
+            rho, means, rss = fit
+            residual = breaks._residuals(x, cuts, fit, omit)
+            z = np.eye(len(cuts)+1)[np.searchsorted(cuts, np.arange(len(x)), side="right")]
+            design = z[1:] - rho*z[:-1]
+            response = x[1:] - rho*x[:-1]
+            if omit:
+                design = np.column_stack((design, np.arange(1, len(x)) == omit))
+            beta = np.linalg.lstsq(design * np.sqrt(w[:, None]), response * np.sqrt(w), rcond=None)[0]
+            direct = response - design @ beta
+            np.testing.assert_allclose(means, beta[:len(means)])
+            np.testing.assert_allclose(residual, direct, atol=1e-10)
+            self.assertAlmostEqual(rss, w @ direct**2)
+            self.assertAlmostEqual(breaks._loss(w * residual**2 / 5.4, 30).sum(),
+                                   breaks._loss(w * direct**2 / 5.4, 30).sum())
+            if omit:
+                self.assertEqual(residual[57], 0)
+                self.assertAlmostEqual(residual[58], x[59] - means[0] - rho*(x[58] - means[0]))
+            else:
+                self.assertAlmostEqual(residual[57], x[58] - means[1] - rho*(x[57] - means[0]))
+
+    def test_strict_simultaneous_confirmation(self):
+        cuts = (40, 80, 120)
+        with patch.object(breaks, "_comparison_loss", side_effect=[10., 12., np.nextafter(12., 13.), 9.]) as fit:
+            self.assertEqual(breaks._confirm(None, None, cuts, .5, 6, 1.), (80,))
+            self.assertEqual([(c.args[2], c.kwargs.get("omit")) for c in fit.call_args_list],
+                             [(cuts, None), ((80, 120), 40), ((40, 120), 80), ((40, 80), 120)])
+        with patch.object(breaks, "_comparison_loss", side_effect=[10., np.nan]):
+            with self.assertRaises(ValueError):
+                breaks._confirm(None, None, cuts, .5, 6, 1.)
 
     def test_variance_changes_alone_do_not_split_levels(self):
         x = sunspots.load_pandas().data.SUNACTIVITY.iloc[-220:].to_numpy()
-        rho, e = breaks._ar1(x)
+        _, e = breaks._ar1(x)
         w = breaks._weights(e, 33)
         np.testing.assert_allclose(w, np.repeat([4.675001996, 1.298751954, .517736996], [41, 115, 63]))
-        dates = breaks._candidates(x, e, 33)
-        self.assertEqual(dates, [33, 39, 47, 55, 60, 81, 82, 85, 116, 128, 137, 147, 156, 157, 161, 167, 172])
-        self.assertAlmostEqual(breaks._wrss(breaks._design(x, w, dates), (dates.index(47),), rho), 111902.45209885)
-        self.assertEqual(breaks.level_breaks(x), ())
-        self.assertEqual(breaks._search(x, w, [], 33, rho), ())
+        with patch.object(breaks, "_comparison_loss") as compare:
+            self.assertEqual(breaks.level_breaks(x), ())
+            compare.assert_not_called()
 
     @unittest.skipUnless(TREASURY in data.local_files(), "Local Treasury CSV unavailable")
-    def test_treasury_break_dates(self):
+    def test_treasury_shock_replaces_only_proposed_cut(self):
         file = data.parse_csv(data.read_local(TREASURY), TREASURY)
         column = next(p for p, label in file.labels.items() if label == "DGS3MO")
         full, _ = data.clean(file, column, "%")
-        splits = breaks.level_breaks(full)
-        self.assertEqual(splits, (2179, 5044))
-        periods = diag.period_stats(full, splits)
-        self.assertEqual(periods.Observations.tolist(), [2179, 2865, 1458])
-        self.assertEqual(periods.Start.tolist()[1:], [date(2008, 9, 17), date(2020, 3, 4)])
-        self.assertEqual(periods.End.tolist()[:2], [date(2008, 9, 16), date(2020, 3, 3)])
-        np.testing.assert_allclose(periods.Mean, [3.143561267, .547420593, 2.894026063])
-        np.testing.assert_allclose(periods["Std. dev."], [1.74894658, .76389065, 2.28641106])
+        with patch.object(breaks, "_confirm", wraps=breaks._confirm) as confirm:
+            self.assertEqual(breaks.level_breaks(full), ())
+        x, w, cuts, rho, nu, scale = confirm.call_args.args
+        self.assertEqual((nu, cuts), (3, (2179,)))
+        baseline = breaks._comparison_loss(x, w, cuts, rho, nu, scale)
+        shock = breaks._comparison_loss(x, w, (), rho, nu, scale, omit=2179)
+        self.assertAlmostEqual(shock - baseline, .473944384, places=5)
 
     def test_unavailable_and_segment_boundaries(self):
         with self.assertRaisesRegex(ValueError, "fewer than 150"):
@@ -505,14 +535,13 @@ class DiagnosticChecks(unittest.TestCase):
                                    [.33206864307, .00206864307, .15949831928, .50517401093, .49482598907])
 
     def observed_dashboard(self, levels):
-        # Supply observed levels at the cleaning boundary. All screening and modelling runs normally.
+        # Supply observed levels at the cleaning boundary. Keep the actual stationarity tests.
         files = ["observations.csv"]
         self.enterContext(patch.object(data, "local_files", return_value=files))
         self.enterContext(patch.object(data, "read_local", return_value=SIX_QUOTES))
         self.enterContext(patch.object(data, "clean", return_value=(levels, "")))
         app = dashboard()
         open_files(app, files[0])
-        click(app, "spread")
         return app, files
 
     def test_variance_changes_leave_menu_unchanged(self):
@@ -520,11 +549,28 @@ class DiagnosticChecks(unittest.TestCase):
         levels = observations.SUNACTIVITY.copy()
         levels.index = pd.to_datetime(observations.YEAR.astype(int).astype(str) + "-12-31")
         levels.attrs.update(unit="count", frequency="Annual")
-        app, _ = self.observed_dashboard(levels)
+        detect = self.enterContext(patch.object(breaks, "level_breaks", return_value=()))
+        app, files = self.observed_dashboard(levels)
+        click(app, "spread")
         self.assertIn("No level break selected", [c.value for c in app.main.caption])
         self.assertEqual(app.selectbox(key="analysis_period").options, ["Full history", "Custom dates"])
+        self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
         self.assertEqual(len(app.echarts_chart[0].spec["series"][0]["markLine"]["data"]), 1)
         self.assertEqual(len(app.dataframe), 2)
+
+        # A fresh source defaults to its latest period and stays there even when the tests fail.
+        select(app, "Analysis period", "Custom dates")
+        files.append("other.csv")
+        click(app, "sources")
+        detect.return_value = (110,)
+        open_files(app, files[1])
+        self.assertEqual(app.session_state["bounds"], (110, 220))
+        self.assertEqual(len(app.session_state["tests"]), 1)
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+        click(app, "spread")
+        self.assertEqual(app.selectbox(key="analysis_period").value, "1899-12-31 to 2008-12-31")
+        self.assertTrue(any("insufficient evidence" in t.value for t in app.text))
+        self.assertEqual(detect.call_count, 2)
 
     def test_periods_and_gate(self):
         observations = macrodata.load_pandas().data
@@ -532,13 +578,16 @@ class DiagnosticChecks(unittest.TestCase):
         dates = observations[["year"]].assign(month=3 * observations.quarter, day=1)
         levels.index = pd.to_datetime(dates) + pd.offsets.MonthEnd()
         levels.attrs.update(unit="%", frequency="Quarterly")
-        detect = self.enterContext(patch.object(breaks, "level_breaks", wraps=breaks.level_breaks))
-        tests = self.enterContext(patch.object(diag, "stationarity", wraps=diag.stationarity))
+        detect = self.enterContext(patch.object(breaks, "level_breaks", return_value=(58, 94)))
         app, files = self.observed_dashboard(levels)
+        self.assertIn("1982-09-30 to 2009-09-30", app.sidebar.caption[0].value)
+        self.assertFalse(app.button(key="diagnostics").disabled)
+        click(app, "spread")
         periods = app.selectbox(key="analysis_period")
-        self.assertEqual(periods.value, "Full history")
+        self.assertEqual(periods.value, "1982-09-30 to 2009-09-30")
         self.assertEqual(periods.options, ["Full history", "1959-03-31 to 1973-06-30",
                                           "1973-09-30 to 1982-06-30", "1982-09-30 to 2009-09-30", "Custom dates"])
+        periods.select("Full history").run()
         self.assertEqual(app.dataframe[1].value["Decision at 5%"].tolist(), ["Reject H0", "Do not reject H0"])
         self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
         self.assertTrue(any("one estimated segment" in t.value for t in app.text))
@@ -554,7 +603,7 @@ class DiagnosticChecks(unittest.TestCase):
         means = [[p["coord"] for p in m] for m in marks if isinstance(m, list)]
         np.testing.assert_allclose(means, [[[dates.iloc[a], g.mean()], [dates.iloc[b], g.mean()]]
                                            for a, b, g in zip([0, 58, 94], [57, 93, 202], groups)])
-        periods.select(periods.options[2]).run()
+        select(app, "Analysis period", periods.options[2])
         self.assertIn("PASS · Continue to Diagnostics", [t.value for t in app.text])
         self.assertFalse(any(b.disabled for b in app.sidebar.button))
         self.assertNotIn("fit", app.session_state)
@@ -572,6 +621,7 @@ class DiagnosticChecks(unittest.TestCase):
         self.assertAlmostEqual(app.number_input(key="passage_target").value, 9.50033186349)
         app.number_input(key="passage_stop").set_value(0.).run()
         click(app, "spread")
+        self.assertEqual(app.selectbox(key="analysis_period").value, periods.options[2])
         app.session_state["simulation"] = app.session_state["passage_result"] = {}
         select(app, "Analysis period", periods.options[1])
         self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
@@ -584,8 +634,11 @@ class DiagnosticChecks(unittest.TestCase):
         pd.testing.assert_frame_equal(app.dataframe[0].value, table)
         pd.testing.assert_series_equal(observed(app.echarts_chart[1]), groups[0].diff().iloc[1:])
         # A different calendar range retaining exactly the same observations reuses the tests.
+        cached = app.session_state["tests"].copy()
         custom_dates(app, (date(1959, 3, 31), date(1973, 7, 1)))
-        self.assertEqual([len(c.args[0]) for c in tests.call_args_list], [203, 202, 36, 35, 58, 57])
+        self.assertEqual(len(app.session_state["tests"]), 8)
+        for key, result in cached.items():
+            self.assertIs(app.session_state["tests"][key], result)
         app.date_input[0].set_value((date(1973, 6, 30), date(1982, 6, 30))).run()
         self.assertTrue(any("one estimated segment" in t.value for t in app.text))
         self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
@@ -652,7 +705,8 @@ class DiagnosticChecks(unittest.TestCase):
         open_files(app, "T10Y2Y.csv")
         select(app, "Unit X", "bp")
         click(app, "spread")
-        self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
+        periods = app.selectbox(key="analysis_period")
+        self.assertEqual(periods.value, periods.options[-2])
         supplied = observed(app.echarts_chart[0]).loc[span]
         self.assertEqual((supplied.iloc[-1], pair.iloc[-1]), (71, 71))
         np.testing.assert_array_equal(pair.index, supplied.index)
