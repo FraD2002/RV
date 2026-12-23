@@ -3,6 +3,8 @@
 import math
 
 import numpy as np
+from scipy.integrate import trapezoid
+from scipy.stats import gaussian_kde
 
 
 PARAMETERS = ("mu", "k", "sigma", "half_life")
@@ -65,6 +67,13 @@ def moments(fit, x):
     return (1 - fit["b"]) * (fit["mu"] - x), np.full_like(x, np.sqrt(fit["v"]))
 
 
+def _transition(fit, dt):
+    """Fraction of the gap closed, innovation SD and limiting variance in observation time."""
+    k = fit["k"]
+    stationary = fit["v"] / -np.expm1(-2 * k)
+    return -np.expm1(-k * dt), np.sqrt(stationary * -np.expm1(-2 * k * dt)), stationary
+
+
 def conditional_distributions(fit, x, steps, periods=None):
     """Return OU forecasts and stationary variance. Supply observations per year for convergence Sharpe ratios."""
     mu, k, v = fit["mu"], fit["k"], fit["v"]
@@ -77,10 +86,9 @@ def conditional_distributions(fit, x, steps, periods=None):
         raise ValueError("The OU speed and innovation variance must be finite and positive.")
 
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        change = (mu - x) * -np.expm1(-k * n)
+        pull, sd, stationary_variance = _transition(fit, n)
+        change = (mu - x) * pull
         mean = x + change
-        stationary_variance = v / -np.expm1(-2 * k)
-        sd = np.sqrt(stationary_variance * -np.expm1(-2 * k * n))
         z = change / sd
     if not np.isfinite(stationary_variance) or not np.isfinite([mean, change, sd, z]).all() or np.any(sd <= 0):
         raise ValueError("The OU distribution requires finite moments and a positive standard deviation.")
@@ -139,3 +147,101 @@ def precision(series, fit, simulations=10_000, seed=42):
         quantiles = np.quantile(refits, [0.025, 0.975], axis=0)
         summary = np.column_stack((se, quantiles.T))
     return dict(refits=refits, attempted=simulations, seed=seed, summary=summary)
+
+
+def passage_step(fit, periods):
+    """Maximum interval for monitoring crossings, in observation steps."""
+    return min(periods / 1008, .05 / fit["k"])
+
+
+def first_passage_times(fit, current, barriers, horizon, periods, simulations=10_000, seed=42,
+                        *, reports=(), max_step=None):
+    """Simulate marginal first hits in observation intervals. Infinite times are right-censored."""
+    mu, k, v = fit["mu"], fit["k"], fit["v"]
+    levels = dict.fromkeys(barriers)
+    if not levels or not np.isfinite([current, mu, *levels]).all():
+        raise ValueError("Provide finite starting and barrier levels.")
+    if not np.isfinite([k, v, horizon, periods]).all() or min(k, v, horizon, periods, simulations) <= 0:
+        raise ValueError("OU speed, innovation variance, horizon, frequency and path count must be positive.")
+
+    times = {b: np.full(simulations, 0. if b == current else np.inf) for b in levels}
+    sides = [[b for b in levels if b < current], [b for b in levels if b > current]]
+    sides = [group for group in sides if group]
+    if not sides:
+        return times
+
+    rng = np.random.default_rng(seed)
+    active = np.arange(simulations)
+    y = np.full(simulations, current, dtype=float)
+    limit = passage_step(fit, periods)
+    if max_step is not None:
+        if not np.isfinite(max_step) or max_step <= 0:
+            raise ValueError("The simulation step must be finite and positive.")
+        limit = min(limit, max_step)
+
+    start = 0.
+    for end in sorted({t for t in reports if 0 < t < horizon} | {horizon}):
+        count = math.ceil((end - start) / limit)
+        dt = (end - start) / count
+        pull, sd, _ = _transition(fit, dt)
+        scale = sd**2 / (2 * np.exp(-k * dt))
+        if not np.isfinite(scale) or scale <= 0:
+            raise ValueError("The transition variance is outside numerical precision.")
+        for i in range(1, count + 1):
+            t = end if i == count else start + i * dt
+            following = y + pull * (mu - y) + sd * rng.standard_normal(y.size)
+            waiting = np.zeros(y.size, dtype=bool)
+            for group in sides:
+                # Log form of the bridge test. Share a uniform across nested barriers.
+                threshold = -scale * np.log1p(-rng.random(y.size))
+                for b in group:
+                    pending = np.isinf(times[b][active])
+                    # An endpoint crossing gives a nonpositive product and always counts.
+                    with np.errstate(over="ignore"):
+                        crossed = (y - b) * (following - b) <= threshold
+                    times[b][active[pending & crossed]] = t
+                    waiting |= pending & ~crossed
+            active, y = active[waiting], following[waiting]
+            if not active.size:
+                return times
+        start = end
+    return times
+
+
+def _passage_density(hits, horizon, fraction):
+    """Reflect the Gaussian KDE at the boundaries and retain only the observed probability mass."""
+    if len(hits) < 20 or np.unique(hits).size < 3:
+        return None, None
+    try:
+        kernel = gaussian_kde(hits)
+    except np.linalg.LinAlgError:
+        return None, None
+    # Resolve the observed support even when it occupies a small part of the horizon.
+    margin = 8 * math.sqrt(kernel.covariance[0, 0])
+    interior = np.linspace(max(0., hits[0] - margin), min(horizon, hits[-1] + margin), 513)
+    grid = np.unique(np.r_[0., interior, horizon])
+    density = kernel(grid) + kernel(-grid) + kernel(2 * horizon - grid)
+    area = trapezoid(density, grid)
+    if not np.isfinite(area) or area <= 0:
+        return None, None
+    density *= fraction / area
+    peak = density.argmax()
+    mode = grid[peak] if 0 < peak < len(grid) - 1 else None
+    return (grid, density), mode
+
+
+def passage_statistics(times, horizon, reports):
+    """Use all paths for the empirical CDF, inverse CDF and mean capped at the horizon."""
+    times = np.asarray(times, dtype=float)
+    hits = np.sort(times[np.isfinite(times)])
+    fraction = len(hits) / len(times)
+    grid = np.unique(np.r_[0., hits, horizon])
+    cdf = np.searchsorted(hits, grid, side="right") / len(times)
+    reports = np.asarray(reports, dtype=float)
+    probabilities = np.searchsorted(hits, reports, side="right") / len(times)
+    probabilities[reports > horizon] = np.nan
+    quantiles = np.quantile(times, [.15, .50, .85], method="inverted_cdf")
+    density, mode = _passage_density(hits, horizon, fraction)
+    sd = times.std(ddof=1) if fraction == 1 and len(times) > 1 else None
+    return dict(times=times, cdf=(grid, cdf), probabilities=probabilities, fraction=fraction,
+                mean=np.minimum(times, horizon).mean(), sd=sd, quantiles=quantiles, density=density, mode=mode)

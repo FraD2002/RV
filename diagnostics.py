@@ -325,3 +325,44 @@ def densities(curves, current, unit):
                   color=["#2563eb", "#008497", "#289348", "#97750a", "#c95617",
                          "#c03250", "#a33499", "#663bbd", "#263440"])
     return figure
+
+
+def passage_chart(results, horizon, unit, cumulative=False):
+    """Plot marginal hitting times, keeping censored paths in the histogram denominator."""
+    axis = dict(type="value", name=f"First passage time ({unit})", nameLocation="middle", nameGap=34,
+                min=0, max=horizon, axisLabel=dict(hideOverlap=True))
+    figure = _axes(axis, "Cumulative probability (%)" if cumulative else "Probability density")
+    figure["grid"]["top"] = 48
+    figure["yAxis"]["min"] = 0
+    datasets, series = [], []
+    if cumulative:
+        figure["yAxis"]["max"] = 100
+    else:
+        # A jump at entry is a point mass. Only positive first passage times belong in a histogram.
+        observed = [(name, r) for name, r in results.items() if r["cdf"][1][-1] > r["cdf"][1][0]]
+        if len(observed) == 1:
+            name, result = observed[0]
+            times = result["times"]
+            hits = times[np.isfinite(times) & (times > 0)]
+            counts, edges = np.histogram(hits, bins=ceil(2 * np.cbrt(len(hits))), range=(0, horizon))
+            density = counts / (len(times) * np.diff(edges))
+            samples = pd.DataFrame(dict(time=(edges[:-1] + edges[1:]) / 2, density=density))
+            datasets.append(dict(source=samples))
+            label = "Histogram" if result["density"] is not None else f"{name} histogram"
+            series.append(dict(type="bar", name=label, datasetIndex=0, barWidth="100%", itemStyle=dict(color="#b6c8d8")))
+
+    styles = [("#2563eb", "solid"), ("#008497", "dashed"), ("#c95617", "dotted")]
+    for (name, result), (color, style) in zip(results.items(), styles):
+        curve = result["cdf" if cumulative else "density"]
+        if curve is None:
+            continue
+        x, y = curve
+        samples = pd.DataFrame(dict(time=x, probability=100 * y) if cumulative else dict(time=x, density=y))
+        series.append(dict(type="line", name=name, datasetIndex=len(datasets), step="end" if cumulative else False,
+                           showSymbol=False, symbol="none", itemStyle=dict(color=color),
+                           lineStyle=dict(width=1.7, type=style)))
+        datasets.append(dict(source=samples))
+    if not series:
+        return None
+    figure.update(dataset=datasets, series=series, legend=dict(type="scroll", top=0, pageButtonPosition="start"))
+    return figure

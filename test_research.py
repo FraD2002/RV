@@ -1,3 +1,4 @@
+import math
 import unittest
 from datetime import date
 from pathlib import Path
@@ -356,7 +357,7 @@ class DiagnosticChecks(unittest.TestCase):
     @unittest.skipUnless({TREASURY, "DGS10.csv", "T10Y2Y.csv"} <= set(data.local_files()), "Local CSVs unavailable")
     def test_treasury_workflow(self):
         app = dashboard()
-        self.assertEqual(len(app.sidebar.button), 7)
+        self.assertEqual(len(app.sidebar.button), 8)
         self.assertEqual(app.title[0].value, "Sources & Dates")
         open_files(app, TREASURY)
         self.assertEqual(len(app.selectbox[-1].options), 8)
@@ -511,6 +512,91 @@ class ModelChecks(unittest.TestCase):
         for v in (0, np.inf, 1e308):
             with self.assertRaises(ValueError):
                 models.conditional_distributions(dict(fit, v=v), 1, 1)
+
+    def test_passage_transition_moments(self):
+        fit = models.fit_ou([1, 2, 4, 3, 2, 1])
+        rng = np.random.default_rng(42)
+        for dt in (.01, .25, 1):
+            pull, sd, _ = models._transition(fit, dt)
+            draws = 1 + pull * (fit["mu"] - 1) + sd * rng.standard_normal(50_000)
+            reference, _ = models.conditional_distributions(fit, 1, dt)
+            self.assertAlmostEqual(draws.mean(), reference["mean"][0], delta=5 * sd / np.sqrt(len(draws)))
+            self.assertAlmostEqual(draws.std(), reference["sd"][0], delta=5 * sd / np.sqrt(2 * len(draws)))
+
+    def test_nested_and_opposite_barriers(self):
+        fit = dict(mu=-1., k=.05, v=.5)
+        barriers = [-1., -1.5, -2., -.5, 0., -1.5, 1e6]
+        times = models.first_passage_times(fit, -1., barriers, 8, 252, 3000)
+        self.assertEqual(len(times), len(set(barriers)))
+        np.testing.assert_array_equal(times[-1], 0)
+        self.assertTrue(np.isinf(times[1e6]).all())
+        self.assertTrue(np.all(times[-1.5] <= times[-2]))
+        self.assertTrue(np.all(times[-.5] <= times[0]))
+        both = np.isfinite(times[-2]) & np.isfinite(times[0])
+        self.assertTrue(np.any(both & (times[-2] < times[0])))
+        self.assertTrue(np.any(both & (times[0] < times[-2])))
+        again = models.first_passage_times(fit, -1., barriers, 8, 252, 3000)
+        np.testing.assert_array_equal(again[-2], times[-2])
+
+    def test_passage_mean_barrier_and_grid_convergence(self):
+        # The book uses calendar days. Include each comparison time as a grid endpoint.
+        year, mu, x, paths = 365, 1.046, 12.35, 20_000
+        k, sigma = 16.5 / year, 28.25 / np.sqrt(year)
+        fit = dict(mu=mu, k=k, v=sigma**2 * -np.expm1(-2*k) / (2*k))
+        t = np.array([5, 10, 15, 20, 40], dtype=float)
+        levels = [7., mu, 16.35]
+        coarse = models.first_passage_times(fit, x, levels, t[-1], year, paths, reports=t)
+        fine = models.first_passage_times(fit, x, levels, t[-1], year, paths, reports=t,
+                                          seed=43, max_step=year / 2016)
+        variance = sigma**2 * -np.expm1(-2*k*t) / (2*k)
+        exact = np.array([math.erfc(z) for z in abs(x - mu) * np.exp(-k*t) / np.sqrt(2 * variance)])
+        for barrier in levels:
+            p, q = [(run[barrier][:, None] <= t).mean(axis=0) for run in (coarse, fine)]
+            # Five binomial standard errors, pooling independent samples for the grid comparison.
+            pooled = (p + q) / 2
+            self.assertTrue(np.all(abs(p - q) <= 5 * np.sqrt(2 * pooled * (1 - pooled) / paths)))
+            if barrier == mu:
+                for estimate in (p, q):
+                    self.assertTrue(np.all(abs(estimate - exact) <= 5 * np.sqrt(exact * (1 - exact) / paths)))
+
+    def test_censored_passage_statistics(self):
+        reports = [.5, 1, 2, 3, 4]
+        r = models.passage_statistics([1, 1, 2, np.inf, np.inf], 3, reports)
+        np.testing.assert_allclose(r["probabilities"], [0, .4, .6, .6, np.nan])
+        np.testing.assert_array_equal(r["quantiles"], [1, 2, np.inf])
+        self.assertEqual(r["mean"], 2)
+        self.assertIsNone(r["sd"])
+        self.assertIsNone(r["mode"])
+        self.assertIsNone(r["density"])
+        for t, fraction in ((0., 1.), (np.inf, 0.)):
+            edge = models.passage_statistics(np.full(30, t), 3, reports)
+            self.assertEqual(edge["fraction"], fraction)
+            np.testing.assert_array_equal(edge["quantiles"], t)
+            self.assertIsNone(edge["density"])
+        complete = models.passage_statistics([1, 2, 3], 3, reports)
+        self.assertEqual(complete["mean"], 2)
+        self.assertEqual(complete["sd"], 1)
+        at_limit = models.passage_statistics(np.r_[1, 2, np.full(48, 3), np.inf], 3, reports)
+        self.assertIsNotNone(at_limit["density"])
+        self.assertIsNone(at_limit["mode"])
+
+    def test_passage_density_and_empirical_cdf(self):
+        times = np.r_[np.linspace(.1, 4, 80), np.full(20, np.inf)]
+        r = models.passage_statistics(times, 5, [1, 3, 5])
+        x, y = r["density"]
+        self.assertTrue(np.all((x >= 0) & (x <= 5) & (y >= 0)))
+        self.assertAlmostEqual(np.sum(np.diff(x) * (y[1:] + y[:-1]) / 2), .8)
+        chart = diag.passage_chart({"Target": r}, 5, "months")
+        self.assertEqual([s["type"] for s in chart["series"]], ["bar", "line"])
+        bars = chart["dataset"][0]["source"]
+        self.assertAlmostEqual(bars.density.sum() * 5 / len(bars), .8)
+        cdf = diag.passage_chart({"Target": r}, 5, "months", cumulative=True)
+        self.assertEqual(cdf["series"][0]["step"], "end")
+        points = cdf["dataset"][0]["source"]
+        self.assertTrue(points.probability.is_monotonic_increasing)
+        self.assertTrue(points.probability.between(0, 100).all())
+        self.assertEqual(points.probability.iloc[-1], 100 * r["fraction"])
+        self.assertEqual(r["probabilities"][-1], r["fraction"])
 
     def test_reject_invalid_ou(self):
         for levels, reason in [
@@ -667,6 +753,68 @@ class WorkflowChecks(unittest.TestCase):
         click(app, "distributions")
         self.assertTrue(app.info)
         self.assertFalse(app.echarts_chart or app.dataframe)
+
+    def test_passage_workflow(self):
+        app = self.app
+        click(app, "passage")
+        self.assertEqual(app.info[0].value, "Estimate OU on page 05 first.")
+        click(app, "sources")
+        select(app, "Data frequency", "Monthly")
+        click(app, "estimation")
+        click(app, "estimate")
+        fit = app.session_state["fit"]
+        with (patch.object(models, "first_passage_times", wraps=models.first_passage_times) as simulate,
+              patch.object(models, "fit_ou") as refit):
+            click(app, "passage")
+            self.assertEqual(app.sidebar.button[-1].label, "08 First Passage Times")
+            self.assertEqual([box.value for box in app.number_input], [(1 + fit["mu"]) / 2, None, 10000, 1.])
+            app.number_input(key="passage_count").set_value(300).run()
+            simulate.assert_not_called()
+            click(app, "run_passage")
+            self.assertEqual(app.segmented_control[0].value, "Density")
+            self.assertEqual(len(app.echarts_chart), 1)
+            summary, probabilities = [table.value for table in app.dataframe]
+            self.assertEqual(summary.Level.tolist(), ["Target", "Long-run mean"])
+            self.assertEqual(probabilities.columns.tolist(), ["Horizon", "Target", "Long-run mean"])
+            self.assertEqual(len(probabilities), 8)
+            app.segmented_control[0].set_value("Cumulative probability").run()
+            self.assertEqual(app.echarts_chart[0].spec["yAxis"]["max"], 100)
+            click(app, "distributions")
+            forecasts = app.dataframe[0].value
+            click(app, "precision")
+            app.number_input[0].set_value(20).run()
+            click(app, "run")
+            precision = app.session_state["simulation"]
+            click(app, "passage")
+            simulate.assert_called_once()
+            pd.testing.assert_frame_equal(app.dataframe[1].value, probabilities)
+            for key, value in [("passage_target", fit["mu"]), ("passage_stop", -1e6),
+                               ("passage_count", 200), ("passage_years", .5)]:
+                app.number_input(key=key).set_value(value).run()
+                self.assertFalse(app.echarts_chart or app.dataframe)
+                click(app, "run_passage")
+            self.assertEqual(len(app.echarts_chart[0].spec["series"]), 2)
+            summary, probabilities = [table.value for table in app.dataframe]
+            self.assertIn("restricted", summary.Mean.iloc[-1])
+            self.assertEqual(summary.Median.iloc[-1], "> 6 months")
+            self.assertTrue(probabilities["Stop loss"].iloc[:6].eq(0).all())
+            self.assertTrue(probabilities["Stop loss"].iloc[6:].isna().all())
+            app.number_input(key="passage_years").set_value(2.).run()
+            click(app, "run_passage")
+            self.assertEqual(app.dataframe[1].value.Horizon.iloc[-1], "2Y")
+            self.assertIs(app.session_state["simulation"], precision)
+            click(app, "distributions")
+            pd.testing.assert_frame_equal(app.dataframe[0].value, forecasts)
+            refit.assert_not_called()
+        click(app, "estimation")
+        click(app, "estimate")
+        click(app, "passage")
+        self.assertFalse(app.dataframe or app.echarts_chart)
+        self.assertIsNone(app.number_input(key="passage_stop").value)
+        click(app, "run_passage")
+        click(app, "sources")
+        select(app, "Data frequency", "Weekly")
+        self.assertNotIn("passage_result", app.session_state)
 
     def test_fit_precision_and_navigation(self):
         app = self.app

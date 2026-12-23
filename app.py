@@ -1,4 +1,4 @@
-"""Chapter 2 · From local observations to conditional distributions."""
+"""Chapter 2 · From local observations to first passage times."""
 
 import math
 
@@ -18,6 +18,7 @@ PAGES = {
     "estimation": "Model Specification & Estimation",
     "precision": "Precision of the Estimates",
     "distributions": "Conditional Distributions",
+    "passage": "First Passage Times",
 }
 FIT_REQUIRED = "Estimate OU on page 05 first."
 VIEWS = ("Observed and fitted changes", "Drift and diffusion")
@@ -163,9 +164,8 @@ def load_series():
 
 
 def clear_results():
-    state.pop("fit", None)
-    state.pop("simulation", None)
-    state.pop("view", None)
+    for key in ("fit", "simulation", "view", "passage_result", "passage_target", "passage_stop", "passage_view"):
+        state.pop(key, None)
 
 
 def select_frequency(series):
@@ -190,7 +190,7 @@ def stop():
     clear_results()
     state.pop("inputs", None)
     sidebar(None)
-    if page == "distributions":
+    if page in ("distributions", "passage"):
         source_panel.info(FIT_REQUIRED)
     st.stop()
 
@@ -468,6 +468,116 @@ def show_distributions(series):
                "Carry, financing and transaction costs are excluded.")
 
 
+def show_passage(series):
+    unit, clock = series.attrs["unit"], observation_unit(series)
+    frequency = series.attrs["frequency"]
+    periods = data.FREQUENCIES[frequency]
+    x, mu = series.iloc[-1], state.fit["mu"]
+    suffix = "%" if unit == "%" else f" {unit}"
+    st.text(f"Current level {x:.7g}{suffix} · Long-run mean {mu:.7g}{suffix} · "
+            f"Half-life {state.fit['half_life']:.5g} {clock}")
+
+    settings: dict = dict(persist_state="session", on_change=state.pop, args=("passage_result", None))
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        target = st.number_input(f"Target level ({unit})", value=float(x + .5 * (mu - x)), format="%.12g",
+                                 key="passage_target", **settings)
+        stop_loss = st.number_input(f"Stop loss (optional) · {unit}", value=None, format="%.12g",
+                                    key="passage_stop", **settings)
+        run = st.button("Run Monte Carlo", key="run_passage", type="primary")
+    with st.expander("Simulation settings"):
+        with st.container(horizontal=True):
+            count = st.number_input("Number of simulations", min_value=1, value=10_000,
+                                    key="passage_count", **settings)
+            years = st.number_input("Maximum horizon (model years)", min_value=0., value=1., step=.25,
+                                    format="%.8g", key="passage_years", **settings)
+    if not math.isfinite(years) or years <= 0:
+        st.info("Choose a positive simulation horizon.")
+        return
+    levels = {"Target": target, "Long-run mean": mu}
+    if stop_loss is not None:
+        levels["Stop loss"] = stop_loss
+        if (x > mu and stop_loss <= x) or (x < mu and stop_loss >= x):
+            side = "above" if x > mu else "below"
+            st.caption(f"An adverse stop would be {side} the current level. The entered level is still analyzed separately.")
+
+    horizon = periods * years
+    reports = horizons(frequency)
+    if years > 1:
+        reports[f"{years:.12g}Y"] = horizon
+    if run:
+        state.pop("passage_result", None)
+        with st.spinner("Simulating first passage times…"):
+            try:
+                steps = list(reports.values())
+                times = models.first_passage_times(state.fit, x, levels.values(), horizon, periods, count, reports=steps)
+                state.passage_result = {b: models.passage_statistics(t, horizon, steps) for b, t in times.items()}
+            except ValueError as exc:
+                st.warning(str(exc))
+    if "passage_result" not in state:
+        return
+
+    results = state.passage_result
+    names = {b: " / ".join(name for name, value in levels.items() if value == b) for b in results}
+    curves = {names[b]: stats for b, stats in results.items()}
+    view = st.segmented_control("First passage distribution", ["Density", "Cumulative probability"],
+                                default="Density", required=True, key="passage_view", persist_state="session",
+                                label_visibility="collapsed")
+    cumulative = view == "Cumulative probability"
+    figure = diagnostics.passage_chart(curves, horizon, clock, cumulative)
+    if figure is not None:
+        st.echarts_chart(figure, height=365, theme=None,
+                         alt=f"{view} of first passage times in {clock} for the selected levels")
+    if not cumulative:
+        if x in results:
+            st.caption(f"{names[x]} is reached at entry. All probability mass is at time zero.")
+        missing = [names[b] for b, r in results.items() if b != x and r["density"] is None]
+        if missing:
+            st.caption(f"{', '.join(missing)} · Too few hits or distinct hitting times to estimate a smooth density.")
+
+    cap = f"{horizon:.8g} {clock.removesuffix('s') if horizon == 1 else clock}"
+    st.subheader(f"Summary statistics · {clock}", help=(
+        "Simulated crossings include a short-interval bridge approximation. Hits are recorded at interval ends, "
+        f"at most {models.passage_step(state.fit, periods):.5g} {clock} apart. "
+        "The central 70% prediction interval runs from the 15th to the 85th percentile."
+    ))
+
+    def quantile(t):
+        return f"{t:.5g}" if math.isfinite(t) else f"> {cap}"
+
+    rows = []
+    for b, r in results.items():
+        low, median, high = map(quantile, r["quantiles"])
+        mean = f"{r['mean']:.5g}" + (" (restricted)" if r["fraction"] < 1 else "")
+        interval = f"Both > {cap}" if not math.isfinite(r["quantiles"][0]) else f"{low} to {high}"
+        rows.append((names[b], b, mean, median, r["mode"], r["sd"], interval, r["fraction"]))
+    table = pd.DataFrame(rows, columns=["Level", "Value", "Mean", "Median", "Mode", "Std. dev.",
+                                        "Central 70% interval", "Hit by H"])
+    number = st.column_config.NumberColumn
+    columns = {
+        "Value": number(f"Value ({unit})", format="%.7g"),
+        "Mode": number(format="%.4g", help="Approximate interior peak of the smoothed density. "
+                                           "Smoothing requires at least 20 hits at three or more distinct times."),
+        "Std. dev.": number(format="%.4g"),
+        "Hit by H": number(f"Hit by {cap}", format="percent"),
+    }
+    st.dataframe(table, hide_index=True, column_config=columns, placeholder="—",
+                 alt="First passage times and probability of reaching each distinct level")
+    if any(r["fraction"] < 1 for r in results.values()):
+        st.caption(f"Restricted means cap waiting times at {cap}. For these levels, the unrestricted mean and "
+                   "standard deviation are unavailable. Extend the horizon to observe more hits.")
+
+    st.subheader("Hitting probabilities by horizon")
+    probabilities = pd.DataFrame({name: results[b]["probabilities"] for name, b in levels.items()})
+    probabilities.insert(0, "Horizon", list(reports))
+    columns = {name: number(f"{name} ({b:.7g}{suffix})", format="percent") for name, b in levels.items()}
+    st.dataframe(probabilities, hide_index=True, column_config=columns, placeholder="—",
+                 alt="Cumulative probabilities of reaching each level by horizon")
+    note = "Probability of reaching each level at least once within the stated horizon."
+    if stop_loss is not None:
+        note += " Each level is considered separately, even after another level is reached."
+    st.caption(note)
+
+
 st.set_page_config(page_title="Chapter 2 · Mean Reversion", layout="wide")
 page = state.setdefault("page", "sources")
 on_sources = page == "sources"
@@ -477,7 +587,7 @@ with st.container(width=1050):
         if on_sources:
             st.button("Refresh files", icon=":material/refresh:")
     inputs = []  # Ordered file digests, columns, units, parsing choices and date bounds.
-    source_panel = st.empty()  # Page 07 replaces source notices with a single prompt when the fit is missing.
+    source_panel = st.empty()  # Use a single prompt on pages that require a fit.
     with source_panel.container():
         try:
             series, active = load_series()
@@ -497,7 +607,7 @@ with st.container(width=1050):
 
     if page == "individual":
         show_individual(series)
-    elif page == "distributions" and "fit" not in state:
+    elif page in ("distributions", "passage") and "fit" not in state:
         source_panel.info(FIT_REQUIRED)
     elif active is None:
         st.stop()
@@ -511,3 +621,5 @@ with st.container(width=1050):
         show_precision(active)
     elif page == "distributions":
         show_distributions(active)
+    elif page == "passage":
+        show_passage(active)
