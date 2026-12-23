@@ -1,4 +1,6 @@
-"""Exact Ornstein–Uhlenbeck estimation and precision in observation time."""
+"""Exact Ornstein–Uhlenbeck estimation and distributions in observation time."""
+
+import math
 
 import numpy as np
 
@@ -61,6 +63,33 @@ def moments(fit, x):
     """Conditional mean and standard deviation of the next change at each level."""
     x = np.asarray(x, dtype=float)
     return (1 - fit["b"]) * (fit["mu"] - x), np.full_like(x, np.sqrt(fit["v"]))
+
+
+def conditional_distributions(fit, x, steps):
+    """Return conditional moments and direction probabilities by horizon, plus stationary variance."""
+    mu, k, v = fit["mu"], fit["k"], fit["v"]
+    n = np.array(steps, dtype=float, ndmin=1)
+    if n.ndim != 1 or not n.size or not np.isfinite(n).all() or np.any(n <= 0):
+        raise ValueError("Horizons must be finite and positive.")
+    if not np.isfinite([x, mu]).all():
+        raise ValueError("The current level and long-run mean must be finite.")
+    if not np.isfinite([k, v]).all() or k <= 0 or v <= 0:
+        raise ValueError("The OU speed and innovation variance must be finite and positive.")
+
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        change = (mu - x) * -np.expm1(-k * n)
+        mean = x + change
+        stationary_variance = v / -np.expm1(-2 * k)
+        sd = np.sqrt(stationary_variance * -np.expm1(-2 * k * n))
+        z = change / sd
+    if not np.isfinite(stationary_variance) or not np.isfinite([mean, change, sd, z]).all() or np.any(sd <= 0):
+        raise ValueError("The OU distribution requires finite moments and a positive standard deviation.")
+
+    # Evaluate each tail directly to preserve small probabilities.
+    def cdf(values):
+        return np.array([0.5 * math.erfc(-value / math.sqrt(2)) for value in values])
+
+    return dict(mean=mean, change=change, sd=sd, increase=cdf(z), decrease=cdf(-z)), stationary_variance
 
 
 def annualize(values, periods):

@@ -289,10 +289,20 @@ class DiagnosticChecks(unittest.TestCase):
         self.assertLess(y_axis["min"], table.Estimate["sigma"])
         self.assertGreater(y_axis["max"], table.Estimate["sigma"])
 
+        click(app, "distributions")
+        self.assertIn("2024-12-31", app.text[0].value)
+        self.assertIn("percentage points", app.dataframe[0].proto.columns)
+        self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": .33}])
+        rows = app.dataframe[0].value
+        n = np.array([5, 10, 21, 42, 63, 126, 189, 252])
+        np.testing.assert_allclose(rows["Expected change"], (fit["mu"] - .33) * (1 - fit["b"]**n))
+        np.testing.assert_allclose(rows.iloc[2, 1:].astype(float),
+                                   [.33206864307, .00206864307, .15949831928, .50517401093, .49482598907])
+
     @unittest.skipUnless({TREASURY, "DGS10.csv", "T10Y2Y.csv"} <= set(data.local_files()), "Local CSVs unavailable")
     def test_treasury_workflow(self):
         app = dashboard()
-        self.assertEqual(len(app.sidebar.button), 6)
+        self.assertEqual(len(app.sidebar.button), 7)
         self.assertEqual(app.title[0].value, "Sources & Dates")
         open_files(app, TREASURY)
         self.assertEqual(len(app.selectbox[-1].options), 8)
@@ -340,6 +350,14 @@ class DiagnosticChecks(unittest.TestCase):
         views = histories(app)[::2]
         self.assertEqual([len(c) for c in views], [5253, 5253, 5253])
         pair = views[-1]
+        click(app, "estimation")
+        click(app, "estimate")
+        click(app, "distributions")
+        self.assertIn("2025-12-31", app.text[0].value)
+        self.assertIn("Future level (bp)", app.echarts_chart[0].spec["xAxis"]["name"])
+        self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": 71}])
+        np.testing.assert_allclose(app.dataframe[0].value.iloc[2, 1:].astype(float),
+                                   [71.306910599, .306910599, 17.988088457, .506806375, .493193625])
         click(app, "sources")
         open_files(app, "T10Y2Y.csv")
         select(app, "Unit X", "%")
@@ -376,6 +394,46 @@ class ModelChecks(unittest.TestCase):
                 self.assertNotIn("half_life_years", annual)
             else:
                 self.assertAlmostEqual(annual["half_life_years"], np.log(2) / annual["k"])
+
+    def test_conditional_distributions(self):
+        levels = np.array([1., 2., 4., 3., 2., 1.])
+        fit, x = models.fit_ou(levels), levels[-1]
+        steps = [1, fit["half_life"], 100 * fit["half_life"]]
+        result, variance = models.conditional_distributions(fit, x, steps)
+        np.testing.assert_allclose([result["change"][0], result["sd"][0]], models.moments(fit, x))
+        self.assertAlmostEqual(variance, fit["sigma"]**2 / (2 * fit["k"]))
+        np.testing.assert_allclose(result["mean"][1:], [(x + fit["mu"]) / 2, fit["mu"]])
+        np.testing.assert_allclose(result["sd"][1:]**2, [.75 * variance, variance])
+
+        bp, bp_variance = models.conditional_distributions(models.fit_ou(100 * levels), 100 * x, steps)
+        self.assertAlmostEqual(bp_variance, 10000 * variance)
+        for key in result:
+            scale = 100 if key in ("mean", "change", "sd") else 1
+            np.testing.assert_allclose(bp[key], scale * result[key])
+
+    def test_direction_and_small_tails(self):
+        fit = dict(mu=0, k=np.log(2), v=1)
+        for x in (-20, 0, 20):
+            result, _ = models.conditional_distributions(fit, x, 1)
+            up, down = result["increase"][0], result["decrease"][0]
+            self.assertAlmostEqual(up + down, 1)
+            self.assertEqual(np.sign(result["change"][0]), -np.sign(x))
+            self.assertEqual(np.sign(up - .5), -np.sign(x))
+            if x:
+                np.testing.assert_allclose(min(up, down), 7.61985302416047e-24)  # Ten standard deviations.
+            else:
+                self.assertEqual((up, down), (.5, .5))
+
+    def test_fractional_steps_and_slow_reversion(self):
+        fit = dict(mu=2, k=1e-18, v=4)
+        result, variance = models.conditional_distributions(fit, 1, .25)
+        np.testing.assert_allclose([result["change"][0], result["sd"][0], variance], [2.5e-19, 1, 2e18])
+        for steps in (0, -1, np.inf, np.nan):
+            with self.assertRaises(ValueError):
+                models.conditional_distributions(fit, 1, steps)
+        for v in (0, np.inf, 1e308):
+            with self.assertRaises(ValueError):
+                models.conditional_distributions(dict(fit, v=v), 1, 1)
 
     def test_reject_invalid_ou(self):
         for levels, reason in [
@@ -442,6 +500,49 @@ class WorkflowChecks(unittest.TestCase):
         click(app, "estimate")
         self.assertEqual(app.dataframe[0].value.Unit["half_life"], "months")
 
+    def test_distributions_and_sample_change(self):
+        app = self.app
+        click(app, "distributions")
+        self.assertEqual([msg.value for msg in app.info], ["Estimate OU on page 05 first."])
+        click(app, "sources")
+        select(app, "Data frequency", "Monthly")
+        click(app, "estimation")
+        click(app, "estimate")
+        fit = app.session_state["fit"]
+        with patch.object(models, "fit_ou") as refit, patch.object(models, "precision") as simulate:
+            click(app, "distributions")
+            refit.assert_not_called()
+            simulate.assert_not_called()
+        self.assertNotIn("simulation", app.session_state)
+        self.assertTrue(any("between observations" in c.value for c in app.caption))
+        table, = app.dataframe
+        rows = table.value
+        labels = ["1W", "2W", "1M", "2M", "3M", "6M", "9M", "1Y"]
+        self.assertEqual(rows.Horizon.tolist(), labels)
+        n = np.array([12/52, 24/52, 1, 2, 3, 6, 9, 12])
+        np.testing.assert_allclose(rows["Expected level"], fit["mu"] + (1 - fit["mu"]) * fit["b"]**n)
+        np.testing.assert_allclose(rows.iloc[2, 2:4].astype(float), models.moments(fit, 1))
+
+        chart, = app.echarts_chart
+        lines = chart.spec["series"]
+        self.assertEqual(chart.spec["legend"]["data"], labels + ["Unconditional"])
+        self.assertEqual(lines[-1]["markLine"]["data"], [{"xAxis": 1}])
+        self.assertEqual(lines[-2]["lineStyle"]["type"], "dashed")
+        points = plotted(chart)
+        means = [*rows["Expected level"], fit["mu"]]
+        sds = [*rows["Std. dev."], np.sqrt(fit["v"] / (1 - fit["b"]**2))]
+        for line, mean, sd in zip(lines[:-1], means, sds, strict=True):
+            x, y = (points[line["encode"][key]] for key in ("x", "y"))
+            self.assertAlmostEqual(x.iloc[y.argmax()], mean)
+            self.assertAlmostEqual(y.max(), 1 / (sd * np.sqrt(2 * np.pi)))
+            np.testing.assert_allclose([x.min(), x.max()], [mean - 4 * sd, mean + 4 * sd])
+
+        click(app, "sources")
+        app.date_input[0].set_value((date(2024, 1, 2), date(2024, 1, 9))).run()
+        click(app, "distributions")
+        self.assertTrue(app.info)
+        self.assertFalse(app.echarts_chart or app.dataframe)
+
     def test_fit_precision_and_navigation(self):
         app = self.app
         select(app, "Data frequency", "Daily")
@@ -479,6 +580,8 @@ class WorkflowChecks(unittest.TestCase):
                 chart = app.echarts_chart[0]
                 self.assertEqual(plotted(chart)["count"].sum(), 11)
                 self.assertEqual(chart.spec["series"][0]["markLine"]["data"][0]["xAxis"], observed[key])
+            click(app, "distributions")
+            self.assertIs(app.session_state["simulation"]["refits"], raw)
             click(app, "estimation")
             app.segmented_control[0].set_value("Drift and diffusion").run()
             click(app, "diagnostics")
@@ -499,6 +602,8 @@ class WorkflowChecks(unittest.TestCase):
             select(app, "Data frequency", "Weekly")
             self.assertNotIn("simulation", app.session_state)
             self.assertNotIn("fit", app.session_state)
+            click(app, "distributions")
+            self.assertFalse(app.echarts_chart or app.dataframe)
             click(app, "estimation")
             click(app, "estimate")
             weekly = app.dataframe[0].value.Estimate
@@ -534,6 +639,10 @@ class WorkflowChecks(unittest.TestCase):
         self.assertEqual(len(app.echarts_chart), 2)
         self.assertNotIn("fit", app.session_state)
         self.assertNotIn("simulation", app.session_state)
+        click(app, "distributions")
+        self.assertEqual(app.info[0].value, "Estimate OU on page 05 first.")
+        self.assertFalse(app.echarts_chart or app.dataframe)
+        click(app, "estimation")
         click(app, "estimate")
         click(app, "sources")
         select(app, "Unit X", "%")

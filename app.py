@@ -1,4 +1,6 @@
-"""Chapter 2 · From local observations to precision of the estimates."""
+"""Chapter 2 · From local observations to conditional distributions."""
+
+import math
 
 import pandas as pd
 import streamlit as st
@@ -15,7 +17,9 @@ PAGES = {
     "diagnostics": "Diagnostics for Model Selection",
     "estimation": "Model Specification & Estimation",
     "precision": "Precision of the Estimates",
+    "distributions": "Conditional Distributions",
 }
+FIT_REQUIRED = "Estimate OU on page 05 first."
 VIEWS = ("Observed and fitted changes", "Drift and diffusion")
 PERIODS = {"Daily": "trading days", "Weekly": "weeks", "Monthly": "months", "Quarterly": "quarters", "Annual": "years"}
 state = st.session_state
@@ -186,6 +190,8 @@ def stop():
     clear_results()
     state.pop("inputs", None)
     sidebar(None, False)
+    if page == "distributions":
+        source_panel.info(FIT_REQUIRED)
     st.stop()
 
 
@@ -326,7 +332,7 @@ def show_diagnostics(series, paired):
 
 def show_precision(series):
     if "fit" not in state:
-        st.info("Estimate OU on page 05 first.")
+        st.info(FIT_REQUIRED)
         return
     with st.container(horizontal=True, vertical_alignment="bottom"):
         count = st.number_input("Number of simulations", min_value=1, value=10_000, key="simulations",
@@ -358,6 +364,63 @@ def show_precision(series):
     st.echarts_chart(figure, height=325, theme=None, alt=f"Refitted {labels[key]} with the observed estimate marked")
 
 
+def horizons(frequency):
+    """Time to each horizon in units of the fitted observation interval."""
+    year = data.FREQUENCIES[frequency]
+    week = 5 if frequency == "Daily" else year / 52
+    month = year / 12
+    return {"1W": week, "2W": 2 * week, "1M": month, "2M": 2 * month,
+            "3M": 3 * month, "6M": 6 * month, "9M": 9 * month, "1Y": year}
+
+
+def show_distributions(series):
+    frequency, unit = series.attrs["frequency"], series.attrs["unit"]
+    steps = horizons(frequency)
+    x, mu = series.iloc[-1], state.fit["mu"]
+    try:
+        result, variance = models.conditional_distributions(state.fit, x, list(steps.values()))
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+
+    suffix = "%" if unit == "%" else f" {unit}"
+    st.text(f"{series.index[-1]:%Y-%m-%d} · Current {x:.6g}{suffix} · Long-run mean {mu:.6g}{suffix}")
+    st.subheader("Unconditional and conditional densities")
+    if frequency == "Daily":
+        st.caption(f"Daily convention · {steps['1W']} observations per week, "
+                   f"{steps['1M']:g} per month and {steps['1Y']} per year.")
+    elif min(steps.values()) < 1:
+        st.caption("Horizons shorter than one observation interval rely on the assumed OU dynamics between observations.")
+    curves = dict(zip(steps, zip(result["mean"], result["sd"])))
+    curves["Unconditional"] = (mu, math.sqrt(variance))
+    try:
+        figure = diagnostics.densities(curves, x, unit)
+    except ValueError as exc:
+        st.warning(str(exc))
+    else:
+        st.echarts_chart(figure, height=405, theme=None,
+                         alt="Conditional OU densities by horizon, stationary density and current level")
+        st.caption("Each curve shows the distribution of the level at a future date. "
+                   "The area to the right of the current level gives the probability of an increase.")
+
+    st.subheader("Conditional expectations")
+    table = pd.DataFrame(result)
+    table.columns = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)"]
+    table.insert(0, "Horizon", list(steps))
+    change = diagnostics.change_unit(series)
+    number = st.column_config.NumberColumn
+    columns = {
+        "Expected level": number(f"Expected level ({unit})", format="%.6g"),
+        "Expected change": number(f"Expected change ({change})", format="%+.6g"),
+        "Std. dev.": number(f"Std. dev. ({change})", format="%.6g"),
+        "P(increase)": number(format="percent"),
+        "P(decrease)": number(format="percent"),
+    }
+    st.dataframe(table, hide_index=True, column_config=columns,
+                 alt="OU conditional expectations and terminal probabilities")
+    st.caption("Probabilities refer to the level at the end of each horizon and assume the fitted parameters are fixed.")
+
+
 st.set_page_config(page_title="Chapter 2 · Mean Reversion", layout="wide")
 page = state.setdefault("page", "sources")
 on_sources = page == "sources"
@@ -367,11 +430,13 @@ with st.container(width=1050):
         if on_sources:
             st.button("Refresh files", icon=":material/refresh:")
     inputs = []  # Ordered file digests, columns, units, parsing choices and date bounds.
-    try:
-        series, active = load_series()
-    except (OSError, ValueError) as exc:
-        st.error(str(exc))
-        stop()
+    source_panel = st.empty()  # Page 07 replaces source notices with a single prompt when the fit is missing.
+    with source_panel.container():
+        try:
+            series, active = load_series()
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+            stop()
     if active is None or inputs != state.get("inputs"):
         clear_results()
         state.pop("frequency", None)
@@ -385,6 +450,8 @@ with st.container(width=1050):
 
     if page == "individual":
         show_individual(series)
+    elif page == "distributions" and "fit" not in state:
+        source_panel.info(FIT_REQUIRED)
     elif active is None:
         st.stop()
     elif page == "spread" and paired:
@@ -393,3 +460,5 @@ with st.container(width=1050):
         show_diagnostics(active, paired)
     elif page == "precision":
         show_precision(active)
+    elif page == "distributions":
+        show_distributions(active)

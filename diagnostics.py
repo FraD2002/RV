@@ -1,4 +1,4 @@
-"""Histories, bucket diagnostics, fitted OU curves and estimation precision."""
+"""Histories, bucket diagnostics, fitted OU curves, precision and distributions."""
 
 from decimal import Decimal
 from math import ceil
@@ -66,8 +66,8 @@ def date_axis(index):
                 axisTick=dict(customValues=dates))
 
 
-def chart(values, x_axis, y_label, style, *, scale=False):
-    """Use one grid for both figures so equal x coordinates line up vertically."""
+def _axes(x_axis, y_label, scale=False):
+    """Keep grid margins consistent so related figures line up vertically."""
     if len(y_label) > 50:
         y_label = fill(y_label, width=36)
     axis = dict(splitLine=dict(show=True, lineStyle=dict(color="#D7D7D7", width=.7)),
@@ -78,9 +78,12 @@ def chart(values, x_axis, y_label, style, *, scale=False):
         xAxis=dict(**axis, **x_axis),
         yAxis=dict(**axis, type="value", scale=scale, name=y_label,
                    nameLocation="middle", nameGap=60),
-        dataset=dict(source=values.reset_index()),
-        series=[dict(encode=dict(x=0, y=1), silent=True, **style)],
     )
+
+
+def chart(values, x_axis, y_label, style, *, scale=False):
+    return dict(**_axes(x_axis, y_label, scale), dataset=dict(source=values.reset_index()),
+                series=[dict(encode=dict(x=0, y=1), silent=True, **style)])
 
 
 def change_unit(series):
@@ -219,4 +222,41 @@ def histogram(values, observed, label):
     bars = dict(type="bar", barWidth="100%", itemStyle=dict(color="#7da9d8"), markLine=marker)
     figure = chart(pd.Series(counts, index=midpoints, name="count"), axis, "Valid refits", bars)
     figure["yAxis"].update(min=0, minInterval=1)
+    return figure
+
+
+def densities(curves, current, unit):
+    """Scale a standard normal grid separately for each (mean, standard deviation)."""
+    z = np.linspace(-4, 4, 321)
+    normal = np.exp(-z ** 2 / 2) / np.sqrt(2 * np.pi)
+    points, lines = {}, []
+    low = high = current
+    for name, (mean, sd) in curves.items():
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            level, density = mean + sd * z, normal / sd
+        if not np.isfinite([level, density]).all() or np.any(np.diff(level) <= 0):
+            raise ValueError(f"The {name} density exceeds the available numerical precision.")
+        low, high = min(low, level[0]), max(high, level[-1])
+        x, y = f"{name} level", f"{name} density"
+        points[x], points[y] = level, density
+        style = dict(width=2, type="dashed") if name == "Unconditional" else dict(width=1.5)
+        lines.append(dict(type="line", name=name, encode=dict(x=x, y=y), lineStyle=style,
+                          showSymbol=False, symbol="none"))
+
+    # A separate, invisible series keeps the marker when any curve is hidden.
+    marker = dict(symbol="none", precision=-1, data=[dict(xAxis=current)], label=dict(formatter="Current"),
+                  lineStyle=dict(color="#80868b", type="solid", width=2))
+    lines.append(dict(type="scatter", data=[], silent=True, symbol="none", markLine=marker))
+    margin = .01 * (high - low)
+    axis = dict(type="value", name=f"Future level ({unit})", nameLocation="middle", nameGap=34,
+                scale=True, min=low - margin, max=high + margin,
+                axisLabel=dict(hideOverlap=True, showMinLabel=False, showMaxLabel=False))
+    figure = _axes(axis, "Probability density")
+    figure["grid"]["top"] = 58
+    figure["yAxis"]["min"] = 0
+    figure.update(dataset=dict(source=pd.DataFrame(points)), series=lines,
+                  legend=dict(type="scroll", top=0, data=list(curves), selectedMode="multiple",
+                              pageButtonPosition="start", itemWidth=22, itemStyle=dict(opacity=0)),
+                  color=["#2563eb", "#008497", "#289348", "#97750a", "#c95617",
+                         "#c03250", "#a33499", "#663bbd", "#263440"])
     return figure
