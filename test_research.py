@@ -192,7 +192,11 @@ class DataChecks(unittest.TestCase):
             app.date_input[0].set_value((period[1], period[1])).run()
             click(app, "spread")
             self.assertTrue(app.text[0].value.endswith("—"))
-            self.assertTrue(app.dataframe[0].value["Decision at 5%"].isna().all())
+            for table in app.dataframe:
+                self.assertTrue(table.value["Decision at 5%"].isna().all())
+            self.assertEqual([c.value for c in app.main.caption[-2:]],
+                             ["Insufficient information to determine stationarity."] * 2)
+            self.assertEqual(app.main.text[-1].value, "Inconclusive")
             click(app, "sources")
             app.date_input[0].set_value(()).run()
             self.assertEqual([len(c) for c in histories(app)], [5, 4, 4, 3, 4, 3])
@@ -221,6 +225,27 @@ class DiagnosticChecks(unittest.TestCase):
         stat, lags, p, bound, reject = kpss
         np.testing.assert_allclose([stat, p], [.425, .06637931])
         self.assertEqual((lags, bound, reject), (0, "", False))
+
+    def test_joint_stationarity_and_integration_order(self):
+        # Both p-values display as 0.05. Only the original decisions distinguish them.
+        reject = (0, 0, .04999999, "", True)
+        keep = (0, 0, .05000001, "", False)
+        for adf, kpss, expected, phrase in [
+            (reject, keep, True, "evidence of stationarity"),
+            (keep, reject, False, "evidence of nonstationarity"),
+            (reject, reject, None, "conflicting results"),
+            (keep, keep, None, "insufficient evidence"),
+            (None, keep, None, "Insufficient information"),
+            (reject, None, None, "Insufficient information"),
+        ]:
+            evidence, sentence = diag.joint_stationarity(adf, kpss)
+            self.assertIs(evidence, expected)
+            self.assertIn(phrase, sentence)
+        for differences in (True, False, None):
+            self.assertEqual(diag.integration_order(True, differences), "Consistent with I(0)")
+            self.assertEqual(diag.integration_order(None, differences), "Inconclusive")
+            expected = "Consistent with I(1)" if differences else "Inconclusive"
+            self.assertEqual(diag.integration_order(False, differences), expected)
 
     def test_whiskers_only_where_supported(self):
         levels = pd.Series([49, 50, 52, 49, 50, 53, 100], name="x")
@@ -277,13 +302,17 @@ class DiagnosticChecks(unittest.TestCase):
         self.assertFalse(app.dataframe)
         click(app, "spread")
         self.assertFalse(any("Pearson" in text.value for text in app.text))
-        self.assertEqual(app.subheader[1].value, "Stationarity tests")
-        tests = app.dataframe[0].value
+        self.assertEqual([h.value for h in app.main.subheader[1:]], [
+            "Stationarity tests · Levels", "Stationarity tests · First differences", "Order of integration"])
+        tests, differences = [t.value for t in app.dataframe]
         self.assertEqual(tests.Test.tolist(), ["ADF", "KPSS"])
         np.testing.assert_allclose(tests.Statistic, [-.198316703, 1.896235973])
         self.assertEqual(tests.Lags.tolist(), [2, 10])
         self.assertEqual(tests["p-value"].tolist(), ["0.93872", "p < 0.01"])
         self.assertEqual(tests["Decision at 5%"].tolist(), ["Do not reject H0", "Reject H0"])
+        np.testing.assert_allclose(differences.Statistic, [-12.75521255, .158936022])
+        self.assertEqual(differences.Lags.tolist(), [1, 5])
+        self.assertEqual(app.main.text[-1].value, "Consistent with I(1)")
         click(app, "estimation")
         click(app, "estimate")
         fit = app.session_state["fit"]
@@ -373,9 +402,12 @@ class DiagnosticChecks(unittest.TestCase):
         views = histories(app)[::2]
         self.assertEqual([len(c) for c in views], [5253, 5253, 5253])
         pair = views[-1]
-        tests = app.dataframe[0].value
+        tests, differences = [t.value for t in app.dataframe]
         np.testing.assert_allclose(tests.Statistic, [-1.54138482, 4.00828697])
         self.assertEqual(tests.Lags.tolist(), [26, 43])
+        np.testing.assert_allclose(differences.Statistic, [-13.43173623, .106882337])
+        self.assertEqual(differences.Lags.tolist(), [25, 22])
+        self.assertEqual(app.main.text[-1].value, "Consistent with I(1)")
         click(app, "estimation")
         click(app, "estimate")
         click(app, "distributions")
@@ -507,13 +539,18 @@ class WorkflowChecks(unittest.TestCase):
 
     def test_single_series_spread(self):
         app = self.app
-        level, change = histories(app)
-        click(app, "spread")
-        for chart, expected in zip(app.echarts_chart, (level, change), strict=True):
+        with patch.object(diag, "stationarity", wraps=diag.stationarity) as tests:
+            level, change = histories(app)
+            tests.assert_not_called()
+            with patch.object(diag, "changes", wraps=diag.changes) as changes:
+                click(app, "spread")
+                changes.assert_called_once()
+        for chart, call, expected in zip(app.echarts_chart, tests.call_args_list, (level, change), strict=True):
             pd.testing.assert_frame_equal(plotted(chart), expected)
+            np.testing.assert_array_equal(call.args[0], expected.value)
         self.assertFalse(any("Pearson" in text.value for text in app.text))
-        tests = app.dataframe[0].value
-        self.assertEqual(tests["p-value"].tolist(), ["0.41468", "p > 0.10"])
+        self.assertEqual(app.dataframe[0].value["p-value"].tolist(), ["0.41468", "p > 0.10"])
+        self.assertEqual(app.main.text[-1].value, "Inconclusive")
         self.assertNotIn("fit", app.session_state)
 
     def test_frequency_follows_the_retained_dates(self):

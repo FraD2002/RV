@@ -224,7 +224,7 @@ def sidebar(series):
                 st.caption(clock)
 
 
-def show_stationarity(series):
+def show_stationarity(series, sample):
     def row(name, null, result):
         if result is None:
             return name, null, None, None, None, None
@@ -232,9 +232,10 @@ def show_stationarity(series):
         label = f"p {bound} {p:.2f}" if bound else f"{p:.5g}"
         return name, null, stat, lags, label, "Reject H0" if reject else "Do not reject H0"
 
-    st.subheader("Stationarity tests", help=(
+    st.subheader(f"Stationarity tests · {sample}", help=(
         "Both tests include an intercept and no trend. ADF uses AIC to select lags. Its alternative is "
-        "stationarity around a constant mean. KPSS uses automatic bandwidth selection. Its alternative is nonstationarity."
+        "stationarity around a constant mean. KPSS uses automatic bandwidth selection. Its alternative is nonstationarity. "
+        "A dash indicates too few observations, constant values or an undefined statistic."
     ))
     adf, kpss = diagnostics.stationarity(series)
     table = pd.DataFrame([
@@ -244,9 +245,10 @@ def show_stationarity(series):
     st.dataframe(table, hide_index=True, placeholder="—",
                  column_config={"Statistic": st.column_config.NumberColumn(format="%.5g"),
                                 "Lags": st.column_config.NumberColumn(format="%d")},
-                 alt="ADF and KPSS results for the displayed levels at the 5% significance level")
-    if table.Statistic.isna().any():
-        st.caption("A dash indicates too few observations, constant levels or an undefined statistic.")
+                 alt=f"ADF and KPSS results for {sample.lower()} at the 5% significance level")
+    evidence, explanation = diagnostics.joint_stationarity(adf, kpss)
+    st.caption(explanation)
+    return evidence
 
 
 def show_history(series):
@@ -258,11 +260,15 @@ def show_history(series):
         gaps = series.index.to_series().diff().dt.days
         description += f" · Days between observations · Min {gaps.min():g}   Max {gaps.max():g}"
     st.caption(description)
-    for i, (figure, line) in enumerate(diagnostics.history(series)):
+    evidence = []
+    for i, (figure, values) in enumerate(diagnostics.history(series)):
         st.echarts_chart(figure, height=315, theme=None, alt=figure["yAxis"]["name"] + " by date")
-        st.text(line)
-        if page == "spread" and i == 0:
-            show_stationarity(series)
+        st.text(diagnostics.summary(values))
+        if page == "spread":
+            evidence.append(show_stationarity(values, "Levels" if i == 0 else "First differences"))
+    if evidence:
+        st.subheader("Order of integration")
+        st.text(diagnostics.integration_order(*evidence))
 
 
 def show_individual(series):

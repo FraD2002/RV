@@ -28,7 +28,7 @@ def summary(values):
 
 
 def stationarity(series):
-    """Test levels with an intercept and no trend. An undefined test leaves the other usable."""
+    """Test the supplied series with an intercept and no trend. An undefined test leaves the other usable."""
     levels = np.asarray(series, dtype=float)
     if len(levels) < 3 or not np.isfinite(levels).all() or levels.min() == levels.max():
         return None, None
@@ -60,6 +60,26 @@ def stationarity(series):
         return stat, result.lags, p, bound, p <= .05
 
     return run(adfuller, autolag="AIC", store=True), run(kpss, nlags="auto")
+
+
+def joint_stationarity(adf, kpss):
+    """Return evidence for stationarity (True), against it (False) or neither (None)."""
+    if adf is None or kpss is None:
+        return None, "Insufficient information to determine stationarity."
+    return {
+        (True, False): (True, "The tests provide evidence of stationarity."),
+        (False, True): (False, "The tests provide evidence of nonstationarity."),
+        (True, True): (None, "ADF and KPSS give conflicting results."),
+        (False, False): (None, "The tests provide insufficient evidence to determine stationarity."),
+    }[adf[-1], kpss[-1]]
+
+
+def integration_order(levels, differences):
+    if levels is True:
+        return "Consistent with I(0)"
+    if levels is False and differences is True:
+        return "Consistent with I(1)"
+    return "Inconclusive"
 
 
 def buckets(series, count=10):
@@ -150,7 +170,7 @@ def history(series):
         if difference:
             line["markLine"] = zero_line()
         points = pd.Series(values.to_numpy(), index=values.index.as_unit("ms").asi8, name="value")
-        return chart(points, axis, label, line, scale=not difference), summary(values)
+        return chart(points, axis, label, line, scale=not difference), values
 
     yield plot(series, level)
     yield plot(changes(series), change_label(series, series.name), difference=True)
