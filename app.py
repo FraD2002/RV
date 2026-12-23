@@ -5,9 +5,9 @@ import math
 import pandas as pd
 import streamlit as st
 
+import breaks
 import data
 import diagnostics
-import hlt
 import models
 
 
@@ -140,7 +140,7 @@ def load_series():
 def reset_source():
     clear_results()
     for key in ("inputs", "analysis_period", "dates", "bounds", "frequency", "selected_leg",
-                "splits", "periods", "hlt_error", "tests"):
+                "splits", "periods", "detector_error", "tests"):
         state.pop(key, None)
 
 
@@ -258,17 +258,19 @@ def show_stationarity(tests, sample):
 
     st.subheader(f"Stationarity tests · {sample}", help=(
         "Both tests include an intercept and no trend. ADF uses AIC to select lags. Its alternative is "
-        "stationarity around a constant mean. KPSS uses automatic bandwidth selection. Its alternative is nonstationarity. "
-        "A dash indicates too few observations, constant values or an undefined statistic."
+        "stationarity around a constant mean. KPSS tests against nonstationarity. Its long-run variance uses "
+        "AR(1) prewhitening, automatic Bartlett bandwidth selection and recolouring. The table shows ADF lags "
+        "and the KPSS bandwidth. KPSS p-values are approximate. The conventional asymptotic reference values "
+        "have not been recalibrated for prewhitening or period selection. A dash indicates an unavailable result."
     ))
     adf, kpss = tests
     table = pd.DataFrame([
         row("ADF", "The series has a unit root.", adf),
-        row("KPSS", "The series is stationary around a constant mean.", kpss),
-    ], columns=["Test", "Null hypothesis", "Statistic", "Lags", "p-value", "Decision at 5%"])
+        row("KPSS (AR(1) prewhitening)", "The series is stationary around a constant mean.", kpss),
+    ], columns=["Test", "Null hypothesis", "Statistic", "Lags / bandwidth", "p-value", "Decision at 5%"])
     st.dataframe(table, hide_index=True, placeholder="—",
                  column_config={"Statistic": st.column_config.NumberColumn(format="%.5g"),
-                                "Lags": st.column_config.NumberColumn(format="%d")},
+                                "Lags / bandwidth": st.column_config.NumberColumn(format="%d")},
                  alt=f"ADF and KPSS results for {sample.lower()} at the 5% significance level")
 
 
@@ -302,18 +304,17 @@ def show_changes(series):
 
 def show_full(full, periods, sample):
     st.subheader("Full history", help=(
-        "RV uses the Harvey, Leybourne and Taylor (HLT) test for level breaks at 5%. The search excludes the outer 15% "
-        "at each end. Dashed lines mark estimated breaks and horizontal lines show sample means. "
-        "HLT cannot establish stationarity. RV approximates critical values and the adjustment factor "
-        "between published sample sizes by linear interpolation in 1/T, including the asymptotic limit. "
+        "AR mBIC looks for shifts in the spread level. It allows the volatility of the shocks to change separately. "
+        "Each period must contain at least 15% of the observations, rounded to the nearest observation. "
+        "The dashed lines show estimated level changes. The horizontal lines show sample means. "
         "Choosing dates after inspecting this history makes subsequent tests exploratory. "
-        "A pass permits model research and does not establish a profitable trade."
+        "A pass permits model research. It cannot establish a stable future equilibrium or a profitable trade."
     ))
     plot_history(full, periods=periods, sample=sample)
     if state.splits is None:
-        st.caption(f"HLT unavailable · {state.hlt_error}")
+        st.caption(f"Level break analysis unavailable · {state.detector_error}")
     elif not state.splits:
-        st.caption("No level break detected at 5%")
+        st.caption("No level break selected")
     else:
         n = len(state.splits)
         st.caption(f"{n} estimated level break{'s' if n != 1 else ''} · "
@@ -341,15 +342,15 @@ def show_sample(series, sample, tests, evidence, reason):
 
 
 def screen(series, full):
-    identity = (inputs, hlt.SPECIFICATION)
+    identity = (inputs, breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
     if identity != state.get("inputs"):
         reset_source()
         state.inputs = identity
         state.tests = {}
         try:
-            state.splits = hlt.breaks(full)
+            state.splits = breaks.level_breaks(full)
         except ValueError as exc:
-            state.splits, state.hlt_error = None, str(exc)
+            state.splits, state.detector_error = None, str(exc)
         state.periods = diagnostics.period_stats(full, state.splits) if state.splits is not None else None
 
     history = st.container() if page == "spread" else None

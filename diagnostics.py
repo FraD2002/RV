@@ -7,10 +7,13 @@ import warnings
 
 import numpy as np
 import pandas as pd
-from statsmodels.tools.sm_exceptions import InterpolationWarning, SingularMatrixWarning
-from statsmodels.tsa.stattools import adfuller, kpss
+from statsmodels.tools.sm_exceptions import SingularMatrixWarning
+from statsmodels.tsa.stattools import adfuller
 
 import models
+
+
+STATIONARITY_SPECIFICATION = "ADF-AIC / KPSS-AR(1)-Bartlett-auto-v1"
 
 
 def changes(series):
@@ -27,39 +30,80 @@ def summary(values):
                       for key, value in stats.items())
 
 
+def _adf(levels):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SingularMatrixWarning)
+        result = adfuller(levels, regression="c", autolag="AIC", store=True, result_object=True)
+    stat, p = result.statistic, result.pvalue
+    if not np.isfinite([stat, p]).all():
+        return None
+    # A singular or perfectly fitted regression has no usable unit-root t statistic.
+    fit = result.resstore.resols
+    roundoff = fit.nobs * np.finfo(float).eps
+    if fit.model.rank < result.lags + 2 or fit.ssr <= roundoff**2 * fit.uncentered_tss:
+        return None
+    return stat, result.lags, p, "", p <= .05
+
+
+def _kpss_components(levels):
+    """Keep the original KPSS numerator and prewhiten only for the long-run variance."""
+    levels = np.asarray(levels, dtype=float)
+    u = levels - levels[0]
+    u -= u.mean()
+    sums = np.cumsum(u)
+    eta = (sums @ sums) / len(u)**2
+    phi = (u[:-1] @ u[1:]) / (u[:-1] @ u[:-1])
+    if not np.isfinite(phi) or phi == 1:
+        raise ValueError("Undefined AR estimate or singular recolouring factor.")
+    v = u[1:] - phi * u[:-1]
+    v -= v.mean()
+    m = len(v)
+
+    def gamma(j):
+        return (v[j:] @ v[:m-j]) / m
+
+    q = int(m**(2/9))
+    if (q + 1)**9 <= m**2:  # Floating point rounds 512**(2/9) just below 4.
+        q += 1
+    cov = [gamma(j) for j in range(q + 1)]
+    s0 = cov[0] + 2 * sum(cov[1:])
+    s1 = 2 * sum(j * cov[j] for j in range(1, q + 1))
+    roundoff = m * np.finfo(float).eps
+    if cov[0] <= roundoff**2 * (u @ u) / m or abs(s0) <= roundoff * cov[0]:
+        raise ValueError("Degenerate AR residuals or undefined Bartlett pilot ratio.")
+    bandwidth = min(m - 1, int(1.1447 * np.cbrt((s1 / s0)**2 * m)))
+    cov.extend(gamma(j) for j in range(q + 1, bandwidth + 1))
+    hac = cov[0] + 2 * sum((1 - j / (bandwidth + 1)) * cov[j] for j in range(1, bandwidth + 1))
+    omega = hac / (1 - phi)**2
+    if hac <= roundoff * cov[0] or omega <= 0 or not np.isfinite([eta, omega]).all():
+        raise ValueError("Undefined KPSS long-run variance.")
+    return phi, bandwidth, eta, omega
+
+
+def _kpss_result(stat, bandwidth):
+    """Interpolate conventional asymptotic p-values, retaining strict table bounds."""
+    p = np.interp(stat, [.347, .463, .574, .739], [.10, .05, .025, .01])
+    bound = ">" if stat < .347 else "<" if stat > .739 else ""
+    return stat, bandwidth, p, bound, bool(stat >= .463)
+
+
 def stationarity(series):
-    """Test the supplied series with an intercept and no trend. An undefined test leaves the other usable."""
+    """Test stationarity around a constant. Each test can be unavailable independently."""
     levels = np.asarray(series, dtype=float)
-    if len(levels) < 3 or not np.isfinite(levels).all() or levels.min() == levels.max():
+    if levels.ndim != 1 or len(levels) < 3 or not np.isfinite(levels).all() or levels.min() == levels.max():
         return None, None
-
-    def run(test, **options):
+    with np.errstate(divide="raise", invalid="raise", over="raise"):
         try:
-            with warnings.catch_warnings(), np.errstate(divide="raise", invalid="raise", over="raise"):
-                warnings.simplefilter("ignore", InterpolationWarning)
-                warnings.simplefilter("ignore", SingularMatrixWarning)
-                result = test(levels, regression="c", result_object=True, **options)
+            adf = _adf(levels)
         except (ValueError, ArithmeticError, np.linalg.LinAlgError):
-            return None
-        stat, p = result.statistic, result.pvalue
-        if not np.isfinite([stat, p]).all():
-            return None
-
-        bound = ""
-        if test is adfuller:
-            # A singular or perfectly fitted regression has no usable unit-root t statistic.
-            fit = result.resstore.resols
-            roundoff = fit.nobs * np.finfo(float).eps
-            if fit.model.rank < result.lags + 2 or fit.ssr <= roundoff**2 * fit.uncentered_tss:
-                return None
-        # KPSS clips probabilities outside its table. Equality at an endpoint is exact.
-        elif stat > result.critical_values["1%"]:
-            bound = "<"
-        elif stat < result.critical_values["10%"]:
-            bound = ">"
-        return stat, result.lags, p, bound, p <= .05
-
-    return run(adfuller, autolag="AIC", store=True), run(kpss, nlags="auto")
+            adf = None
+        if len(levels) < 4:
+            return adf, None
+        try:
+            _, bandwidth, eta, omega = _kpss_components(levels)
+            return adf, _kpss_result(eta / omega, bandwidth)
+        except (ValueError, ArithmeticError):
+            return adf, None
 
 
 def joint_stationarity(adf, kpss):
@@ -80,7 +124,7 @@ def stationarity_gate(tests, splits, bounds):
     if bounds is None or bounds[0] >= bounds[1]:
         return evidence, "Select a period containing observations."
     if splits is None:
-        return evidence, "HLT is unavailable for the full history."
+        return evidence, "Level break analysis is unavailable for the full history."
     start, end = bounds
     if any(start < t < end for t in splits):
         return evidence, "Select a period within one estimated segment. This sample spans a level break."
