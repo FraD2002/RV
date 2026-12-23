@@ -7,11 +7,12 @@ import streamlit as st
 
 import data
 import diagnostics
+import hlt
 import models
 
 
 PAGES = {
-    "sources": "Sources & Dates",
+    "sources": "Sources",
     "individual": "Individual Series",
     "spread": "Spread",
     "diagnostics": "Diagnostics for Model Selection",
@@ -20,6 +21,7 @@ PAGES = {
     "distributions": "Conditional Distributions",
     "passage": "First Passage Times",
 }
+RESEARCH = set(PAGES) - {"sources", "individual", "spread"}
 FIT_REQUIRED = "Estimate OU on page 05 first."
 VIEWS = ("Observed and fitted changes", "Drift and diffusion")
 PERIODS = {"Daily": "trading days", "Weekly": "weeks", "Monthly": "months", "Quarterly": "quarters", "Annual": "years"}
@@ -43,7 +45,7 @@ def selected_files():
                        on_change=state.pop, args=("file_y", None))
         if not first:
             if not on_sources:
-                st.info("Select a CSV on Sources & Dates.")
+                st.info("Select a CSV on Sources.")
             stop()
         others = [name for name in available if name != first]
         second = None
@@ -71,7 +73,7 @@ def select_series(side, file, date_formats, exclude=None):
                               placeholder="Optional" if exclude else "Choose a column")
             if not selected:
                 if not exclude and not on_sources:
-                    st.info(f"Select Series {side} on Sources & Dates.")
+                    st.info(f"Select Series {side} on Sources.")
                 return None
             unit_label = f"Unit {side}"
         pos = columns[selected]
@@ -98,33 +100,9 @@ def select_series(side, file, date_formats, exclude=None):
                 value = choice(f"Series {side} · {exc}", exc.options, key + ":decimal")
             if value is None:
                 if not on_sources:
-                    st.info(f"Clarify the format of {file.name} on Sources & Dates.")
+                    st.info(f"Clarify the format of {file.name} on Sources.")
                 stop()
             settings[exc.field] = value
-
-
-def select_dates(series):
-    """Apply the same calendar bounds to both histories before aligning or differencing."""
-    first = min(s.index[0] for s in series).date()
-    last = max(s.index[-1] for s in series).date()
-    sources = [(s.attrs["source"], s.name) for s in series]
-    key = f"dates:{sources}:{first}:{last}"
-    if on_sources:
-        dates = st.date_input(
-            "Date range (optional)", [], min_value=first, max_value=last, format="YYYY-MM-DD",
-            key=key, persist_state="session", width=320, quick_select_options=False,
-            help=f"Both dates are included. Clear the range to use the full history from {first} to {last}.",
-        )
-    else:
-        dates = state.get(key, ())
-    inputs.append(dates)
-    if not dates:
-        return series
-    if len(dates) < 2:
-        st.info("Select an end date on Sources & Dates or clear the range for the full history.")
-        stop()
-
-    return [data.date_span(s, *dates) for s in series]
 
 
 def load_series():
@@ -149,11 +127,7 @@ def load_series():
             valid = False
     if not series:
         stop()
-    series = select_dates(series)
-    missing = [s.name for s in series if s.empty]
-    if missing:
-        st.info(f"No observations for {' and '.join(missing)} in this date range.")
-    elif valid:
+    if valid:
         if len(series) == 1:
             return series, series[0]
         try:
@@ -161,6 +135,53 @@ def load_series():
         except ValueError as exc:
             st.warning(str(exc))
     return series, None
+
+
+def reset_source():
+    clear_results()
+    for key in ("inputs", "analysis_period", "dates", "bounds", "frequency", "selected_leg",
+                "splits", "periods", "hlt_error", "tests"):
+        state.pop(key, None)
+
+
+def select_period(full):
+    first, last = full.index[0].date(), full.index[-1].date()
+    ranges = {"Full history": (first, last)}
+    if state.splits:
+        for row in state.periods.itertuples():
+            ranges[f"{row.Start} to {row.End}"] = (row.Start, row.End)
+    if page == "spread":
+        selected = st.selectbox("Analysis period", [*ranges, "Custom dates"],
+                                key="analysis_period", persist_state="session")
+    else:
+        selected = state.get("analysis_period", "Full history")
+    if selected == "Custom dates":
+        dates = state.get("dates", ())
+        if page == "spread":
+            dates = st.date_input(
+                "Date range (inclusive)", [], min_value=first, max_value=last, format="YYYY-MM-DD",
+                key="dates", persist_state="session", quick_select_options=False, width=320,
+            )
+        if len(dates) != 2:
+            if page == "spread":
+                st.info("Select both a start and an end date.")
+            return None
+    else:
+        dates = ranges[selected]
+    sample = data.date_span(full, *dates)
+    if sample.empty:
+        if page == "spread":
+            st.info("No spread observations in this date range.")
+        return None
+    return sample
+
+
+def selected_tests(sample, *, differences=False):
+    # The cache belongs to one source identity. Different calendar inputs can retain identical rows.
+    key = (state.bounds, differences)
+    if key not in state.tests:
+        state.tests[key] = diagnostics.stationarity(sample)
+    return state.tests[key]
 
 
 def clear_results():
@@ -187,11 +208,11 @@ def observation_unit(series):
 
 
 def stop():
-    clear_results()
-    state.pop("inputs", None)
-    sidebar(None)
-    if page in ("distributions", "passage"):
-        source_panel.info(FIT_REQUIRED)
+    reset_source()
+    if page in RESEARCH:
+        state.page = "sources"
+        st.rerun()
+    sidebar(None, locked=True)
     st.stop()
 
 
@@ -200,7 +221,7 @@ def period(series):
     return f"{dates} · {len(series):,} observation{'s' if len(series) != 1 else ''}"
 
 
-def sidebar(series):
+def sidebar(series, locked):
     short = {"diagnostics": "Diagnostics", "estimation": "Specification & Estimation", "precision": "Precision"}
     with st.sidebar:
         for i, (key, title) in enumerate(PAGES.items(), 1):
@@ -208,13 +229,16 @@ def sidebar(series):
                 st.subheader("Data")
             if key == "diagnostics":
                 st.subheader("Mean Reversion")
-            st.button(f"{i:02} {short.get(key, title)}", key=key, width="stretch",
+            disabled = locked and key in RESEARCH
+            st.button(f"{i:02} {short.get(key, title)}", key=key, width="stretch", disabled=disabled,
                       type="primary" if page == key else "tertiary",
+                      help="Choose a period that passes the checks on 03 Spread." if disabled else None,
                       on_click=state.update, kwargs={"page": key})
         if series is not None:
             st.divider()
             st.text(f"{series.name} ({series.attrs['unit']})")
-            st.caption(period(series))
+            if page != "spread":
+                st.caption(period(series))
             frequency = series.attrs["frequency"]
             if frequency:
                 count = data.FREQUENCIES[frequency]
@@ -224,7 +248,7 @@ def sidebar(series):
                 st.caption(clock)
 
 
-def show_stationarity(series, sample):
+def show_stationarity(tests, sample):
     def row(name, null, result):
         if result is None:
             return name, null, None, None, None, None
@@ -237,7 +261,7 @@ def show_stationarity(series, sample):
         "stationarity around a constant mean. KPSS uses automatic bandwidth selection. Its alternative is nonstationarity. "
         "A dash indicates too few observations, constant values or an undefined statistic."
     ))
-    adf, kpss = diagnostics.stationarity(series)
+    adf, kpss = tests
     table = pd.DataFrame([
         row("ADF", "The series has a unit root.", adf),
         row("KPSS", "The series is stationary around a constant mean.", kpss),
@@ -246,29 +270,108 @@ def show_stationarity(series, sample):
                  column_config={"Statistic": st.column_config.NumberColumn(format="%.5g"),
                                 "Lags": st.column_config.NumberColumn(format="%d")},
                  alt=f"ADF and KPSS results for {sample.lower()} at the 5% significance level")
-    evidence, explanation = diagnostics.joint_stationarity(adf, kpss)
-    st.caption(explanation)
-    return evidence
 
 
-def show_history(series):
-    if series.empty:
-        return
-    st.subheader(series.name)
+def show_period(series):
     description = period(series)
     if len(series) > 1:
         gaps = series.index.to_series().diff().dt.days
         description += f" · Days between observations · Min {gaps.min():g}   Max {gaps.max():g}"
     st.caption(description)
-    evidence = []
-    for i, (figure, values) in enumerate(diagnostics.history(series)):
-        st.echarts_chart(figure, height=315, theme=None, alt=figure["yAxis"]["name"] + " by date")
-        st.text(diagnostics.summary(values))
-        if page == "spread":
-            evidence.append(show_stationarity(values, "Levels" if i == 0 else "First differences"))
-    if evidence:
+
+
+def plot_history(series, **options):
+    figure = diagnostics.history(series, **options)
+    st.echarts_chart(figure, height=315, theme=None, alt=figure["yAxis"]["name"] + " by date")
+
+
+def show_history(series):
+    st.subheader(series.name)
+    show_period(series)
+    plot_history(series)
+    st.text(diagnostics.summary(series))
+    show_changes(series)
+
+
+def show_changes(series):
+    changes = diagnostics.changes(series)
+    plot_history(series, differences=changes)
+    st.text(diagnostics.summary(changes))
+    return changes
+
+
+def show_full(full, periods, sample):
+    st.subheader("Full history", help=(
+        "RV uses the Harvey, Leybourne and Taylor (HLT) test for level breaks at 5%. The search excludes the outer 15% "
+        "at each end. Dashed lines mark estimated breaks and horizontal lines show sample means. "
+        "HLT cannot establish stationarity. RV approximates critical values and the adjustment factor "
+        "between published sample sizes by linear interpolation in 1/T, including the asymptotic limit. "
+        "Choosing dates after inspecting this history makes subsequent tests exploratory. "
+        "A pass permits model research and does not establish a profitable trade."
+    ))
+    plot_history(full, periods=periods, sample=sample)
+    if state.splits is None:
+        st.caption(f"HLT unavailable · {state.hlt_error}")
+    elif not state.splits:
+        st.caption("No level break detected at 5%")
+    else:
+        n = len(state.splits)
+        st.caption(f"{n} estimated level break{'s' if n != 1 else ''} · "
+                   f"Sample means and standard deviations ({full.attrs['unit']})")
+        columns = {name: st.column_config.NumberColumn(format="%.6g") for name in ("Mean", "Std. dev.")}
+        st.dataframe(periods, hide_index=True, column_config=columns,
+                     alt="Observed dates, sample means and standard deviations by estimated period")
+
+
+def show_sample(series, sample, tests, evidence, reason):
+    show_period(sample)
+    if len(series) == 2:
+        show_correlation(sample, *series)
+    st.text(diagnostics.summary(sample))
+    show_stationarity(tests, "Levels")
+    st.text(f"FAIL · {reason}" if reason else "PASS · Continue to Diagnostics")
+    with st.expander("First differences"):
+        changes = show_changes(sample)
+        differences = selected_tests(changes, differences=True)
+        show_stationarity(differences, "First differences")
+        support, explanation = diagnostics.joint_stationarity(*differences)
+        st.caption(explanation)
         st.subheader("Order of integration")
-        st.text(diagnostics.integration_order(*evidence))
+        st.text(diagnostics.integration_order(evidence, support))
+
+
+def screen(series, full):
+    identity = (inputs, hlt.SPECIFICATION)
+    if identity != state.get("inputs"):
+        reset_source()
+        state.inputs = identity
+        state.tests = {}
+        try:
+            state.splits = hlt.breaks(full)
+        except ValueError as exc:
+            state.splits, state.hlt_error = None, str(exc)
+        state.periods = diagnostics.period_stats(full, state.splits) if state.splits is not None else None
+
+    history = st.container() if page == "spread" else None
+    sample = select_period(full)
+    bounds = None if sample is None else full.index.slice_locs(sample.index[0], sample.index[-1])
+    changed = bounds != state.get("bounds")
+    if changed:
+        state.pop("frequency", None)
+        state.bounds = bounds
+    tests = (None, None)
+    if sample is not None:
+        select_frequency(sample)
+        tests = selected_tests(sample)
+    evidence, reason = diagnostics.stationarity_gate(tests, state.splits, bounds)
+    if changed or reason:
+        clear_results()
+    if history is not None:
+        with history:
+            show_full(full, state.periods, sample)
+        if sample is not None:
+            show_sample(series, sample, tests, evidence, reason)
+    return sample, reason
 
 
 def show_individual(series):
@@ -314,7 +417,7 @@ def show_estimate(series):
     st.subheader("Ornstein–Uhlenbeck")
     st.latex(r"dS_t=\kappa(\mu-S_t)\,dt+\sigma\,dW_t")
     if not series.attrs["frequency"]:
-        st.info("Choose Data frequency on Sources & Dates before estimating OU.")
+        st.info("Choose Data frequency on Sources before estimating OU.")
     if st.button("Estimate OU", key="estimate", type="primary", disabled=not series.attrs["frequency"]):
         clear_results()
         try:
@@ -587,40 +690,32 @@ with st.container(width=1050):
         st.title(PAGES[page])
         if on_sources:
             st.button("Refresh files", icon=":material/refresh:")
-    inputs = []  # Ordered file digests, columns, units, parsing choices and date bounds.
-    source_panel = st.empty()  # Use a single prompt on pages that require a fit.
-    with source_panel.container():
-        try:
-            series, active = load_series()
-        except (OSError, ValueError) as exc:
-            st.error(str(exc))
-            stop()
-    if active is None or inputs != state.get("inputs"):
-        clear_results()
-        state.pop("frequency", None)
-        state.inputs = inputs if active is not None else None
-        if active is not None:
-            state.pop("selected_leg", None)
-    if active is not None:
-        select_frequency(active)
-    paired = len(series) == 2
-    sidebar(active)
+    inputs = []  # Ordered file digests, columns, units and parsing choices.
+    try:
+        series, full = load_series()
+    except (OSError, ValueError) as exc:
+        st.error(str(exc))
+        stop()
+
+    if full is None:
+        reset_source()
+        sample, reason = None, "Select a valid spread."
+    else:
+        sample, reason = screen(series, full)
+    if page in RESEARCH and reason:
+        state.page = "sources" if full is None else "spread"
+        st.rerun()
+    sidebar(sample, locked=reason is not None)
 
     if page == "individual":
         show_individual(series)
-    elif page in ("distributions", "passage") and "fit" not in state:
-        source_panel.info(FIT_REQUIRED)
-    elif active is None:
-        st.stop()
-    elif page == "spread":
-        if paired:
-            show_correlation(active, *series)
-        show_history(active)
     elif page in ("diagnostics", "estimation"):
-        show_diagnostics(active, paired)
+        show_diagnostics(sample, len(series) == 2)
     elif page == "precision":
-        show_precision(active)
+        show_precision(sample)
+    elif page in ("distributions", "passage") and "fit" not in state:
+        st.info(FIT_REQUIRED)
     elif page == "distributions":
-        show_distributions(active)
+        show_distributions(sample)
     elif page == "passage":
-        show_passage(active)
+        show_passage(sample)

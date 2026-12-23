@@ -6,10 +6,12 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from statsmodels.datasets import macrodata, sunspots
 from streamlit.testing.v1 import AppTest
 
 import data
 import diagnostics as diag
+import hlt
 import models
 
 
@@ -17,6 +19,8 @@ TREASURY = "US_Treasury_2000-2025.csv"
 REFERENCE_DATES = (date(2005, 1, 3), date(2025, 12, 31))
 FORECAST_COLUMNS = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)"]
 SHARPE_COLUMNS = ["Sharpe ratio", "Annualized Sharpe ratio"]
+SIX_QUOTES = b"date,x\n2024-01-02,1\n2024-01-03,2\n2024-01-05,4\n2024-01-06,3\n2024-01-09,2\n2024-01-10,1"
+STATIONARY = ((-4, 0, .01, "", True), (.1, 0, .10, ">", False))
 
 
 def dashboard():
@@ -36,6 +40,14 @@ def select(app, label, value):
 
 def click(app, key):
     app.button(key=key).click().run()
+    if app.exception:
+        raise AssertionError(app.exception[0].value)
+
+
+def custom_dates(app, dates):
+    click(app, "spread")
+    select(app, "Analysis period", "Custom dates")
+    app.date_input[0].set_value(dates).run()
     if app.exception:
         raise AssertionError(app.exception[0].value)
 
@@ -65,7 +77,34 @@ def plotted(chart):
     return next(iter(chart.datasets.values()))
 
 
+def observed(chart):
+    frame = plotted(chart)
+    return pd.Series(frame.value.to_numpy(), index=pd.to_datetime(frame.iloc[:, 0], unit="ms"))
+
+
 class DataChecks(unittest.TestCase):
+    def test_single_series_spread(self):
+        with (patch.object(data, "local_files", return_value=["a.csv"]),
+              patch.object(data, "read_local", return_value=SIX_QUOTES),
+              patch.object(diag, "stationarity", wraps=diag.stationarity) as tests):
+            app = dashboard()
+            open_files(app, "a.csv")
+            level, change = histories(app)
+            self.assertFalse(app.dataframe)
+            click(app, "spread")
+            for chart, call, expected in zip(app.echarts_chart, tests.call_args_list, (level, change), strict=True):
+                pd.testing.assert_frame_equal(plotted(chart), expected)
+                np.testing.assert_array_equal(call.args[0], expected.value)
+            self.assertEqual(app.selectbox(key="analysis_period").options, ["Full history", "Custom dates"])
+            self.assertNotIn("markLine", app.echarts_chart[0].spec["series"][0])
+            self.assertIn("HLT unavailable · fewer than 150 observations in the full history",
+                          [c.value for c in app.main.caption])
+            self.assertFalse(any("Pearson" in text.value for text in app.text))
+            self.assertEqual(app.dataframe[0].value["p-value"].tolist(), ["0.41468", "p > 0.10"])
+            self.assertEqual(app.main.text[-1].value, "Inconclusive")
+            self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+            self.assertNotIn("fit", app.session_state)
+
     def test_inferred_frequency_and_gaps(self):
         for freq, code in zip(data.FREQUENCIES, ("B", "W", "MS", "QS", "YS")):
             dates = pd.date_range("2020-01-03", periods=5, freq=code)
@@ -134,7 +173,7 @@ class DataChecks(unittest.TestCase):
             click(app, "individual")
             self.assertEqual(len(app.tabs), 2)
             self.assertEqual(len(app.echarts_chart), 2)
-            click(app, "diagnostics")
+            click(app, "spread")
             self.assertFalse(app.echarts_chart)
             self.assertIn("units", app.warning[0].value)
             click(app, "sources")
@@ -142,10 +181,8 @@ class DataChecks(unittest.TestCase):
             select(app, "Unit Y", "%")
             click(app, "spread")
             self.assertEqual(plotted(app.echarts_chart[0]).value.tolist(), [22, 19.1, 17.9])
-            click(app, "diagnostics")
-            self.assertEqual([len(plotted(c)) for c in app.echarts_chart], [2, 0])
-            self.assertEqual(plotted(app.echarts_chart[0])["count"].tolist(), [1, 1])
-            self.assertEqual(app.dataframe[0].value.Observations.tolist(), [1] + [0] * 8 + [1])
+            self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+            self.assertIn("fewer than 150 observations", " ".join(c.value for c in app.caption))
 
     def test_file_first_refresh_and_failed_read(self):
         files = {"a.csv": b"date,note,x,empty\n2024-01-01,a,0,.\n2024-01-02,b,-1,", "bad.csv": b"bad"}
@@ -182,27 +219,90 @@ class DataChecks(unittest.TestCase):
             select(app, "Unit X", "bp")
             select(app, "Unit Y", "bp")
             period = (date(2024, 1, 3), date(2024, 1, 5))
-            app.date_input[0].set_value(period[:1]).run()
-            self.assertFalse(app.echarts_chart or app.exception)
+            self.assertFalse(app.date_input)
+            custom_dates(app, period[:1])
+            full = plotted(app.echarts_chart[0])
+            self.assertEqual(full.value.tolist(), [1, 3, 6, 0])
+            self.assertTrue(app.button(key="diagnostics").disabled)
             app.date_input[0].set_value(period).run()
-            self.assertEqual([c.value.tolist() for c in histories(app)],
-                             [[6, 5, 9], [-1, 4], [2, 3], [1], [3, 6], [3]])
-            self.assertIn("1.0000", app.text[0].value)
-            click(app, "sources")
+            pd.testing.assert_frame_equal(plotted(app.echarts_chart[0]), full)
+            self.assertEqual(plotted(app.echarts_chart[1]).value.tolist(), [3])
+            self.assertIn(diag.summary(pd.Series([3, 6])), [t.value for t in app.text])
+            self.assertTrue(any("1.0000" in t.value for t in app.text))
             app.date_input[0].set_value((date(2024, 1, 6), date(2024, 1, 7))).run()
-            self.assertTrue(app.info)
-            self.assertFalse(app.echarts_chart or app.exception)
+            self.assertFalse(app.exception or app.dataframe)
+            pd.testing.assert_frame_equal(plotted(app.echarts_chart[0]), full)
             app.date_input[0].set_value((period[1], period[1])).run()
-            click(app, "spread")
-            self.assertTrue(app.text[0].value.endswith("—"))
+            self.assertTrue(any("Pearson" in t.value and t.value.endswith("—") for t in app.text))
             for table in app.dataframe:
                 self.assertTrue(table.value["Decision at 5%"].isna().all())
-            self.assertEqual([c.value for c in app.main.caption[-2:]],
-                             ["Insufficient information to determine stationarity."] * 2)
             self.assertEqual(app.main.text[-1].value, "Inconclusive")
-            click(app, "sources")
-            app.date_input[0].set_value(()).run()
+            select(app, "Analysis period", "Full history")
+            self.assertFalse(app.date_input)
             self.assertEqual([len(c) for c in histories(app)], [5, 4, 4, 3, 4, 3])
+
+
+class BreakChecks(unittest.TestCase):
+    def test_calibration_and_dating(self):
+        for size, expected in [
+            (150, (.712, 17.851, 1.063)), (300, (.697, 17.930, 1.031)),
+            (600, (.692, 17.937, 1.025)), (1200, (.687, 18.210, 1.017)),
+            (np.inf, (.679, 18.550, 1.018)),
+        ]:
+            np.testing.assert_array_equal(hlt.critical_values(size), expected)
+        np.testing.assert_allclose(hlt.critical_values(592), [.6920675675676, 17.9369054054054, 1.0250810810811])
+        np.testing.assert_allclose(hlt.critical_values(2400), [.683, 18.38, 1.0175])
+        self.assertEqual(hlt._windows(592), (88, 503, 44, 88))
+        t = np.array([88, 89, 175, 176, 503])
+        scores = np.array([2., 2., 1.6, 1.4, 1.025])
+        self.assertEqual(hlt._select(t, scores, 88, 1.025), (88, 176))
+        self.assertEqual(hlt._select(t, scores, 88), (88, 176, 503))
+        self.assertEqual(hlt._select(t, scores, 88, 2.), ())
+
+    def test_independent_regression_benchmarks(self):
+        # Independent statsmodels OLS with explicit pulse/step dummies, AR(k) in levels
+        # (pi = sum of AR coefficients minus one) and direct adjacent-window averages.
+        for series, preliminary, scales, splits in [
+            (sunspots.load_pandas().data.SUNACTIVITY.iloc[-220:], (47, 81, 128, 167),
+             ((4, 19.69704649562), (3, 33.98745365300)), (37, 157)),
+            (macrodata.load_pandas().data.tbilrate, (47, 85, 131, 168),
+             ((3, 1.33346553751), (4, 5.65092745919)), ()),
+        ]:
+            values = series.to_numpy()
+            np.testing.assert_allclose(hlt._scales(values, preliminary), scales, rtol=1e-10)
+            with patch.object(hlt, "_scales", wraps=hlt._scales) as estimate:
+                self.assertEqual(hlt.breaks(series), splits)
+                self.assertEqual(estimate.call_count, 1)
+                self.assertEqual(estimate.call_args.args[1], preliminary)
+
+    @unittest.skipUnless(TREASURY in data.local_files(), "Local Treasury CSV unavailable")
+    def test_treasury_break_dates(self):
+        file = data.parse_csv(data.read_local(TREASURY), TREASURY)
+        column = next(p for p, label in file.labels.items() if label == "DGS3MO")
+        full, _ = data.clean(file, column, "%")
+        np.testing.assert_allclose(hlt._scales(full.to_numpy(), (1123, 2179, 4044, 5044)),
+                                   ((3, .04155989181144), (5, 59.1393467622)), rtol=1e-9)
+        splits = hlt.breaks(full)
+        self.assertEqual(splits, (2014, 5526))
+        periods = diag.period_stats(full, splits)
+        self.assertEqual(periods.Observations.tolist(), [2014, 3512, 976])
+        self.assertEqual(periods.Start.tolist()[1:], [date(2008, 1, 23), date(2022, 2, 3)])
+        self.assertEqual(periods.End.tolist()[:2], [date(2008, 1, 22), date(2022, 2, 2)])
+        np.testing.assert_allclose(periods.Mean, [3.26186693148, .538080865604, 4.2812807377])
+        np.testing.assert_allclose(periods["Std. dev."], [1.764981, .757439, 1.407971], atol=1e-6)
+
+    def test_unavailable_and_segment_boundaries(self):
+        with self.assertRaisesRegex(ValueError, "fewer than 150"):
+            hlt.breaks([1.] * 149)
+        for levels in ([1.] * 150, [1.] * 149 + [np.nan], [1.] * 75 + [2.] * 75):
+            with self.assertRaises(ValueError):
+                hlt.breaks(levels)
+        for splits, bounds, allowed in [
+            ((), (0, 20), True), ((20, 40), (20, 40), True), ((20, 40), (19, 40), False),
+            ((20, 40), (20, 41), False), (None, (0, 20), False), ((), None, False), ((), (3, 3), False),
+        ]:
+            _, reason = diag.stationarity_gate(STATIONARY, splits, bounds)
+            self.assertEqual(reason is None, allowed)
 
 
 class DiagnosticChecks(unittest.TestCase):
@@ -244,6 +344,12 @@ class DiagnosticChecks(unittest.TestCase):
             evidence, sentence = diag.joint_stationarity(adf, kpss)
             self.assertIs(evidence, expected)
             self.assertIn(phrase, sentence)
+            decision, reason = diag.stationarity_gate((adf, kpss), (), (1, 15))
+            self.assertIs(decision, expected)
+            self.assertEqual(reason is None, expected is True)
+            if expected is not True:
+                feedback = "Unavailable" if None in (adf, kpss) else "ADF does not reject" if expected is False else phrase
+                self.assertIn(feedback, reason)
         for differences in (True, False, None):
             self.assertEqual(diag.integration_order(True, differences), "Consistent with I(0)")
             self.assertEqual(diag.integration_order(None, differences), "Inconclusive")
@@ -278,36 +384,28 @@ class DiagnosticChecks(unittest.TestCase):
 
     @unittest.skipUnless("T10Y2Y.csv" in data.local_files(), "Local CSV unavailable")
     def test_precomputed_spread_counts(self):
-        app = dashboard()
-        open_files(app, "T10Y2Y.csv")
-        app.date_input[0].set_value(REFERENCE_DATES).run()
-        click(app, "diagnostics")
-        self.assertIn("5,253 observations", app.sidebar.caption[0].value)
-        self.assertFalse(any("FIGURE" in caption.value.upper() for caption in app.caption))
+        file = data.parse_csv(data.read_local("T10Y2Y.csv"), "T10Y2Y.csv")
+        spread = data.date_span(data.clean(file, 1)[0], *REFERENCE_DATES)
+        self.assertEqual(len(spread), 5253)
         for expected in ([127, 319, 571, 979, 692, 573, 709, 454, 451, 377],
                          [162, 461, 1163, 902, 760, 800, 491, 513]):
-            app.number_input[0].set_value(len(expected)).run()
-            counts = app.dataframe[0].value
-            self.assertEqual(counts.Observations.tolist(), expected)
-            for chart in app.echarts_chart:
-                self.assertEqual(plotted(chart)["count"].tolist(), expected)
-                np.testing.assert_array_equal(plotted(chart).level, counts.Midpoint)
-        click(app, "sources")
-        self.assertEqual(app.date_input[0].value, REFERENCE_DATES)
+            table = diag.buckets(spread, len(expected))
+            self.assertEqual(table["count"].tolist(), expected)
+            for figure, caption in diag.estimates(spread, table, False):
+                self.assertNotIn("FIGURE", caption.upper())
+                points = figure["dataset"]["source"]
+                self.assertEqual(points["count"].tolist(), expected)
+                np.testing.assert_array_equal(points.level, table.index)
 
     @unittest.skipUnless("T10Y2Y.csv" in data.local_files(), "Local CSV unavailable")
-    def test_change_and_coefficient_views(self):
+    def test_nonstationary_single_series(self):
         app = dashboard()
         open_files(app, "T10Y2Y.csv")
         select(app, "Unit X", "%")
-        app.date_input[0].set_value((date(2024, 1, 1), date(2024, 12, 31))).run()
-        starts = histories(app)[0].value.iloc[:-1]
-        self.assertFalse(app.dataframe)
-        click(app, "spread")
+        custom_dates(app, (date(2024, 1, 1), date(2024, 12, 31)))
         self.assertFalse(any("Pearson" in text.value for text in app.text))
-        self.assertEqual([h.value for h in app.main.subheader[1:]], [
-            "Stationarity tests · Levels", "Stationarity tests · First differences", "Order of integration"])
-        tests, differences = [t.value for t in app.dataframe]
+        self.assertEqual(app.expander[0].label, "First differences")
+        tests, differences = [t.value for t in app.dataframe[-2:]]
         self.assertEqual(tests.Test.tolist(), ["ADF", "KPSS"])
         np.testing.assert_allclose(tests.Statistic, [-.198316703, 1.896235973])
         self.assertEqual(tests.Lags.tolist(), [2, 10])
@@ -316,49 +414,121 @@ class DiagnosticChecks(unittest.TestCase):
         np.testing.assert_allclose(differences.Statistic, [-12.75521255, .158936022])
         self.assertEqual(differences.Lags.tolist(), [1, 5])
         self.assertEqual(app.main.text[-1].value, "Consistent with I(1)")
-        click(app, "estimation")
-        click(app, "estimate")
-        fit = app.session_state["fit"]
-        table = app.dataframe[0].value
-        self.assertEqual(table.Unit["mu"], "%")
-        self.assertEqual(table.Unit["sigma"], "percentage points per √year")
-        axis = app.echarts_chart[0].spec["xAxis"]
-        for i, chart in enumerate(app.echarts_chart):
-            x, y = np.array(chart.spec["series"][1]["data"]).T
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+        self.assertNotIn("fit", app.session_state)
+
+    @unittest.skipUnless("T10Y2Y.csv" in data.local_files(), "Local CSV unavailable")
+    def test_change_and_coefficient_views(self):
+        # Exercise the numerical references directly, even where page 03 blocks model research.
+        file = data.parse_csv(data.read_local("T10Y2Y.csv"), "T10Y2Y.csv")
+        series = data.clean(file, 1, "%")[0].loc["2024"]
+        starts, fit = series.iloc[:-1], models.fit_ou(series)
+        annual = models.annualize(fit, 252)
+        table = diag.buckets(series)
+        fitted = list(diag.estimates(series, table, False, fit=fit))
+        for i, (chart, _) in enumerate(fitted):
+            x, y = np.array(chart["series"][1]["data"]).T
             np.testing.assert_allclose(x, [starts.min(), starts.max()])
             expected = (1 - fit["b"]) * (fit["mu"] - x) if i == 0 else np.sqrt(fit["v"])
             np.testing.assert_allclose(y, expected)
-        app.segmented_control[0].set_value("Drift and diffusion").run()
-        pd.testing.assert_frame_equal(app.dataframe[0].value, table)
-        for chart in app.echarts_chart:
-            self.assertEqual(chart.spec["xAxis"], axis)
-            self.assertEqual(len(chart.spec["series"]), 1)
-            self.assertEqual(chart.spec["series"][0]["type"], "line")
-        drift, diffusion = map(plotted, app.echarts_chart)
+        charts = [c for c, _ in diag.estimates(series, table, False, annual=annual)]
+        for chart in charts:
+            self.assertEqual(chart["xAxis"], fitted[0][0]["xAxis"])
+            self.assertEqual(len(chart["series"]), 1)
+            self.assertEqual(chart["series"][0]["type"], "line")
+        drift, diffusion = [c["dataset"]["source"] for c in charts]
         self.assertGreater(fit["mu"], starts.max())
-        np.testing.assert_allclose(drift.drift, table.Estimate["k"] * (fit["mu"] - drift.level))
-        np.testing.assert_allclose(drift.level + drift.drift / table.Estimate["k"], fit["mu"])
-        np.testing.assert_allclose(diffusion.diffusion, table.Estimate["sigma"])
-        self.assertIn("markLine", app.echarts_chart[0].spec["series"][0])
-        y_axis = app.echarts_chart[1].spec["yAxis"]
-        self.assertLess(y_axis["min"], table.Estimate["sigma"])
-        self.assertGreater(y_axis["max"], table.Estimate["sigma"])
-
-        click(app, "distributions")
-        self.assertIn("2024-12-31", app.text[0].value)
-        self.assertIn("percentage points", app.dataframe[0].proto.columns)
-        self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": .33}])
-        rows = app.dataframe[0].value
+        np.testing.assert_allclose(drift.drift, annual["k"] * (fit["mu"] - drift.level))
+        np.testing.assert_allclose(drift.level + drift.drift / annual["k"], fit["mu"])
+        np.testing.assert_allclose(diffusion.diffusion, annual["sigma"])
+        self.assertIn("markLine", charts[0]["series"][0])
+        self.assertLess(charts[1]["yAxis"]["min"], annual["sigma"])
+        self.assertGreater(charts[1]["yAxis"]["max"], annual["sigma"])
         n = np.array([5, 10, 21, 42, 63, 126, 189, 252])
-        np.testing.assert_allclose(rows["Expected change"], (fit["mu"] - .33) * (1 - fit["b"]**n))
-        np.testing.assert_allclose(rows.set_index("Horizon").loc["1M", FORECAST_COLUMNS],
+        result, _ = models.conditional_distributions(fit, series.iloc[-1], n)
+        np.testing.assert_allclose(result["change"], (fit["mu"] - .33) * (1 - fit["b"]**n))
+        np.testing.assert_allclose([v[2] for v in result.values()],
                                    [.33206864307, .00206864307, .15949831928, .50517401093, .49482598907])
+
+    def test_periods_and_gate(self):
+        # Observed annual sunspots give two HLT breaks, with different decisions in the first two periods.
+        quotes = sunspots.load_pandas().data.iloc[-220:]
+        raw = quotes.assign(YEAR=quotes.YEAR.astype(int).astype(str) + "-12-31").to_csv(index=False).encode()
+        files = ["sunspots.csv"]
+        self.enterContext(patch.object(data, "local_files", return_value=files))
+        self.enterContext(patch.object(data, "read_local", return_value=raw))
+        detect = self.enterContext(patch.object(hlt, "breaks", wraps=hlt.breaks))
+        tests = self.enterContext(patch.object(diag, "stationarity", wraps=diag.stationarity))
+        app = dashboard()
+        open_files(app, files[0])
+        click(app, "spread")
+        periods = app.selectbox(key="analysis_period")
+        self.assertEqual(periods.value, "Full history")
+        self.assertEqual(periods.options, ["Full history", "1789-12-31 to 1825-12-31",
+                                          "1826-12-31 to 1945-12-31", "1946-12-31 to 2008-12-31", "Custom dates"])
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+        self.assertTrue(any("one estimated segment" in t.value for t in app.text))
+        full = observed(app.echarts_chart[0])
+        table = app.dataframe[0].value
+        self.assertEqual(table.Observations.tolist(), [37, 120, 63])
+        groups = [full.iloc[:37], full.iloc[37:157], full.iloc[157:]]
+        np.testing.assert_allclose(table.Mean, [g.mean() for g in groups])
+        np.testing.assert_allclose(table["Std. dev."], [g.std() for g in groups])
+        dates = plotted(app.echarts_chart[0]).iloc[:, 0]
+        marks = app.echarts_chart[0].spec["series"][0]["markLine"]["data"]
+        self.assertEqual([m["xAxis"] for m in marks if isinstance(m, dict)], dates.iloc[[37, 157]].tolist())
+        means = [[p["coord"] for p in m] for m in marks if isinstance(m, list)]
+        np.testing.assert_allclose(means, [[[dates.iloc[a], g.mean()], [dates.iloc[b], g.mean()]]
+                                           for a, b, g in zip([0, 37, 157], [36, 156, 219], groups)])
+        periods.select(periods.options[1]).run()
+        self.assertIn("PASS · Continue to Diagnostics", [t.value for t in app.text])
+        self.assertFalse(any(b.disabled for b in app.sidebar.button))
+        self.assertNotIn("fit", app.session_state)
+        click(app, "diagnostics")
+        self.assertEqual(app.dataframe[0].value.Observations.sum(), 36)
+        click(app, "estimation")
+        click(app, "estimate")
+        self.assertAlmostEqual(app.session_state["fit"]["b"], .747795073)
+        click(app, "distributions")
+        self.assertIn("1825-12-31", app.text[0].value)
+        self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": 16.6}])
+        click(app, "passage")
+        self.assertAlmostEqual(app.number_input(key="passage_target").value, (16.6 + 16.5291526664) / 2)
+        app.number_input(key="passage_stop").set_value(0.).run()
+        click(app, "spread")
+        app.session_state["simulation"] = app.session_state["passage_result"] = {}
+        select(app, "Analysis period", periods.options[2])
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+        for key in ("fit", "simulation", "passage_result", "passage_target", "passage_stop"):
+            self.assertNotIn(key, app.session_state)
+        pd.testing.assert_series_equal(observed(app.echarts_chart[0]), full)
+        line = app.echarts_chart[0].spec["series"][0]
+        self.assertEqual(line["markLine"]["data"], marks)
+        self.assertEqual(line["markArea"]["data"], [[{"xAxis": dates.iloc[37]}, {"xAxis": dates.iloc[156]}]])
+        pd.testing.assert_frame_equal(app.dataframe[0].value, table)
+        pd.testing.assert_series_equal(observed(app.echarts_chart[1]), groups[1].diff().iloc[1:])
+        # A different calendar range retaining exactly the same observations reuses the tests.
+        custom_dates(app, (date(1826, 1, 1), date(1945, 12, 31)))
+        click(app, "individual")
+        self.assertEqual(len(plotted(app.echarts_chart[0])), len(full))
+        for page in ("diagnostics", "estimation", "precision", "distributions", "passage"):
+            app.session_state["page"] = page
+            app.run()
+            self.assertEqual(app.title[0].value, "Spread")
+            self.assertFalse(app.exception)
+        detect.assert_called_once()
+        np.testing.assert_array_equal(detect.call_args.args[0], full)
+        self.assertEqual([len(c.args[0]) for c in tests.call_args_list], [220, 219, 37, 36, 120, 119])
+        files.clear()
+        app.session_state["page"] = "estimation"
+        app.run()
+        self.assertEqual(app.title[0].value, "Sources")
 
     @unittest.skipUnless({TREASURY, "DGS10.csv", "T10Y2Y.csv"} <= set(data.local_files()), "Local CSVs unavailable")
     def test_treasury_workflow(self):
         app = dashboard()
         self.assertEqual(len(app.sidebar.button), 8)
-        self.assertEqual(app.title[0].value, "Sources & Dates")
+        self.assertEqual(app.title[0].value, "Sources")
         open_files(app, TREASURY)
         self.assertEqual(len(app.selectbox[-1].options), 8)
         select(app, "Series X", "DGS10")
@@ -367,71 +537,66 @@ class DiagnosticChecks(unittest.TestCase):
         select(app, "Unit X", "%")
         select(app, "Unit Y", "%")
         x, y, spread = [c.value for c in histories(app)[::2]]
-        self.assertIn(f"{x.corr(y):.4f}", app.text[0].value)
+        self.assertTrue(any(f"{x.corr(y):.4f}" in text.value for text in app.text))
         click(app, "individual")
         self.assertEqual(app.session_state["leg"], "Y")
         self.assertEqual(diag.buckets(x, 3)["count"].tolist(), [2258, 3359, 884])
         self.assertEqual(spread.iloc[-1], 71)
         self.assertEqual(diag.buckets(spread)["count"].sum(), len(spread)-1)
-        click(app, "estimation")
-        click(app, "estimate")
-        observed = app.dataframe[0].value
-        np.testing.assert_allclose(observed.Estimate, [115.29012802, .0008625848455 * 252,
-                                   3.915011845 * np.sqrt(252), 803.56985656, 803.56985656 / 252])
-        self.assertEqual(observed.Unit["mu"], "bp")
-        self.assertEqual(observed.Unit["half_life"], "trading days")
-        click(app, "diagnostics")
-        self.assertEqual(app.title[0].value, "Diagnostics for Model Selection")
-        self.assertEqual(app.number_input[0].value, 10)
-        drift, diffusion = app.echarts_chart
-        self.assertEqual(drift.spec["xAxis"], diffusion.spec["xAxis"])
-        self.assertEqual(drift.spec["xAxis"]["name"], "Level of spread (bp)")
-        self.assertEqual(drift.spec["yAxis"]["name"], "Average daily change in spread (bp)")
-        self.assertEqual(diffusion.spec["yAxis"]["name"], "Standard deviation of daily change in spread (bp)")
-        self.assertEqual(diffusion.spec["yAxis"]["min"], 0)
-        for n in (10, 8):
-            app.number_input[0].set_value(n).run()
-            self.assertEqual([len(plotted(c)) for c in app.echarts_chart], [n, n])
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
         click(app, "sources")
         self.assertEqual([box.value for box in app.selectbox], [TREASURY, None, "DGS10", "%", "DGS2", "%"])
         self.assertIn("Daily · 252 observations per year", [c.value for c in app.sidebar.caption])
         open_files(app, "DGS10.csv", TREASURY)
         select(app, "Series Y", "DGS2")
         select(app, "Unit X", "%")
-        x, y, full = [c.iloc[:, 0] for c in histories(app)[::2]]
-        np.testing.assert_array_equal(full, np.intersect1d(x, y))
-        click(app, "sources")
-        app.date_input[0].set_value(REFERENCE_DATES).run()
-        views = histories(app)[::2]
-        self.assertEqual([len(c) for c in views], [5253, 5253, 5253])
-        pair = views[-1]
-        tests, differences = [t.value for t in app.dataframe]
+        x, y, full = histories(app)[::2]
+        self.assertNotEqual(len(x), len(y))
+        np.testing.assert_array_equal(full.iloc[:, 0], np.intersect1d(x.iloc[:, 0], y.iloc[:, 0]))
+        custom_dates(app, REFERENCE_DATES)
+        pd.testing.assert_frame_equal(plotted(app.echarts_chart[0]), full)
+        span = slice(*map(pd.Timestamp, REFERENCE_DATES))
+        pair = observed(app.echarts_chart[0]).loc[span]
+        self.assertEqual(len(pair), 5253)
+        np.testing.assert_allclose(plotted(app.echarts_chart[1]).value, pair.diff().iloc[1:])
+        tests, differences = [t.value for t in app.dataframe[-2:]]
         np.testing.assert_allclose(tests.Statistic, [-1.54138482, 4.00828697])
         self.assertEqual(tests.Lags.tolist(), [26, 43])
         np.testing.assert_allclose(differences.Statistic, [-13.43173623, .106882337])
         self.assertEqual(differences.Lags.tolist(), [25, 22])
         self.assertEqual(app.main.text[-1].value, "Consistent with I(1)")
-        click(app, "estimation")
-        click(app, "estimate")
-        click(app, "distributions")
-        self.assertIn("2025-12-31", app.text[0].value)
-        self.assertIn("Future level (bp)", app.echarts_chart[0].spec["xAxis"]["name"])
-        self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": 71}])
-        np.testing.assert_allclose(app.dataframe[0].value.set_index("Horizon").loc["1M", FORECAST_COLUMNS],
-                                   [71.306910599, .306910599, 17.988088457, .506806375, .493193625])
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
+        self.assertNotIn("fit", app.session_state)
+        click(app, "individual")
+        self.assertEqual(len(plotted(app.echarts_chart[0])), len(y))
         click(app, "sources")
         open_files(app, "T10Y2Y.csv")
         select(app, "Unit X", "%")
-        self.assertFalse(app.date_input[0].value)
-        app.date_input[0].set_value(REFERENCE_DATES).run()
-        supplied = histories(app)[0]
-        self.assertEqual((supplied.value.iloc[-1], pair.value.iloc[-1]), (.71, 71))
-        np.testing.assert_array_equal(pair.iloc[:, 0], supplied.iloc[:, 0])
-        np.testing.assert_allclose(pair.value, supplied.value * 100)
+        click(app, "spread")
+        self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
+        supplied = observed(app.echarts_chart[0]).loc[span]
+        self.assertEqual((supplied.iloc[-1], pair.iloc[-1]), (.71, 71))
+        np.testing.assert_array_equal(pair.index, supplied.index)
+        np.testing.assert_allclose(pair, supplied * 100)
         self.assertFalse(app.exception or app.error)
 
 
 class ModelChecks(unittest.TestCase):
+    @unittest.skipUnless({TREASURY, "DGS10.csv"} <= set(data.local_files()), "Local CSVs unavailable")
+    def test_treasury_ou_references(self):
+        file = data.parse_csv(data.read_local(TREASURY), TREASURY)
+        columns = {label: pos for pos, label in file.labels.items()}
+        x, y = [data.clean(file, columns[name], "%")[0] for name in ("DGS10", "DGS2")]
+        full = data.spread(x, y)
+        annual = models.annualize(models.fit_ou(full), 252)
+        np.testing.assert_allclose(list(annual.values()), [115.29012802, .0008625848455 * 252,
+                                   3.915011845 * np.sqrt(252), 803.56985656, 803.56985656 / 252])
+        file = data.parse_csv(data.read_local("DGS10.csv"), "DGS10.csv")
+        pair = data.date_span(data.spread(data.clean(file, 1, "%")[0], y), *REFERENCE_DATES)
+        forecast, _ = models.conditional_distributions(models.fit_ou(pair), pair.iloc[-1], 21)
+        np.testing.assert_allclose([v[0] for v in forecast.values()],
+                                   [71.306910599, .306910599, 17.988088457, .506806375, .493193625])
+
     def test_conditional_likelihood_and_one_step_moments(self):
         levels = np.array([.68, .71, .70, .77, .79, .79, .82, .86])
         x, y = levels[:-1], levels[1:]
@@ -636,27 +801,14 @@ class ModelChecks(unittest.TestCase):
 
 class WorkflowChecks(unittest.TestCase):
     def setUp(self):
-        self.raw = b"date,x\n2024-01-02,1\n2024-01-03,2\n2024-01-05,4\n2024-01-06,3\n2024-01-09,2\n2024-01-10,1"
+        # Isolate the downstream UI from statistical screening on this six-quote fixture.
+        self.raw = SIX_QUOTES
+        self.detect = self.enterContext(patch.object(hlt, "breaks", return_value=()))
+        self.tests = self.enterContext(patch.object(diag, "stationarity", return_value=STATIONARY))
         self.enterContext(patch.object(data, "local_files", return_value=["a.csv"]))
         self.enterContext(patch.object(data, "read_local", side_effect=lambda name: self.raw))
         self.app = dashboard()
         open_files(self.app, "a.csv")
-
-    def test_single_series_spread(self):
-        app = self.app
-        with patch.object(diag, "stationarity", wraps=diag.stationarity) as tests:
-            level, change = histories(app)
-            tests.assert_not_called()
-            with patch.object(diag, "changes", wraps=diag.changes) as changes:
-                click(app, "spread")
-                changes.assert_called_once()
-        for chart, call, expected in zip(app.echarts_chart, tests.call_args_list, (level, change), strict=True):
-            pd.testing.assert_frame_equal(plotted(chart), expected)
-            np.testing.assert_array_equal(call.args[0], expected.value)
-        self.assertFalse(any("Pearson" in text.value for text in app.text))
-        self.assertEqual(app.dataframe[0].value["p-value"].tolist(), ["0.41468", "p > 0.10"])
-        self.assertEqual(app.main.text[-1].value, "Inconclusive")
-        self.assertNotIn("fit", app.session_state)
 
     def test_frequency_follows_the_retained_dates(self):
         app = self.app
@@ -669,7 +821,8 @@ class WorkflowChecks(unittest.TestCase):
         click(app, "individual")
         click(app, "sources")
         self.assertEqual(app.selectbox(key="frequency").value, "Weekly")
-        app.date_input[0].set_value((date(2024, 1, 2), date(2024, 1, 9))).run()
+        custom_dates(app, (date(2024, 1, 2), date(2024, 1, 9)))
+        click(app, "sources")
         self.assertIsNone(app.selectbox(key="frequency").value)
         self.raw = b"date,x\n2024-01-31,1\n2024-02-29,2\n2024-03-31,4\n2024-04-30,3\n2024-05-31,2\n2024-06-30,1"
         app.run()
@@ -748,8 +901,7 @@ class WorkflowChecks(unittest.TestCase):
         self.assertEqual(app.main.text[-1].value, "Current level equals the estimated long-run mean.")
         np.testing.assert_array_equal(app.dataframe[0].value[SHARPE_COLUMNS].to_numpy(), 0)
 
-        click(app, "sources")
-        app.date_input[0].set_value((date(2024, 1, 2), date(2024, 1, 9))).run()
+        custom_dates(app, (date(2024, 1, 2), date(2024, 1, 9)))
         click(app, "distributions")
         self.assertTrue(app.info)
         self.assertFalse(app.echarts_chart or app.dataframe)
@@ -774,6 +926,7 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual(app.segmented_control[0].value, "Density")
             self.assertEqual(len(app.echarts_chart), 1)
             summary, probabilities = [table.value for table in app.dataframe]
+            self.assertIn("Mean hitting time", app.dataframe[0].proto.columns)
             self.assertEqual(summary.Level.tolist(), ["Target", "Long-run mean"])
             self.assertEqual(probabilities.columns.tolist(), ["Horizon", "Target", "Long-run mean"])
             self.assertEqual(len(probabilities), 8)
@@ -795,6 +948,7 @@ class WorkflowChecks(unittest.TestCase):
                 click(app, "run_passage")
             self.assertEqual(len(app.echarts_chart[0].spec["series"]), 2)
             summary, probabilities = [table.value for table in app.dataframe]
+            self.assertIn("Mean hitting time", app.dataframe[0].proto.columns)
             self.assertIn("restricted", summary.Mean.iloc[-1])
             self.assertEqual(summary.Median.iloc[-1], "> 6 months")
             self.assertTrue(probabilities["Stop loss"].iloc[:6].eq(0).all())
@@ -929,7 +1083,10 @@ class WorkflowChecks(unittest.TestCase):
         click(app, "estimation")
         click(app, "estimate")
         self.assertTrue(app.dataframe)
+        self.tests.return_value = (None, None)
         self.raw = self.raw.replace(b"05,4", b"05,5")
         app.run()
-        self.assertFalse(app.dataframe)
+        self.assertEqual(app.title[0].value, "Spread")
+        self.assertEqual(self.detect.call_count, 3)  # Original, changed unit and changed contents.
+        self.assertTrue(all(b.disabled for b in app.sidebar.button[3:]))
         self.assertNotIn("fit", app.session_state)
