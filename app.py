@@ -555,6 +555,7 @@ def show_passage(series):
     number = st.column_config.NumberColumn
     columns = {
         "Value": number(f"Value ({unit})", format="%.7g"),
+        "Mean": "Mean hitting time",
         "Mode": number(format="%.4g", help="Approximate interior peak of the smoothed density. "
                                            "Smoothing requires at least 20 hits at three or more distinct times."),
         "Std. dev.": number(format="%.4g"),
