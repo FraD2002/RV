@@ -65,8 +65,8 @@ def moments(fit, x):
     return (1 - fit["b"]) * (fit["mu"] - x), np.full_like(x, np.sqrt(fit["v"]))
 
 
-def conditional_distributions(fit, x, steps):
-    """Return conditional moments and direction probabilities by horizon, plus stationary variance."""
+def conditional_distributions(fit, x, steps, periods=None):
+    """Return OU forecasts and stationary variance. Supply observations per year for convergence Sharpe ratios."""
     mu, k, v = fit["mu"], fit["k"], fit["v"]
     n = np.array(steps, dtype=float, ndmin=1)
     if n.ndim != 1 or not n.size or not np.isfinite(n).all() or np.any(n <= 0):
@@ -89,7 +89,14 @@ def conditional_distributions(fit, x, steps):
     def cdf(values):
         return np.array([0.5 * math.erfc(-value / math.sqrt(2)) for value in values])
 
-    return dict(mean=mean, change=change, sd=sd, increase=cdf(z), decrease=cdf(-z)), stationary_variance
+    result = dict(mean=mean, change=change, sd=sd, increase=cdf(z), decrease=cdf(-z))
+    if periods is not None:
+        if not np.isfinite(periods) or periods <= 0:
+            raise ValueError("Observations per year must be finite and positive.")
+        # A unit convergence position is long below the mean and short above it.
+        sharpe = np.abs(z)
+        result.update(sharpe=sharpe, annualized_sharpe=sharpe * np.sqrt(periods / n))
+    return result, stationary_variance
 
 
 def annualize(values, periods):

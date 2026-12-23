@@ -410,7 +410,7 @@ def show_distributions(series):
     steps = horizons(frequency)
     x, mu = series.iloc[-1], state.fit["mu"]
     try:
-        result, variance = models.conditional_distributions(state.fit, x, list(steps.values()))
+        result, variance = models.conditional_distributions(state.fit, x, list(steps.values()), periods=steps["1Y"])
     except ValueError as exc:
         st.warning(str(exc))
         return
@@ -436,21 +436,36 @@ def show_distributions(series):
                    "The area to the right of the current level gives the probability of an increase.")
 
     st.subheader("Conditional expectations")
+    if x == mu:
+        st.text("Current level equals the estimated long-run mean.")
+    else:
+        side = "Short" if x > mu else "Long"
+        st.text(f"{side} spread — expected convergence toward the mean.")
+
     table = pd.DataFrame(result)
-    table.columns = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)"]
+    table.columns = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)",
+                     "Sharpe ratio", "Annualized Sharpe ratio"]
     table.insert(0, "Horizon", list(steps))
     change = diagnostics.change_unit(series)
     number = st.column_config.NumberColumn
+    probability = number(format="percent", help="Probabilities refer to the level at the end of each horizon "
+                                               "and assume the fitted parameters are fixed.")
     columns = {
         "Expected level": number(f"Expected level ({unit})", format="%.6g"),
         "Expected change": number(f"Expected change ({change})", format="%+.6g"),
         "Std. dev.": number(f"Std. dev. ({change})", format="%.6g"),
-        "P(increase)": number(format="percent"),
-        "P(decrease)": number(format="percent"),
+        "P(increase)": probability,
+        "P(decrease)": probability,
+        "Sharpe ratio": number(format="%.3f", help="Expected change for the unit convergence position divided "
+                                                   "by the conditional standard deviation over the same horizon."),
+        "Annualized Sharpe ratio": number(format="%.3f", help=(
+            "The Sharpe ratio is multiplied by the square root of the number of holding periods per year. "
+            "This assumes comparable opportunities recur and risk scales with the square root of time.")),
     }
     st.dataframe(table, hide_index=True, column_config=columns,
-                 alt="OU conditional expectations and terminal probabilities")
-    st.caption("Probabilities refer to the level at the end of each horizon and assume the fitted parameters are fixed.")
+                 alt="OU conditional expectations, terminal probabilities and convergence Sharpe ratios")
+    st.caption("Sharpe ratios reflect expected convergence under the fitted OU model. "
+               "Carry, financing and transaction costs are excluded.")
 
 
 st.set_page_config(page_title="Chapter 2 · Mean Reversion", layout="wide")

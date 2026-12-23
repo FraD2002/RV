@@ -14,6 +14,8 @@ import models
 
 TREASURY = "US_Treasury_2000-2025.csv"
 REFERENCE_DATES = (date(2005, 1, 3), date(2025, 12, 31))
+FORECAST_COLUMNS = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)"]
+SHARPE_COLUMNS = ["Sharpe ratio", "Annualized Sharpe ratio"]
 
 
 def dashboard():
@@ -348,7 +350,7 @@ class DiagnosticChecks(unittest.TestCase):
         rows = app.dataframe[0].value
         n = np.array([5, 10, 21, 42, 63, 126, 189, 252])
         np.testing.assert_allclose(rows["Expected change"], (fit["mu"] - .33) * (1 - fit["b"]**n))
-        np.testing.assert_allclose(rows.iloc[2, 1:].astype(float),
+        np.testing.assert_allclose(rows.set_index("Horizon").loc["1M", FORECAST_COLUMNS],
                                    [.33206864307, .00206864307, .15949831928, .50517401093, .49482598907])
 
     @unittest.skipUnless({TREASURY, "DGS10.csv", "T10Y2Y.csv"} <= set(data.local_files()), "Local CSVs unavailable")
@@ -414,7 +416,7 @@ class DiagnosticChecks(unittest.TestCase):
         self.assertIn("2025-12-31", app.text[0].value)
         self.assertIn("Future level (bp)", app.echarts_chart[0].spec["xAxis"]["name"])
         self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": 71}])
-        np.testing.assert_allclose(app.dataframe[0].value.iloc[2, 1:].astype(float),
+        np.testing.assert_allclose(app.dataframe[0].value.set_index("Horizon").loc["1M", FORECAST_COLUMNS],
                                    [71.306910599, .306910599, 17.988088457, .506806375, .493193625])
         click(app, "sources")
         open_files(app, "T10Y2Y.csv")
@@ -457,13 +459,13 @@ class ModelChecks(unittest.TestCase):
         levels = np.array([1., 2., 4., 3., 2., 1.])
         fit, x = models.fit_ou(levels), levels[-1]
         steps = [1, fit["half_life"], 100 * fit["half_life"]]
-        result, variance = models.conditional_distributions(fit, x, steps)
+        result, variance = models.conditional_distributions(fit, x, steps, periods=252)
         np.testing.assert_allclose([result["change"][0], result["sd"][0]], models.moments(fit, x))
         self.assertAlmostEqual(variance, fit["sigma"]**2 / (2 * fit["k"]))
         np.testing.assert_allclose(result["mean"][1:], [(x + fit["mu"]) / 2, fit["mu"]])
         np.testing.assert_allclose(result["sd"][1:]**2, [.75 * variance, variance])
 
-        bp, bp_variance = models.conditional_distributions(models.fit_ou(100 * levels), 100 * x, steps)
+        bp, bp_variance = models.conditional_distributions(models.fit_ou(100 * levels), 100 * x, steps, periods=252)
         self.assertAlmostEqual(bp_variance, 10000 * variance)
         for key in result:
             scale = 100 if key in ("mean", "change", "sd") else 1
@@ -472,7 +474,9 @@ class ModelChecks(unittest.TestCase):
     def test_direction_and_small_tails(self):
         fit = dict(mu=0, k=np.log(2), v=1)
         for x in (-20, 0, 20):
-            result, _ = models.conditional_distributions(fit, x, 1)
+            result, _ = models.conditional_distributions(fit, x, 1, periods=52)
+            self.assertAlmostEqual(result["sharpe"][0], abs(x) / 2)
+            self.assertAlmostEqual(result["annualized_sharpe"][0], abs(x) / 2 * np.sqrt(52))
             up, down = result["increase"][0], result["decrease"][0]
             self.assertAlmostEqual(up + down, 1)
             self.assertEqual(np.sign(result["change"][0]), -np.sign(x))
@@ -481,6 +485,21 @@ class ModelChecks(unittest.TestCase):
                 np.testing.assert_allclose(min(up, down), 7.61985302416047e-24)  # Ten standard deviations.
             else:
                 self.assertEqual((up, down), (.5, .5))
+
+    def test_book_convergence_sharpe(self):
+        # Huggins and Schaller, PDF pp. 104–107. Convert annual parameters to daily observation steps.
+        year = data.FREQUENCIES["Daily"]
+        k = 16.5 / year
+        fit = dict(mu=1.046, k=k, v=28.25**2 * -np.expm1(-2 * k) / (2 * 16.5))
+        result, _ = models.conditional_distributions(fit, 12.35, [5, 21, 63, year], periods=year)
+        raw, annual = result["sharpe"], result["annualized_sharpe"]
+        np.testing.assert_allclose(raw, -result["change"] / result["sd"])
+        # The book rounds the parameters and uses a different week length.
+        np.testing.assert_allclose(raw[:3], [.91, 1.78, 2.26], rtol=.02)
+        np.testing.assert_allclose(annual[:3], [6.56, 6.12, 4.50], rtol=.02)
+        self.assertTrue(np.all(np.diff(raw) > 0))
+        self.assertTrue(np.all(np.diff(annual) < 0))
+        self.assertEqual(raw[-1], annual[-1])
 
     def test_fractional_steps_and_slow_reversion(self):
         fit = dict(mu=2, k=1e-18, v=4)
@@ -574,6 +593,22 @@ class WorkflowChecks(unittest.TestCase):
         click(app, "estimate")
         self.assertEqual(app.dataframe[0].value.Unit["half_life"], "months")
 
+    def test_sharpe_annualization_by_frequency(self):
+        app = self.app
+        for frequency in data.FREQUENCIES:
+            with self.subTest(frequency=frequency):
+                select(app, "Data frequency", frequency)
+                click(app, "estimation")
+                click(app, "estimate")
+                click(app, "distributions")
+                table = app.dataframe[0].value
+                weeks = [252/5, 252/10] if frequency == "Daily" else [52, 26]
+                factors = np.sqrt([*weeks, 12, 6, 4, 2, 4/3, 1])
+                raw = table["Expected change"] / table["Std. dev."]
+                np.testing.assert_allclose(table["Sharpe ratio"], raw)
+                np.testing.assert_allclose(table["Annualized Sharpe ratio"], raw * factors)
+                click(app, "sources")
+
     def test_distributions_and_sample_change(self):
         app = self.app
         click(app, "distributions")
@@ -591,11 +626,14 @@ class WorkflowChecks(unittest.TestCase):
         self.assertTrue(any("between observations" in c.value for c in app.caption))
         table, = app.dataframe
         rows = table.value
+        self.assertEqual(rows.columns.tolist(), ["Horizon", *FORECAST_COLUMNS, *SHARPE_COLUMNS])
+        self.assertEqual(app.main.text[-1].value, "Long spread — expected convergence toward the mean.")
         labels = ["1W", "2W", "1M", "2M", "3M", "6M", "9M", "1Y"]
         self.assertEqual(rows.Horizon.tolist(), labels)
         n = np.array([12/52, 24/52, 1, 2, 3, 6, 9, 12])
         np.testing.assert_allclose(rows["Expected level"], fit["mu"] + (1 - fit["mu"]) * fit["b"]**n)
-        np.testing.assert_allclose(rows.iloc[2, 2:4].astype(float), models.moments(fit, 1))
+        month = rows.set_index("Horizon").loc["1M", ["Expected change", "Std. dev."]]
+        np.testing.assert_allclose(month, models.moments(fit, 1))
 
         chart, = app.echarts_chart
         lines = chart.spec["series"]
@@ -610,6 +648,19 @@ class WorkflowChecks(unittest.TestCase):
             self.assertAlmostEqual(x.iloc[y.argmax()], mean)
             self.assertAlmostEqual(y.max(), 1 / (sd * np.sqrt(2 * np.pi)))
             np.testing.assert_allclose([x.min(), x.max()], [mean - 4 * sd, mean + 4 * sd])
+
+        # Reflect the fitted mean around the current level of 1, then place it at equilibrium.
+        app.session_state["fit"] = dict(fit, mu=2 - fit["mu"])
+        app.run()
+        self.assertEqual(app.main.text[-1].value, "Short spread — expected convergence toward the mean.")
+        short = app.dataframe[0].value
+        np.testing.assert_allclose(short[SHARPE_COLUMNS], rows[SHARPE_COLUMNS])
+        np.testing.assert_allclose(short["Expected change"], -rows["Expected change"])
+        np.testing.assert_allclose(short["P(decrease)"], rows["P(increase)"])
+        app.session_state["fit"] = dict(fit, mu=1)
+        app.run()
+        self.assertEqual(app.main.text[-1].value, "Current level equals the estimated long-run mean.")
+        np.testing.assert_array_equal(app.dataframe[0].value[SHARPE_COLUMNS].to_numpy(), 0)
 
         click(app, "sources")
         app.date_input[0].set_value((date(2024, 1, 2), date(2024, 1, 9))).run()
