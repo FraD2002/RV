@@ -1,4 +1,4 @@
-"""Histories, bucket diagnostics, fitted OU curves, precision and distributions."""
+"""Histories, bucket diagnostics, fitted models, precision and distributions."""
 
 from decimal import Decimal
 from math import ceil
@@ -146,6 +146,10 @@ def integration_order(levels, differences):
     return "Inconclusive"
 
 
+def _bucket_labels(series, upper):
+    return np.searchsorted(np.asarray(upper)[:-1], series.iloc[:-1], side="left")
+
+
 def buckets(series, count=10):
     """Group each subsequent change by its starting level. Shared edges belong on the left."""
     if count < 1:
@@ -159,7 +163,7 @@ def buckets(series, count=10):
     # Keep quoted boundaries exact, e.g. 4.70 must not fall to the right of 4.70.
     edges = [low + (high - low) * i / count for i in range(count + 1)]
     bounds = np.array(edges, dtype=float)
-    labels = np.searchsorted(bounds[1:-1], starts, side="left")
+    labels = _bucket_labels(series, bounds[1:])
     groups = changes(series).groupby(labels)
     table = groups.agg(count="size", drift="mean", diffusion="std").reindex(range(count))
     table["count"] = table["count"].fillna(0).astype(int)
@@ -286,6 +290,28 @@ def _limits(figure, values, from_zero=False):
         figure["yAxis"]["min"] = 0
 
 
+def _fitted_changes(series, table, bounds, fit):
+    """Use one-step innovation SDs for level-only models and mixture SDs for GARCH."""
+    if "params" not in fit:
+        return [(bounds, y) for y in models.moments(fit, bounds)]
+
+    p = fit["params"]
+    x = np.linspace(*bounds, 201)
+    if bounds[0] < p["m"] < bounds[1]:
+        x = np.unique(np.append(x, p["m"]))  # Include the threshold kink exactly.
+    change = models.expected_change(x, fit["mean"], p, fit["scale"])
+    if fit["variance"] in ("constant", "quadratic"):
+        sd = np.sqrt(p["omega"] + p.get("q", 0) * (x - p["m"])**2)
+        return (x, change), (x, sd)
+
+    # Total variance in each interval is E[h] + Var[a], with equal transition weights.
+    labels = _bucket_labels(series, table.upper)
+    groups = pd.DataFrame(dict(a=fit["change"], h=fit["h"])).groupby(labels)
+    variance = groups.h.mean() + groups.a.var(ddof=0)
+    keep = np.flatnonzero(table["count"] >= 2)
+    return (x, change), (table.index[keep], np.sqrt(variance.loc[keep]))
+
+
 def estimates(series, table, paired, fit=None, steps=False, annual=None):
     """Show one-step changes or the annual OU coefficients on the same starting range."""
     name = "spread" if paired else series.name
@@ -307,7 +333,8 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
         yield g, "Instantaneous volatility is constant across starting levels."
         return
 
-    moments = models.moments(fit, bounds) if fit is not None else None
+    fitted = _fitted_changes(series, table, bounds, fit) if fit is not None else None
+    garch = fit is not None and fit.get("variance") in ("garch", "combined")
     change = change_label(series, name)
     diamond = dict(type="scatter", symbol="diamond", symbolSize=10, itemStyle=dict(color="#454545"),
                    label=dict(show=True, position="right", distance=3, offset=[0, -9], formatter="n={@count}",
@@ -319,10 +346,18 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
         supported = table.dropna(subset=[field])
         figure = chart(supported[[field, "count"]], axis, label, diamond)
         extent = [[0], supported[field]]
-        if moments is not None:
-            points = [[x, y] for x, y in zip(bounds, moments[i])]
-            figure["series"].append(dict(silent=True, data=points, **line))
-            extent.append(moments[i])
+        if fitted is not None:
+            levels, values = fitted[i]
+            style = line
+            if field == "diffusion" and garch and len(levels):
+                label = "Fitted SD by starting interval"
+                style = dict(type="scatter", name=label, symbol="circle", symbolSize=13,
+                             itemStyle=dict(color="transparent", borderColor="#2563eb", borderWidth=2))
+                figure["legend"] = dict(data=[label], selectedMode=False, top=0)
+            if len(levels):
+                points = [[x, y] for x, y in zip(levels, values)]
+                figure["series"].append(dict(silent=True, data=points, **style))
+                extent.append(values)
         elif steps and not supported.empty:
             rows = supported[["lower", "upper", field]].itertuples(index=False)
             segments = [dict(coords=[[a, y], [b, y]]) for a, b, y in rows]
@@ -337,6 +372,8 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
             figure["series"][0]["markLine"] = zero_line()
         else:
             caption = "Each standard deviation requires at least two observations."
+            if garch and not repeated.empty:
+                caption += " Circles combine variance forecasts before each move with the variation in expected changes."
             if len(table) > 1:
                 counts = table["count"]
                 caption += f" Lowest bucket · n={counts.iloc[0]:,}. Highest bucket · n={counts.iloc[-1]:,}."

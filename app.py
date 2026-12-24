@@ -22,7 +22,7 @@ PAGES = {
     "passage": "First Passage Times",
 }
 RESEARCH = set(PAGES) - {"sources", "individual", "spread"}
-FIT_REQUIRED = "Estimate OU on page 05 first."
+FIT_REQUIRED = "Fit a model on page 05 first."
 VIEWS = ("Observed and fitted changes", "Drift and diffusion")
 PERIODS = {"Daily": "trading days", "Weekly": "weeks", "Monthly": "months", "Quarterly": "quarters", "Annual": "years"}
 state = st.session_state
@@ -187,7 +187,8 @@ def selected_tests(sample, *, differences=False):
 
 
 def clear_results():
-    for key in ("fit", "simulation", "view", "passage_result", "passage_target", "passage_stop", "passage_view"):
+    for key in ("selection", "benchmark", "fit", "view", "simulation", "simulations", "parameter",
+                "passage_result", "passage_target", "passage_stop", "passage_view", "passage_count", "passage_years"):
         state.pop(key, None)
 
 
@@ -397,56 +398,171 @@ def show_correlation(series, x, y):
     st.text(f"Pearson correlation of X and Y levels on common dates · {correlation}")
 
 
-def show_parameters(series, summary=None):
-    labels = {
-        "mu": ("Long-run mean", "μ", series.attrs["unit"]),
-        "k": ("Speed of mean reversion", "κ", "per year"),
-        "sigma": ("Instantaneous volatility", "σ", f"{diagnostics.change_unit(series)} per √year"),
-        "half_life": ("Half-life", "H", observation_unit(series)),
-        "half_life_years": ("Half-life", "H", "years"),
-    }
+MEAN_LABELS = {"linear": "Linear mean", "cubic": "Cubic with linear tails", "threshold": "Threshold",
+               "smooth": "Smooth transition"}
+VARIANCE_LABELS = {"constant": "Constant variance", "quadratic": "Quadratic variance",
+                   "garch": "GARCH(1,1)", "combined": "GARCH(1,1) with level effect"}
+
+
+def innovations(student):
+    return "Student-t" if student else "Gaussian"
+
+
+def show_discrete(fit):
+    mean, variance, p = fit["mean"], fit["variance"], fit["params"]
+    st.subheader(f"{MEAN_LABELS[mean]} · {VARIANCE_LABELS[variance]} · {innovations(fit['student'])}")
+    r = "r_0"
+    if mean != "linear":
+        w = {"cubic": r"\min(u^2/9,1)", "threshold": r"\mathbf{1}_{u\geq 0}",
+             "smooth": r"(1-e^{-0.65u^2})"}[mean]
+        r = rf"\big[r_0+(r_1-r_0){w}\big]"
+    h = r"\omega"
+    if "alpha" in p:
+        h += r"+\alpha\varepsilon_{t-1}^2+\beta h_{t-1}"
+    if "q" in p:
+        h += r"+q d^2"
+    st.latex(rf"x_t=m+{r}d+\varepsilon_t,\quad \varepsilon_t=\sqrt{{h_t}}\,z_t,\quad h_t={h}")
+    note = "Discrete time · d is the previous level minus m. Innovations z have mean zero and variance one."
+    if mean != "linear":
+        note += f" u = d/s, where s is the starting-level standard deviation ({fit['scale']:.6g})."
+    st.caption(note)
+
+
+def show_parameters(series, fit, summary=None):
+    unit, change = series.attrs["unit"], diagnostics.change_unit(series)
     periods = data.FREQUENCIES[series.attrs["frequency"]]
-    estimates = models.annualize(state.fit, periods)
+    if "params" not in fit:
+        labels = {
+            "mu": ("Long-run mean", "μ", unit),
+            "k": ("Speed of mean reversion", "κ", "per year"),
+            "sigma": ("Instantaneous volatility", "σ", f"{change} per √year"),
+            "half_life": ("Half-life", "H", observation_unit(series)),
+            "half_life_years": ("Half-life", "H", "years"),
+        }
+        estimates = models.annualize(fit, periods)
+    else:
+        mean = fit["mean"]
+        slopes = {"linear": ("Persistence", ""), "threshold": ("Persistence below m", "Persistence above m"),
+                  "cubic": ("Central persistence", "Tail persistence"),
+                  "smooth": ("Central persistence", "Limiting persistence")}[mean]
+        labels = {
+            "m": ("Long-run mean" if mean == "linear" else "Zero-drift level", "m", unit),
+            "r0": (slopes[0], "r₀", "per step"),
+            "r1": (slopes[1], "r₁", "per step"),
+            "omega": ("Variance intercept", "ω", f"({change})²"),
+            "alpha": ("Past shock", "α", "dimensionless"),
+            "beta": ("Past variance", "β", "dimensionless"),
+            "q": ("Level effect", "q", "dimensionless"),
+            "nu": ("Degrees of freedom", "ν", "dimensionless"),
+            "half_life": ("Half-life", "H", "observations"),
+        }
+        estimates = {key: fit["params"][key] for key in labels if key in fit["params"]}
+        if mean == "linear":
+            estimates["half_life"] = fit["half_life"]
     values = pd.DataFrame([(*labels[key], estimate) for key, estimate in estimates.items()],
                           index=list(estimates), columns=["Parameter", "Symbol", "Unit", "Estimate"])
     if summary is not None:
         stats = models.annualize(dict(zip(models.PARAMETERS, summary)), periods)
         values[["Bootstrap SE", "2.5% quantile", "97.5% quantile"]] = pd.DataFrame(stats).T
     numbers = {col: st.column_config.NumberColumn(format="%.6g") for col in values.columns[3:]}
-    st.dataframe(values, hide_index=True, column_config=numbers, alt="OU estimates, reporting units and half-life")
+    st.dataframe(values, hide_index=True, column_config=numbers, alt="Parameter estimates and reporting units")
     return values
 
 
 def show_estimate(series):
-    st.subheader("Ornstein–Uhlenbeck")
-    st.latex(r"dS_t=\kappa(\mu-S_t)\,dt+\sigma\,dW_t")
     if not series.attrs["frequency"]:
-        st.info("Choose Data frequency on Sources before estimating OU.")
-    if st.button("Estimate OU", key="estimate", type="primary", disabled=not series.attrs["frequency"]):
+        st.info("Choose Data frequency on Sources before fitting a model.")
+    if st.button("Fit model", key="estimate", type="primary", disabled=not series.attrs["frequency"]):
         clear_results()
         try:
-            state.fit = models.fit_ou(series)
+            with st.spinner("Fitting conditional models and testing linearity…"):
+                state.selection = models.select_model(series)
         except ValueError as exc:
             st.warning(str(exc))
-    if "fit" not in state:
-        return
-    st.caption("Exact conditional maximum likelihood")
-    values = show_parameters(series)
+            return None, None
+        result = state.selection
+        if not result["provisional"] and models.is_ou(result["winner"]):
+            state.fit = result["ou"]
+    if "selection" not in state:
+        st.caption("Estimation starts with the exact Ornstein–Uhlenbeck (OU) benchmark.")
+        return None, None
+
+    result = state.selection
+    fit = result["winner"]
+    if fit is None:
+        st.warning(result["warning"])
+        return None, None
+    if models.is_ou(fit):
+        st.subheader("Ornstein–Uhlenbeck")
+        st.latex(r"dS_t=\kappa(\mu-S_t)\,dt+\sigma\,dW_t")
+        st.caption("Exact conditional maximum likelihood")
+    else:
+        show_discrete(fit)
+    if result["warning"]:
+        st.warning(result["warning"])
+    if not models.is_ou(fit):
+        show_parameters(series, fit)
+        return fit, None
+
+    values = show_parameters(series, result["ou"])
     note = "Half-life is the time for the expected level to move halfway toward the long-run mean."
     if observation_unit(series) == "trading days":
         note += f" The book uses calendar days. Here a year is {data.FREQUENCIES['Daily']} trading days."
     st.caption(note)
     view = st.segmented_control("Chart view", VIEWS, default=VIEWS[0], required=True, key="view",
                                 label_visibility="collapsed", persist_state="session")
-    if view == VIEWS[1]:
-        return values.Estimate
+    return result["ou"], values.Estimate if view == VIEWS[1] else None
+
+
+def show_selection(result):
+    with st.expander("Model selection details"):
+        test = result["test"]
+        if test["pvalue"] is None:
+            st.text("Linearity test unavailable. " + test["reason"])
+        else:
+            decision = "Rejected" if test["reject"] else "Not rejected"
+            st.text(f"Linear one-step conditional mean · {decision} at 5% · p = {test['pvalue']:.6g}")
+        statistic = "—" if test["statistic"] is None else f"{test['statistic']:.6g}"
+        st.caption(f"Spline score {statistic} · {test['valid']} valid draws of 999 · Seed {test['seed']}. "
+                   "The recursive wild bootstrap preserves residual magnitudes and approximates variance feedback. "
+                   "High persistence, serial correlation, level effects and short samples can distort this test.")
+        st.caption("Conditional likelihood uses every adjacent pair. The initial variance and squared shock are "
+                   "fixed at the OU one-step innovation variance. Student-t innovations have unit variance. "
+                   "A Gaussian limit uses the simpler Gaussian fit as degrees of freedom approach infinity.")
+        table = pd.DataFrame([
+            (r["stage"], MEAN_LABELS[r["mean"]], VARIANCE_LABELS[r["variance"]], innovations(r["student"]),
+             r["k"], r["ll"], r["bic"], r["delta"], r["status"]) for r in result["rows"]
+        ], columns=["Stage", "Mean", "Variance", "Innovations", "k", "Log likelihood", "BIC", "Δ BIC", "Fit status"])
+        numbers = {col: st.column_config.NumberColumn(format="%.4f") for col in table.columns[5:8]}
+        st.dataframe(table, hide_index=True, placeholder="—", column_config=numbers,
+                     alt="Conditional likelihood, parameter count and BIC for each attempted fit")
+        if result["variance_notes"]:
+            st.caption(" ".join(result["variance_notes"]) + " Negative changes favour the added terms for the "
+                       "selected mean and innovations. The comparisons use GARCH versus constant variance, "
+                       "then GARCH with a level effect versus GARCH alone.")
+        st.caption("Lower BIC ranks higher in sample. Δ BIC measures the gap from the best comparable fit. "
+                   "The staged search can miss the overall minimum. Boundary estimates and nonlinear terms "
+                   "complicate interpretation. Predictive performance has not been tested.")
+
+
+def require_ou():
+    if "fit" not in state:
+        if "selection" not in state or state.selection["ou"] is None:
+            st.info(FIT_REQUIRED)
+        else:
+            st.info("Pages 06–08 require OU. The selection on page 05 will stay unchanged.")
+            st.button("Use OU benchmark", key="use_ou", on_click=state.update,
+                      kwargs=dict(fit=state.selection["ou"], benchmark=True))
+        st.stop()
+    if state.get("benchmark"):
+        st.subheader("OU benchmark")
 
 
 def show_diagnostics(series, paired):
     empirical = page == "diagnostics"
     if empirical:
         st.number_input("Number of buckets", 1, 1000, 10, key="buckets", width=200, persist_state="session")
-    annual = None if empirical else show_estimate(series)
+    fit, annual = (None, None) if empirical else show_estimate(series)
     try:
         table = diagnostics.buckets(series, state.get("buckets", 10))
     except ValueError as exc:
@@ -463,16 +579,14 @@ def show_diagnostics(series, paired):
             values.columns = ["Lower bound", "Upper bound", "Midpoint", "Observations", "Mean change", "Std. dev."]
             st.dataframe(values, hide_index=True, placeholder="—",
                          alt="Subsequent changes by starting interval, including empty buckets")
-    fit = None if empirical else state.get("fit")
     for figure, caption in diagnostics.estimates(series, table, paired, fit=fit, steps=steps, annual=annual):
         plots.echarts_chart(figure, height=335, theme=None, alt=figure["yAxis"]["name"] + " by starting level")
         plots.caption(caption)
+    if not empirical and "selection" in state:
+        show_selection(state.selection)
 
 
 def show_precision(series):
-    if "fit" not in state:
-        st.info(FIT_REQUIRED)
-        return
     with st.container(horizontal=True, vertical_alignment="bottom"):
         count = st.number_input("Number of simulations", min_value=1, value=10_000, key="simulations",
                                 width=220, persist_state="session", on_change=state.pop, args=("simulation", None))
@@ -493,7 +607,7 @@ def show_precision(series):
         return
     st.caption("The table shows quantiles of the refitted estimates. "
                "Their sample standard deviation is the bootstrap standard error.")
-    values = show_parameters(series, result["summary"])
+    values = show_parameters(series, state.fit, result["summary"])
     refits = dict(zip(models.PARAMETERS, result["refits"].T))
     samples = models.annualize(refits, data.FREQUENCIES[series.attrs["frequency"]])
     labels = values.Parameter + " (" + values.Unit + ")"
@@ -715,11 +829,11 @@ with st.container(width=1050):
         show_individual(series)
     elif page in ("diagnostics", "estimation"):
         show_diagnostics(sample, len(series) == 2)
-    elif page == "precision":
-        show_precision(sample)
-    elif page in ("distributions", "passage") and "fit" not in state:
-        st.info(FIT_REQUIRED)
-    elif page == "distributions":
-        show_distributions(sample)
-    elif page == "passage":
-        show_passage(sample)
+    elif page in ("precision", "distributions", "passage"):
+        require_ou()
+        if page == "precision":
+            show_precision(sample)
+        elif page == "distributions":
+            show_distributions(sample)
+        else:
+            show_passage(sample)
