@@ -227,7 +227,7 @@ def _starts(keys, p, initial):
         yield trial
 
 
-def _maximize(x, initial, mean, keys, starts):
+def _maximize(x, initial, mean, keys, starts, *, check_variance=False):
     """Fit one family by conditional MLE in centered, unit-SD coordinates."""
     bounds = [_BOUNDS[key] for key in keys]
 
@@ -254,6 +254,8 @@ def _maximize(x, initial, mean, keys, starts):
                 raise ValueError("Likelihood check failed")
             _check_design(x[:-1], mean, fit["params"])
             if best is None or fit["ll"] > best["ll"]:
+                if check_variance:
+                    _check_variance_design(x, initial, fit)
                 best = fit
                 best["bounds"] = [key for key, value, (low, high) in zip(keys, result.x, bounds)
                                   if high is not None and (high - value < 1e-7 or (low and value - low < 1e-7))]
@@ -304,15 +306,6 @@ def _best(fits):
                                     tuple(VARIANCES).index(f["variance"]), f["student"]))
 
 
-def _variance_notes(rows, winner):
-    scores = {r["variance"]: r["bic"] for r in rows if r["mean"] == winner["mean"]
-              and r["student"] == winner["student"] and r["bic"] is not None}
-    for label, base, extra in (("Past shocks", "constant", "garch"), ("Additional level effect", "garch", "combined")):
-        if base in scores and extra in scores:
-            diff = scores[extra] - scores[base]
-            yield f"{label} · BIC change {diff:+.3g}."
-
-
 def _sample(series):
     """Recompute the shape scale and the fixed OU initialization for this history."""
     index = getattr(series, "index", None)
@@ -357,14 +350,10 @@ def refit(series, fit):
         raise _Unidentified("Too few transitions")
     p = fit["params"].copy()
     p.update(m=(p["m"] - center) / scale, omega=p["omega"] / scale**2)
-    candidate = _maximize(x, initial, mean, keys, _starts(keys, p, initial))
-    # If the infinite-ν limit improves the objective, retry close to that boundary.
-    # Every optimization still estimates all parameters of the Student-t family.
-    if student and candidate["ll"] <= _log_likelihood(np.diff(x) - candidate["change"], candidate["h"]):
-        start = _encode(dict(candidate["params"], nu=_MAX_NU), initial)
-        candidate = _maximize(x, initial, mean, keys, [start])
-    if "alpha" in keys:
-        _check_variance_design(x, initial, candidate)
+    starts = list(_starts(keys, p, initial))
+    if student:
+        starts.append(_encode(dict(p, nu=_MAX_NU), initial))
+    candidate = _maximize(x, initial, mean, keys, starts, check_variance="alpha" in keys)
     candidate.update(mean=mean, variance=variance, student=student)
     result = _original_fit(candidate, levels, ou, center, scale)
     if student and (result.get("status") == "Effectively Gaussian" or
@@ -427,9 +416,7 @@ def select_model(series):
             minimum = min(row["bic"] for row in scored)
             for row in scored:
                 row["delta"] = row["bic"] - minimum
-        notes = list(_variance_notes(rows, winner)) if winner else []
-        return dict(ou=ou, test=test, rows=rows, winner=winner, provisional=provisional,
-                    warning=warning, variance_notes=notes)
+        return dict(ou=ou, test=test, rows=rows, winner=winner, provisional=provisional, warning=warning)
 
     if len(fits) <= 1:
         return report("Model selection unavailable. No alternative could be compared with OU.")
@@ -582,8 +569,8 @@ def forecast_moments(series, fit, steps):
     return m + gap, variance
 
 
-def conditional_distributions(fit, x, steps, periods=None):
-    """Return OU forecasts and stationary variance. Supply observations per year for convergence Sharpe ratios."""
+def conditional_distributions(fit, x, steps):
+    """Return exact OU forecasts and stationary variance in observation units."""
     mu, k, v = fit["mu"], fit["k"], fit["v"]
     n = np.array(steps, dtype=float, ndmin=1)
     if n.ndim != 1 or not n.size or not np.isfinite(n).all() or np.any(n <= 0):
@@ -605,12 +592,7 @@ def conditional_distributions(fit, x, steps, periods=None):
     def cdf(values):
         return np.array([0.5 * math.erfc(-value / math.sqrt(2)) for value in values])
 
-    result = dict(mean=mean, change=change, sd=sd, increase=cdf(z), decrease=cdf(-z))
-    if periods is not None:
-        if not np.isfinite(periods) or periods <= 0:
-            raise ValueError("Observations per year must be finite and positive.")
-        result.update(trade_ratios(result, n, periods, np.sign(mu - x)))
-    return result, stationary_variance
+    return dict(mean=mean, change=change, sd=sd, increase=cdf(z), decrease=cdf(-z)), stationary_variance
 
 
 def stationary_sample(fit, seed=42, max_window=32_768):
@@ -745,7 +727,9 @@ def forecast(series, fit, steps, simulations=10_000, seed=42):
 
 def trade_ratios(values, steps, periods, direction, carry=None, cost=None):
     """Signed unit-spread ratios. Adjustments accrue for the full holding period."""
-    years = np.asarray(steps, dtype=float) / periods
+    if not np.isfinite(periods) or periods <= 0:
+        raise ValueError("Observations per year must be finite and positive.")
+    years = np.array(steps, dtype=float, ndmin=1) / periods
     gain = values["change"] * (np.nan if direction is None else direction)
     sd = values["sd"]
 

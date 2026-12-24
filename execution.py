@@ -130,23 +130,33 @@ def _paired_interval(pnl, seed):
     return np.quantile(np.concatenate(draws), [.025, .975])
 
 
-def _confirm(rule, samples, limit, tolerance, seed):
-    hold, chosen = samples
-    base = _summary(hold, limit, tolerance)
-    check = _summary(chosen, limit, tolerance)
+def _confirm(feasible, samples, fit, limit, tolerance, seed):
+    rule = feasible[0]["rule"]
+    fresh = {name: _summary(sample, limit, tolerance) for name, sample in zip(("Hold", rule), samples)}
+    check = fresh.get(rule)
+    heavy = rule != "Hold" and fit.get("params", {}).get("nu", math.inf) <= 4
     low = high = diff = None
-    if check["ratio"] is not None and base["ratio"] is not None:
-        diff = check["ratio"] - base["ratio"]
-        low, high = _paired_interval(np.stack([hold["pnl"], chosen["pnl"]]), seed)
-    if check["status"] != "Feasible":
-        status = check["status"] + " on confirmation."
+    if rule != "Hold" and check and check["ratio"] is not None and fresh["Hold"]["ratio"] is not None:
+        diff = check["ratio"] - fresh["Hold"]["ratio"]
+        if not heavy:
+            low, high = _paired_interval(np.stack([s["pnl"] for s in samples]), seed)
+
+    only_hold = rule == "Hold" and len(feasible) == 1
+    status = "Hold was the only eligible rule." if only_hold else f"{rule} led the initial ranking."
+    if check and check["status"] != "Feasible":
+        status += f" {check['status']} on fresh paths."
     elif rule == "Hold":
-        status = "Hold ranked first."
+        if check:
+            status += " Hold passed the fresh risk check."
+    elif diff is None:
+        status += " Hold's ratio is undefined on fresh paths."
     elif low is None or high is None or low <= 0 <= high:
-        status = "The difference from hold is unstable."
+        status += " The fresh comparison with Hold is inconclusive."
     else:
-        status = "Higher ratio than hold on confirmation." if low > 0 else "Lower ratio than hold on confirmation."
-    return dict(rule=rule, difference=diff, low=low, high=high, breach=check["breach"], status=status)
+        first, second = (rule, "Hold") if low > 0 else ("Hold", rule)
+        status = f"The fresh comparison favours {first} over {second}."
+    return dict(rule=rule, difference=diff, low=low, high=high, breach=check and check["breach"],
+                fresh=fresh, heavy=heavy, status=status)
 
 
 def compare(series, fit, steps, periods, direction, *, reference=None, target=None, stop=None,
@@ -189,7 +199,10 @@ def compare(series, fit, steps, periods, direction, *, reference=None, target=No
             row.setdefault(key, None)
     rows.sort(key=lambda r: (r["status"] != "Feasible", -(r["ratio"] or 0)))
     confirmation = None
-    if rows[0]["status"] == "Feasible":
-        best = rows[0]
-        confirmation = _confirm(best["rule"], evaluate([baseline, best], 2), limit, tolerance, seed)
+    feasible = [row for row in rows if row["status"] == "Feasible"]
+    if feasible:
+        paired = feasible[0] is not baseline
+        rules = [baseline, feasible[0]] if paired else [baseline]
+        samples = evaluate(rules, 2) if paired or limit is not None else []
+        confirmation = _confirm(feasible, samples, fit, limit, tolerance, seed)
     return dict(rows=rows, mean=mean, sd=sd, band=band, confirmation=confirmation)

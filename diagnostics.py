@@ -437,6 +437,11 @@ def aligned_legs(x, y, unit):
     return _lines(values, "", f"Aligned levels ({unit})")
 
 
+def reference_label(fit):
+    return {"linear": "Long-run mean", "threshold": "Zero-drift level"}.get(
+        fit.get("mean", "linear"), "Stationary centre")
+
+
 def distance_chart(series, fit):
     starts = series.to_numpy()[:-1]
     distance = models.reference(fit) - starts
@@ -445,8 +450,7 @@ def distance_chart(series, fit):
         fitted = models.expected_change(grid, fit["mean"], fit["params"], fit["scale"])
     else:
         fitted = models.moments(fit, grid)[0]
-    label = "Long-run mean" if fit.get("mean", "linear") == "linear" else "Zero-drift level"
-    axis = dict(type="value", name=f"{label} minus starting level ({change_unit(series)})",
+    axis = dict(type="value", name=f"{reference_label(fit)} minus starting level ({change_unit(series)})",
                 nameLocation="middle", nameGap=34, scale=True)
     points = pd.Series(np.diff(series), index=pd.Index(distance, name="distance"), name="change")
     figure = chart(points, axis, f"Next change ({change_unit(series)})",
@@ -472,17 +476,17 @@ def strategy_chart(result, row, entry, clock, unit):
 def sharpe_chart(steps, ratios, clock):
     frame = pd.DataFrame({"Holding period": ratios["sharpe"], "Annualized": ratios["annualized_sharpe"]},
                          index=pd.Index(steps, name="steps"))
-    return _lines(frame, clock.capitalize(), "Convergence Sharpe ratio")
+    return _lines(frame, clock.capitalize(), "Signed Sharpe ratio")
 
 
 def terminal_chart(samples, curve, kde, unit):
-    """Normalized terminal histogram, model density and optional bandwidth comparison."""
+    """Normalized terminal histogram and KDE, with an exact density if available."""
     height, edges = np.histogram(samples, bins="sturges", density=True)
     axis = dict(type="value", name=f"Future level ({unit})", nameLocation="middle", nameGap=34, scale=True)
     values = pd.Series(height, index=(edges[:-1] + edges[1:]) / 2, name="density")
     figure = chart(values, axis, "Probability density",
                    dict(type="bar", barWidth="100%", name="Terminal draws", itemStyle=dict(color="#b3cde9")))
-    for name, points, color in (("Model density", curve, "#2563eb"), ("KDE", kde, "#008497")):
+    for name, points, color in (("Exact density", curve, "#2563eb"), ("KDE", kde, "#008497")):
         if points is not None:
             figure["series"].append(dict(type="line", name=name, showSymbol=False, lineStyle=dict(color=color),
                                          data=np.column_stack(points).tolist()))
@@ -492,15 +496,10 @@ def terminal_chart(samples, curve, kde, unit):
 
 
 def densities(curves, current, unit):
-    """Render exact normal parameters or supplied numerical density coordinates."""
+    """Plot the density coordinates shared with the terminal detail chart."""
     points, lines = {}, []
     low = high = current
-    for name, (mean, sd) in curves.items():
-        if np.isscalar(mean):
-            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-                level, density = models.normal_grid(mean, sd)
-        else:
-            level, density = mean, sd
+    for name, (level, density) in curves.items():
         if not np.isfinite([level, density]).all() or np.any(np.diff(level) <= 0):
             raise ValueError(f"The {name} density exceeds the available numerical precision.")
         low, high = min(low, level[0]), max(high, level[-1])
