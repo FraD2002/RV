@@ -1,10 +1,12 @@
 """Execution on common observation-date paths with fixed entry information."""
 
-import math
-
 import numpy as np
 
 import models
+
+
+STOP_TYPES = ("No stop", "Fixed level", "Moving 2 SD band")
+SIZE_RULES = ("One unit", "Capped scaling")
 
 
 def _moments(series, fit, steps, simulations, seed):
@@ -29,33 +31,6 @@ def _moments(series, fit, steps, simulations, seed):
     return mean, variance
 
 
-def _rules(entry, reference, direction, target, stop, band):
-    yield dict(rule="Hold", target=None, stop=None, moving=False, scaled=False, status="Feasible")
-    targets = {}
-    for i in (25, 50, 75, 100):
-        value = reference if i == 100 else entry + (reference - entry) * (i / 100)
-        if target is not None and math.isclose(value-entry, target-entry, rel_tol=1e-14):
-            value = target
-        targets.setdefault(value, f"{i}%")
-    if target is not None:
-        targets.setdefault(target, "Custom")
-    stops = [("No stop", None, False)]
-    if stop is not None and direction * (entry - stop) > 0:
-        stops.append(("Fixed stop", stop, False))
-    stops.append(("Moving band", None, True))
-
-    # Stable sorting preserves this order for tied ratios.
-    for scaled in (False, True):
-        for label, barrier, moving in stops:
-            for level, name in targets.items():
-                if direction * (level - entry) <= 0:
-                    continue
-                overlap = moving and np.any(direction * (level - band) <= 0)
-                sizing = "Scaled" if scaled else "One unit"
-                yield dict(rule=f"{name} · {label} · {sizing}", target=level, stop=barrier, moving=moving,
-                           scaled=scaled, status="Overlapping barriers" if overlap else "Feasible")
-
-
 def _account(paths, rules, band, direction, cap, carry_step, cost):
     """Update all rules (rows) on the same market paths (columns)."""
     target = np.array([r["target"] if r["target"] is not None else direction * np.inf for r in rules])[:, None]
@@ -75,7 +50,10 @@ def _account(paths, rules, band, direction, cap, carry_step, cost):
 
     for j in range(1, horizon + 1):
         level = paths[:, j]
-        pnl += weight * (direction * (level - paths[:, j-1]) + carry_step)
+        # Mark one-unit trades from entry so equal exits cannot acquire spurious risk from rounding.
+        unit = direction * (level - paths[:, 0]) + j * carry_step - cost
+        change = direction * (level - paths[:, j-1]) + carry_step
+        pnl = np.where((weight > 0) & ~scaled, unit, pnl + weight * change)
         remaining = direction * (target - level)
         hit = remaining <= 0
         stopped = direction * (level - np.where(moving, band[j-1], stop)) <= 0
@@ -104,7 +82,7 @@ def _summary(sample, limit, tolerance):
     if not np.isfinite([mean, sd, dd.mean()]).all():
         raise ValueError("Execution statistics exceeded numerical precision.")
     breach = None if limit is None else (dd > limit).mean()
-    status = "Feasible" if sd > 0 else "Undefined ratio"
+    status = "" if sd > 0 else "Undefined ratio"
     if breach is not None and breach > tolerance:
         status = "Drawdown limit exceeded"
     return dict(mean=mean, sd=sd, se=sd / np.sqrt(len(pnl)), ratio=mean / sd if sd > 0 else None,
@@ -114,95 +92,62 @@ def _summary(sample, limit, tolerance):
                 turnover=sample["turnover"].mean(), peak=sample["peak"].mean())
 
 
-def _paired_interval(pnl, seed):
-    """Percentile interval for the difference in ratios, resampling whole paired paths."""
-    rng = np.random.default_rng([seed, 5, 1])
-    n = pnl.shape[1]
-    batch = max(1, 200_000 // n)
-    draws = []
-    for i in range(0, 499, batch):
-        sample = pnl[:, rng.integers(n, size=(min(499-i, batch), n))]
-        sd = sample.std(axis=2, ddof=1)
-        if np.any(np.ptp(sample, axis=2) == 0) or not np.isfinite(sd).all():
-            return None, None
-        baseline, chosen = sample.mean(axis=2) / sd
-        draws.append(chosen - baseline)
-    return np.quantile(np.concatenate(draws), [.025, .975])
+def validate_plan(entry, steps, direction, *, target=None, stop_type, stop=None, size_rule, cap=None):
+    """Check the analyst's instructions before drawing paths."""
+    if direction not in (-1, 1):
+        raise ValueError("Choose a direction.")
+    if stop_type not in STOP_TYPES:
+        raise ValueError("Choose a stop type.")
+    if size_rule not in SIZE_RULES:
+        raise ValueError("Choose a size rule.")
+    if steps is None or not np.isfinite(steps) or steps < 1 or steps != int(steps):
+        raise ValueError("Use a positive whole number of observations for the holding period.")
+    if not all(np.isfinite(v) for v in (entry, target, stop, cap) if v is not None):
+        raise ValueError("Levels and the size cap must be finite.")
+    if target is not None and direction * (target - entry) <= 0:
+        raise ValueError("The target must be above entry for a long position or below entry for a short position.")
+    if stop_type == "Fixed level":
+        if stop is None or direction * (stop - entry) >= 0:
+            raise ValueError("Enter a fixed stop below entry for a long position or above entry for a short position.")
+    elif stop is not None:
+        raise ValueError("Choose Fixed level to use a stop level.")
+    if size_rule == "Capped scaling":
+        if target is None or cap is None or cap < 1:
+            raise ValueError("Capped scaling requires a profit target and a size cap of at least one.")
+    elif cap is not None:
+        raise ValueError("Choose Capped scaling to use a size cap.")
 
 
-def _confirm(feasible, samples, fit, limit, tolerance, seed):
-    rule = feasible[0]["rule"]
-    fresh = {name: _summary(sample, limit, tolerance) for name, sample in zip(("Hold", rule), samples)}
-    check = fresh.get(rule)
-    heavy = rule != "Hold" and fit.get("params", {}).get("nu", math.inf) <= 4
-    low = high = diff = None
-    if rule != "Hold" and check and check["ratio"] is not None and fresh["Hold"]["ratio"] is not None:
-        diff = check["ratio"] - fresh["Hold"]["ratio"]
-        if not heavy:
-            low, high = _paired_interval(np.stack([s["pnl"] for s in samples]), seed)
-
-    only_hold = rule == "Hold" and len(feasible) == 1
-    status = "Hold was the only eligible rule." if only_hold else f"{rule} led the initial ranking."
-    if check and check["status"] != "Feasible":
-        status += f" {check['status']} on fresh paths."
-    elif rule == "Hold":
-        if check:
-            status += " Hold passed the fresh risk check."
-    elif diff is None:
-        status += " Hold's ratio is undefined on fresh paths."
-    elif low is None or high is None or low <= 0 <= high:
-        status += " The fresh comparison with Hold is inconclusive."
-    else:
-        first, second = (rule, "Hold") if low > 0 else ("Hold", rule)
-        status = f"The fresh comparison favours {first} over {second}."
-    return dict(rule=rule, difference=diff, low=low, high=high, breach=check and check["breach"],
-                fresh=fresh, heavy=heavy, status=status)
-
-
-def compare(series, fit, steps, periods, direction, *, reference=None, target=None, stop=None,
-            cap=2., carry=0., cost=0., limit=None, tolerance=.05, simulations=10_000, seed=42):
-    """Rank the preset rules, then compare the leader and hold on fresh paired paths."""
+def evaluate(series, fit, steps, periods, direction, *, target=None, stop_type, stop=None, size_rule, cap=None,
+             carry=0., cost=0., limit=None, tolerance=.05, simulations=10_000, seed=42):
+    """Evaluate the specified plan and a one-unit hold on the same observation paths."""
     entry = np.asarray(series, dtype=float)[-1]
-    if reference is None:
-        reference = models.reference(fit)
-    values = [entry, reference, cap, carry, cost, tolerance, periods, steps, simulations]
-    if not np.isfinite(values + [v for v in (target, stop, limit) if v is not None]).all():
-        raise ValueError("Execution settings must be finite.")
-    if direction not in (-1, 1) or cap < 1 or cost < 0 or periods <= 0:
-        raise ValueError("Choose a side, a size cap of at least one, nonnegative costs and a valid frequency.")
-    if not 0 <= tolerance <= 1 or (limit is not None and limit < 0):
+    validate_plan(entry, steps, direction, target=target, stop_type=stop_type, stop=stop, size_rule=size_rule, cap=cap)
+    if not np.isfinite([periods, carry, cost, tolerance, simulations]).all() or periods <= 0 or cost < 0:
+        raise ValueError("Use finite settings, a positive frequency and nonnegative costs.")
+    if not 0 <= tolerance <= 1 or (limit is not None and (not np.isfinite(limit) or limit < 0)):
         raise ValueError("Use a nonnegative drawdown limit and a probability between zero and one.")
-    if steps < 1 or steps != int(steps) or simulations < 2 or simulations != int(simulations):
-        raise ValueError("Choose at least one whole observation and at least two paths.")
+    if simulations < 2 or simulations != int(simulations):
+        raise ValueError("Choose at least two paths.")
     steps, simulations = int(steps), int(simulations)
     mean, variance = _moments(series, fit, steps, simulations, seed)
     sd = np.sqrt(variance)
     band = mean - 2 * direction * sd
     if not np.isfinite(band).all():
         raise ValueError("The stop schedule is outside numerical precision.")
+    moving = stop_type == "Moving 2 SD band"
+    if moving and target is not None and np.any(direction * (target - band) <= 0):
+        raise ValueError("The moving stop reaches or crosses the target during the holding period.")
 
-    def evaluate(rules, stream):
-        paths = models.path_batches(series, fit, steps, simulations, seed, stream=stream)
-        parts = [_account(batch[i:i+10_000], rules, band, direction, cap, carry / periods, cost)
-                 for batch in paths for i in range(0, len(batch), 10_000)]
-        if sum(part["pnl"].shape[1] for part in parts) != simulations:
-            raise ValueError("Incomplete execution simulation.")
-        return [{k: np.concatenate([part[k][i] for part in parts]) for k in parts[0]} for i in range(len(rules))]
-
-    rows = list(_rules(entry, reference, direction, target, stop, band))
-    eligible = [r for r in rows if r["status"] == "Feasible"]
-    baseline = rows[0]
-    for row, sample in zip(eligible, evaluate(eligible, 0)):
+    rows = [dict(rule="Your plan", target=target, stop=stop, moving=moving, scaled=size_rule == "Capped scaling")]
+    if target is not None or stop_type != "No stop":
+        rows.append(dict(rule="Hold to horizon", target=None, stop=None, moving=False, scaled=False))
+    paths = models.path_batches(series, fit, steps, simulations, seed)
+    parts = [_account(batch[i:i+10_000], rows, band, direction, cap or 1., carry / periods, cost)
+             for batch in paths for i in range(0, len(batch), 10_000)]
+    if sum(part["pnl"].shape[1] for part in parts) != simulations:
+        raise ValueError("Incomplete execution simulation.")
+    for i, row in enumerate(rows):
+        sample = {k: np.concatenate([part[k][i] for part in parts]) for k in parts[0]}
         row.update(_summary(sample, limit, tolerance))
-    for row in rows:
-        for key in baseline:
-            row.setdefault(key, None)
-    rows.sort(key=lambda r: (r["status"] != "Feasible", -(r["ratio"] or 0)))
-    confirmation = None
-    feasible = [row for row in rows if row["status"] == "Feasible"]
-    if feasible:
-        paired = feasible[0] is not baseline
-        rules = [baseline, feasible[0]] if paired else [baseline]
-        samples = evaluate(rules, 2) if paired or limit is not None else []
-        confirmation = _confirm(feasible, samples, fit, limit, tolerance, seed)
-    return dict(rows=rows, mean=mean, sd=sd, band=band, confirmation=confirmation)
+    return dict(rows=rows, mean=mean, sd=sd, band=band)

@@ -192,7 +192,12 @@ def selected_tests(sample, *, differences=False):
 
 def clear_execution():
     state.pop("execution_result", None)
-    state.pop("inspect_rule", None)
+
+
+def change_direction():
+    state.pop("carry", None)
+    state.pop("passage_direction", None)
+    clear_execution()
 
 
 def clear_passage():
@@ -206,12 +211,12 @@ def clear_forecast():
 
 
 def clear_derived():
-    for key in ("fit", "trade", "simulation", "simulations", "parameter", "refit_seed",
+    for key in ("fit", "simulation", "simulations", "parameter", "refit_seed",
                 "forecast", "forward_count", "forward_seed", "ou_draws", "detail_horizon", "use_stationary",
                 "passage_result", "passage_target", "passage_stop", "passage_view", "passage_count",
                 "passage_seed", "passage_steps", "passage_grid", "passage_level", "passage_direction",
                 "passage_probability", "passage_from", "passage_to", "side", "carry", "cost", "size_cap",
-                "drawdown_limit", "tolerance", "execution_result", "inspect_rule"):
+                "drawdown_limit", "tolerance", "execution_result", "stop_type", "size_rule", "show_sharpe"):
         state.pop(key, None)
 
 
@@ -619,38 +624,26 @@ def position(series):
     if fit.get("mean") == "threshold" and mean is not None and math.isfinite(mean):
         if page != "precision":
             st.checkbox(f"Use simulated stationary mean ({mean:.6g}) as reference", key="use_stationary",
-                        persist_state="session")
+                        persist_state="session", on_change=state.pop, args=("passage_result", None))
         if state.get("use_stationary"):
             reference, label = mean, "Stationary mean"
-    else:
-        state.pop("use_stationary", None)
+    elif state.pop("use_stationary", False):
+        state.pop("passage_result", None)
 
-    side = {"Long": 1, "Short": -1}.get(state.get("side"), np.sign(reference - x) or None)
-    if state.get("trade") != (reference, side):
-        if "trade" in state and state.trade[1] != side:
-            for key in ("carry", "passage_stop", "passage_direction"):
-                state.pop(key, None)
-            if state.trade[0] == reference:
-                state.pop("cost", None)
-        state.trade = reference, side
-        state.pop("passage_target", None)
-        clear_passage()
-    direction = {1: "Long spread", -1: "Short spread", None: "No convergence signal"}[side]
     clock = observation_unit(series)
     timing = f"Half-life {fit['half_life']:.5g} {clock}" if "half_life" in fit else f"Time in {clock}"
-    st.text(f"{series.index[-1]:%Y-%m-%d} · Entry {x:.7g} {series.attrs['unit']} · "
-            f"{label} {reference:.7g} · {direction} · {timing}")
-    return reference, label, side
+    unit = series.attrs["unit"]
+    st.text(f"{series.index[-1]:%Y-%m-%d} · Current level {x:.7g} {unit} · {label} {reference:.7g} {unit} · {timing}")
+    sides = {"Long spread": 1, "Short spread": -1}
+    if page != "precision":
+        st.selectbox("Direction", list(sides), index=None, placeholder="No position",
+                     key="side", width=265, persist_state="session", on_change=change_direction)
+    return reference, label, sides.get(state.get("side"))
 
 
-def barrier_inputs(series, reference):
-    unit, x = series.attrs["unit"], series.iloc[-1]
-    settings: dict = dict(format="%.12g", persist_state="session", on_change=clear_passage)
-    with st.container(horizontal=True):
-        target = st.number_input(f"Target level ({unit})", value=float(x + .5 * (reference - x)),
-                                 key="passage_target", **settings)
-        stop = st.number_input(f"Stop loss (optional) · {unit}", value=None, key="passage_stop", **settings)
-    return target, stop
+def barrier_input(series, label, key):
+    return st.number_input(f"{label} · {series.attrs['unit']}", value=None, format="%.12g",
+                           key=key, persist_state="session", on_change=clear_passage)
 
 
 def path_inputs(prefix, reset):
@@ -660,21 +653,16 @@ def path_inputs(prefix, reset):
     return count, seed
 
 
-def monitoring_inputs(series):
-    with st.container(horizontal=True):
-        steps = st.number_input(f"Maximum horizon ({observation_unit(series)})", 1,
-                                value=data.FREQUENCIES[series.attrs["frequency"]], key="passage_steps",
-                                on_change=clear_passage, persist_state="session")
-        return steps, *path_inputs("passage", clear_passage)
+def horizon_input(series, label):
+    return st.number_input(f"{label} ({observation_unit(series)})", 1, value=data.FREQUENCIES[series.attrs["frequency"]],
+                           key="passage_steps", on_change=clear_passage, persist_state="session")
 
 
 def trade_inputs(series):
     unit = diagnostics.change_unit(series)
     with st.container(horizontal=True):
-        st.selectbox("Direction", ["Long", "Short"], index=None, placeholder="Toward the reference",
-                     key="side", persist_state="session")
         carry = st.number_input(f"Annual net carry ({unit})", value=None, key="carry", format="%.6g",
-                                on_change=clear_execution, persist_state="session")
+                                disabled=not state.get("side"), on_change=clear_execution, persist_state="session")
         cost = st.number_input(f"One-way cost per unit ({unit})", min_value=0., value=None, key="cost",
                                format="%.6g", on_change=clear_execution, persist_state="session")
     st.caption("Signed carry includes rolldown and pull-to-par net of financing. Blank inputs are excluded. "
@@ -859,7 +847,7 @@ def show_distributions(series):
                 details.warning(str(exc))
         samples = state.get("ou_draws")
 
-    ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], side, carry, cost)
+    ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], side, carry, cost) if side else {}
     with output:
         st.subheader("Unconditional and conditional densities")
         if curves:
@@ -885,9 +873,10 @@ def show_distributions(series):
         for key in table.columns[4:]:
             columns[key] = number(format="percent" if key.startswith("P(") else "%.3f")
         st.dataframe(table, hide_index=True, column_config=columns, placeholder="—",
-                     alt="Conditional moments, terminal probabilities and signed unit-spread Sharpe ratios")
-        st.caption("Signed Sharpe excludes carry and costs unless adjusted. Annualization assumes repeatable "
-                   "opportunities and square-root time scaling. A dash indicates no side or undefined risk.")
+                     alt="Conditional moments and terminal probabilities by horizon")
+        if side:
+            st.caption("Signed Sharpe excludes carry and costs unless adjusted. Annualization assumes repeatable "
+                       "opportunities and square-root time scaling. A dash indicates undefined risk.")
     with details:
         if side is not None and st.checkbox("Show Sharpe curves", key="show_sharpe"):
             st.echarts_chart(diagnostics.sharpe_chart(steps, ratios, observation_unit(series)),
@@ -966,21 +955,21 @@ def passage_details(series, paths, results, names, horizon, count, order, direct
         st.caption("Exit order at observation dates by H · 95% Wilson intervals · " + " · ".join(
             f"{name} {interval(rate, count)}" for name, rate in order.iloc[-1].items()))
 
-    st.subheader("Stop reached by H, ignoring the target")
-    st.caption("Monitored at observation dates. This calculation includes the entry level in each path's extremes.")
+    st.subheader("Level for a given hit probability")
+    st.caption("Observation dates including entry, ignoring other barriers. This estimate never sets a trade level.")
     with st.container(horizontal=True):
-        side = st.segmented_control("Stop location", ["Upper", "Lower"], key="passage_direction",
+        side = st.segmented_control("Level location", ["Upper", "Lower"], key="passage_direction",
                                     default={1: "Lower", -1: "Upper"}.get(direction))
         p = st.number_input("Desired hit probability", min_value=0., max_value=1., value=.1,
                             step=.01, format="%.4f", key="passage_probability")
     if side is None or not 0 < p < 1:
-        st.info("Select a stop location and a probability strictly between zero and one.")
+        st.info("Select a location and a probability strictly between zero and one.")
         return
     level, rate = models.inverse_stop(paths, series.iloc[-1], p, side == "Upper")
     if level is None:
-        st.info(f"The quantile is at entry. A strictly adverse level can be reached by at most {rate:.2%} of paths.")
+        st.info(f"The quantile is at entry. At most {rate:.2%} of paths move strictly to that side.")
     else:
-        st.text(f"{side} stop {level:.7g} {series.attrs['unit']} · Achieved hit probability {rate:.2%}")
+        st.text(f"{side} level {level:.7g} {series.attrs['unit']} · Achieved hit probability {rate:.2%}")
         if not math.isclose(rate, p):
             st.caption("Finite samples and tied extremes can prevent an exact match. The rate includes ties.")
 
@@ -993,97 +982,82 @@ def show_event(label, rate, count):
 def show_execution(series):
     fit, x = state.fit, series.iloc[-1]
     unit, clock = diagnostics.change_unit(series), observation_unit(series)
-    periods = data.FREQUENCIES[series.attrs["frequency"]]
-    reference, _, side = position(series)
-    overview = st.container()
-    run = st.button("Compare strategies", key="compare", type="primary")
-    output = st.container()
-    details = st.expander("Scenarios, risk limits and simulation details")
+    _, _, side = position(series)
+    settings: dict = dict(on_change=clear_execution, persist_state="session")
+    with st.container(horizontal=True):
+        target = barrier_input(series, "Target level (optional)", "passage_target")
+        stop_type = st.selectbox("Stop type", execution.STOP_TYPES, index=None, key="stop_type", **settings)
+        stop = barrier_input(series, "Fixed stop level", "passage_stop") if stop_type == "Fixed level" else None
+    with st.container(horizontal=True):
+        size_rule = st.selectbox("Size rule", execution.SIZE_RULES, index=None, key="size_rule", **settings)
+        cap = None
+        if size_rule == "Capped scaling":
+            cap = st.number_input("Maximum size", min_value=1., value=2., key="size_cap", **settings)
+        steps = horizon_input(series, "Maximum holding period")
+    details = st.expander("Carry, costs, drawdown and simulation details")
     with details:
         carry, cost = trade_inputs(series)
-        target, stop = barrier_inputs(series, reference)
         with st.container(horizontal=True):
-            settings: dict = dict(on_change=clear_execution, persist_state="session")
-            cap = st.number_input("Maximum size", min_value=1., value=2., key="size_cap", **settings)
             limit = st.number_input(f"Drawdown limit ({unit})", min_value=0., value=None,
                                     key="drawdown_limit", **settings)
             tolerance = st.number_input("Maximum breach probability", 0., 1., .05, key="tolerance", **settings)
-        steps, count, seed = monitoring_inputs(series)
-        st.caption("Start with one unit. Scaled positions follow remaining distance to the target, up to the cap. "
-                   "The moving stop follows the adverse two-SD band and can lock in profit. "
-                   "All rules close at observed levels, including overshoots.")
-    carry_label = "excluded" if carry is None else f"{carry:+.5g} per year"
-    cost_label = "excluded" if cost is None else f"{cost:.5g} per unit each way"
-    overview.caption(f"Maximum holding period {steps} {clock} · P&L in {unit} · Carry {carry_label} · Cost {cost_label}")
-    if side is None:
-        overview.info("Choose a direction in the scenario settings to compare trades at the reference.")
-        return
-    if side * (target - x) <= 0:
-        overview.caption("The supplied target is not favourable for this side and is excluded.")
-    if stop is not None and side * (stop - x) >= 0:
-        overview.caption("The supplied stop is not adverse for this side and is excluded.")
-    if run:
+        with st.container(horizontal=True):
+            count, seed = path_inputs("passage", clear_passage)
+        st.caption("A blank target leaves the trade without a profit target. Capped scaling starts with one unit "
+                   "and follows the remaining distance to the target. "
+                   "The moving stop follows the adverse two-SD band. Exits use observed levels including overshoots.")
+
+    plan = dict(target=target, stop_type=stop_type, stop=stop, size_rule=size_rule, cap=cap)
+    problem = None
+    try:
+        execution.validate_plan(x, steps, side, **plan)
+    except ValueError as exc:
+        problem = str(exc)
+    if st.button("Evaluate trade", key="evaluate", type="primary", disabled=bool(problem)):
         clear_execution()
         try:
-            with st.spinner("Comparing rules and confirming on fresh paths…"):
-                state.execution_result = execution.compare(
-                    series, fit, steps, periods, side, reference=reference, target=target, stop=stop, cap=cap,
+            with st.spinner("Evaluating the plan on observation dates…"):
+                state.execution_result = execution.evaluate(
+                    series, fit, steps, data.FREQUENCIES[series.attrs["frequency"]], side, **plan,
                     carry=carry or 0., cost=cost or 0., limit=limit, tolerance=tolerance, simulations=count, seed=seed)
         except (ValueError, ArithmeticError) as exc:
             st.warning(str(exc))
+    if problem:
+        st.info(problem)
+        return
     if "execution_result" not in state:
         return
     result = state.execution_result
-    rows = {r["rule"]: r for r in result["rows"]}
-    table = pd.DataFrame(result["rows"])
-    columns = {"rule": "Rule", "mean": "Mean P&L", "sd": "SD", "ratio": "Mean / SD", "loss": "P(loss)",
+    rows = result["rows"]
+    table = pd.DataFrame(rows)
+    columns = {"rule": "Plan", "mean": "Mean P&L", "sd": "SD", "ratio": "Mean / SD", "loss": "P(loss)",
                "median": f"Median {clock}", "drawdown": "Mean max drawdown", "breach": "P(breach)",
                "status": "Status"}
     if limit is None:
         columns.pop("breach")
+    if not any(table.status):
+        columns.pop("status")
     formats = {name: st.column_config.NumberColumn(format="percent" if key in ("loss", "breach") else "%.5g")
                for key, name in columns.items() if key not in ("rule", "status")}
-    with output:
-        st.subheader("Initial ranking")
-        st.caption(f"Monitored at observation dates · {count:,} common paths. Breach rates are simulation estimates.")
-        st.dataframe(table[list(columns)].rename(columns=columns), column_config=formats, hide_index=True,
-                     placeholder="—", alt="Execution rules ranked by feasible common-horizon return per unit risk")
-        check = result["confirmation"]
-        if check is None:
-            st.warning("No rule qualifies. Review the risk limit and the reported exclusions.")
-        else:
-            st.text(check["status"])
-            if check["breach"] is not None:
-                st.caption(f"Fresh breach rate for {check['rule']} {check['breach']:.2%} · Allowed {tolerance:.2%}")
-            if check["difference"] is not None:
-                note = f"Fresh ratio difference versus Hold {check['difference']:+.4g}."
-                if check["low"] is not None:
-                    note += (f" Approximate paired 95% interval [{check['low']:.4g}, {check['high']:.4g}] "
-                             "for simulation uncertainty under this model.")
-                st.caption(note)
-        name = st.selectbox("Inspect rule", list(rows), key="inspect_rule", persist_state="session")
-        row = rows[name]
-        st.echarts_chart(diagnostics.strategy_chart(result, row, x, clock, series.attrs["unit"]),
-                         theme=None, height=355, alt="Forecast mean and two-SD bands with entry and exit levels")
+    st.caption(f"Monitored at observation dates · {count:,} common paths · P&L in {unit}. "
+               "Hold keeps one unit on the chosen side until the horizon.")
+    if limit is not None:
+        st.caption(f"Estimated probability of drawdown above {limit:.6g} {unit} · Allowed {tolerance:.2%}.")
+    st.dataframe(table[list(columns)].rename(columns=columns), column_config=formats, hide_index=True,
+                 placeholder="—", alt="Trade outcomes at the common horizon")
+    if len(rows) == 1:
+        st.caption("Your plan already holds one unit to the horizon, so the benchmark shares this row.")
+    st.echarts_chart(diagnostics.strategy_chart(result, rows[0], x, clock, series.attrs["unit"]),
+                     theme=None, height=355, alt="Forecast mean and two-SD bands with your plan's entry and exits")
     with details:
-        if row["se"] is not None:
-            st.text(f"{name} · Mean turnover {row['turnover']:.5g} · Mean peak size {row['peak']:.5g} · "
+        for row in rows:
+            st.text(f"{row['rule']} · Mean turnover {row['turnover']:.5g} · Mean peak size {row['peak']:.5g} · "
                     f"Monte Carlo SE of mean P&L {row['se']:.5g}")
             for event, key in (("Target first", "target_first"), ("Stop first", "stop_first"),
                                ("Time exit", "time_exit"), ("Loss", "loss"), ("Drawdown breach", "breach")):
                 show_event(event, row[key], count)
-        if check and check["fresh"]:
-            st.subheader("Fresh paths · Observation dates")
-            for rule, stats in check["fresh"].items():
-                ratio = "undefined" if stats["ratio"] is None else f"{stats['ratio']:.5g}"
-                st.text(f"{rule} · Mean / SD {ratio} · Monte Carlo SE of mean P&L {stats['se']:.5g}")
-                show_event("Breach", stats["breach"], count)
-            if check["heavy"]:
-                st.caption("Student-t shocks with ν ≤ 4 lack a finite fourth moment. "
-                           "The bootstrap ratio interval may be unreliable and is omitted.")
-            elif check["rule"] != "Hold":
-                st.caption("The interval uses 499 paired resamples when estimable. Only Hold is compared with the leader.")
-        st.caption("Nonlinear multi-step bands use an independent pilot. Results depend on the assumed model.")
+        st.caption("Intervals measure simulation uncertainty under the fitted model. "
+                   "Nonlinear multi-step bands use an independent pilot. Repeated comparisons are exploratory.")
 
 
 def show_passage(series):
@@ -1092,16 +1066,22 @@ def show_passage(series):
     periods = data.FREQUENCIES[frequency]
     x, fit = series.iloc[-1], state.fit
     reference, label, side = position(series)
-    target, stop_loss = barrier_inputs(series, reference)
+    with st.container(horizontal=True):
+        target = barrier_input(series, "Level 1 (optional)", "passage_target")
+        stop = barrier_input(series, "Level 2 (optional)", "passage_stop")
+    st.caption(f"Halfway to the reference · {x + .5 * (reference - x):.7g} {unit}. "
+               "Page 09 keeps the order of the two inputs.")
     run = st.button("Run Monte Carlo", key="run_passage", type="primary")
-    levels = {"Target": target, label: reference}
-    if stop_loss is not None:
-        levels["Stop loss"] = stop_loss
-    names = {b: " / ".join(name for name, value in levels.items() if value == b) for b in levels.values()}
+    profit = side and target is not None and side * (target - x) > 0
+    loss = side and stop is not None and side * (stop - x) < 0
+    levels = [(reference, label), (target, "Profit target" if profit else f"Level {target}"),
+              (stop, "Stop loss" if loss else f"Level {stop}")]
+    names = {b: " / ".join(name for value, name in levels if value == b) for b, _ in levels if b is not None}
     output = st.container()
     details = st.expander("Simulation settings and details")
-    with details:
-        horizon, count, seed = monitoring_inputs(series)
+    with details, st.container(horizontal=True):
+        horizon = horizon_input(series, "Maximum horizon")
+        count, seed = path_inputs("passage", clear_passage)
     reports = {"grid": horizons(frequency, True, horizon)}
     if "params" not in fit:
         reports["bridge"] = horizons(frequency, False, horizon)
@@ -1139,9 +1119,9 @@ def show_passage(series):
             kind = "Probability mass" if grid else "Density"
             view = st.segmented_control("First passage distribution", [kind, "Cumulative probability"],
                                         default=kind, required=True, key="passage_view", persist_state="session")
-            selected = st.selectbox("Show barrier", ["All levels", *names.values()], key="passage_level",
-                                    persist_state="session")
-        curves = {names[b]: stats for b, stats in results.items() if selected in ("All levels", names[b])}
+            selected = st.selectbox("Show barrier", ["All levels", *names], key="passage_level",
+                                    format_func=lambda b: names.get(b, b), persist_state="session")
+        curves = {names[b]: stats for b, stats in results.items() if selected in ("All levels", b)}
         figure = diagnostics.passage_chart(curves, horizon, clock, view == "Cumulative probability")
         if figure is not None:
             st.echarts_chart(figure, height=365, theme=None,
@@ -1167,18 +1147,20 @@ def show_passage(series):
         st.dataframe(probabilities, hide_index=True, column_config=columns, placeholder="—",
                      alt="Probability of reaching each level at least once by the stated horizon")
         order = None
-        if stop_loss is not None:
-            if min(target, stop_loss) < x < max(target, stop_loss):
-                st.subheader("Which level is reached first?")
-                st.caption("Monitored at observation dates. An exit at the horizon counts.")
-                hits, observed = paths["times"], reports["grid"]
-                rates = models.exit_order(hits[target], hits[stop_loss], list(observed.values()))
-                order = pd.DataFrame(rates, index=pd.Index(observed, name="Horizon"),
-                                     columns=["Target first", "Stop first", "Neither"])
-                st.dataframe(order, column_config={key: number(format="percent") for key in order.columns},
-                             alt="First exit through the target or stop, or neither by the stated date")
-            else:
-                st.info("Exit order requires a target and stop on opposite sides of entry.")
+        pair = (target, stop) if target is not None and stop is not None else tuple(names)
+        if len(pair) == 2 and min(pair) < x < max(pair):
+            st.subheader("Which level is reached first?")
+            st.caption(f"Monitored at observation dates · Upper {max(pair):.7g} · Lower {min(pair):.7g}. "
+                       "A hit at the horizon counts.")
+            hits, observed = paths["times"], reports["grid"]
+            first, second = pair if profit and loss else (max(pair), min(pair))
+            labels = ["Target first", "Stop first"] if profit and loss else ["Upper first", "Lower first"]
+            rates = models.exit_order(hits[first], hits[second], list(observed.values()))
+            order = pd.DataFrame(rates, index=pd.Index(observed, name="Horizon"), columns=[*labels, "Neither"])
+            st.dataframe(order, column_config={key: number(format="percent") for key in order.columns},
+                         alt="First exit through either barrier or neither by the stated date")
+        elif len(pair) == 2:
+            st.info("Exit order requires levels on opposite sides of the current level.")
     with details:
         passage_details(series, paths, results, names, horizon, count, order, side, method)
 

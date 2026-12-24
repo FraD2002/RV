@@ -505,9 +505,7 @@ def _innovations(rng, size, nu):
 
 
 def path_batches(series, fit, steps, simulations=10_000, seed=42, *, stream=0, initial=None):
-    """Whole observation paths including entry. Streams 0–4 separate market, pilot,
-    confirmation, historical refits and stationary simulations.
-    """
+    """Whole paths including entry. Streams 0, 1 and 3 separate market, pilot and refit paths."""
     if (not np.isfinite([steps, simulations]).all() or steps < 1 or steps != int(steps)
             or simulations < 1 or simulations != int(simulations)):
         raise ValueError("Choose positive whole observation and path counts.")

@@ -110,128 +110,100 @@ class ExecutionChecks(unittest.TestCase):
         self.assertEqual(out["event"][0, 0], -1)
 
     def test_same_paths_for_forecast_passage_and_execution(self):
-        series, fit, n, h = [2.], dict(mu=0., k=.05, v=.1), 4000, 10
-        result = execution.compare(series, fit, h, 252, -1, target=1., stop=2.4, simulations=n)
-        self.assertEqual(len(result["rows"]), 25)  # Supplied target duplicates the 50% preset.
-        hold = next(row for row in result["rows"] if row["rule"] == "Hold")
-        paths = np.concatenate(list(models.path_batches(series, fit, h, n)))
-        pnl = 2. - paths[:, -1]
-        np.testing.assert_allclose([hold["mean"], hold["sd"]], [pnl.mean(), pnl.std(ddof=1)])
-        self.assertLess(abs(hold["mean"] - (2 - result["mean"][-1])), 5 * hold["se"])
-        self.assertAlmostEqual(hold["sd"], result["sd"][-1], delta=.05)
-        times = models.monitored_passages(series, fit, [1., 2.4], h, n)["times"]
-        order = models.exit_order(times[1.], times[2.4], [h])[0]
-        fixed = [row for row in result["rows"] if row["target"] == 1. and row["stop"] == 2.4]
-        self.assertEqual(len(fixed), 2)
-        for row in fixed:
-            np.testing.assert_array_equal([row[k] for k in ("target_first", "stop_first", "time_exit")], order)
+        series, fit, n, h = [12.35], ModelChecks.book_fit(365), 4000, 10
+        paths = next(models.path_batches(series, fit, h, n))
+        pnl = series[0] - paths[:, -1]
+        hits = models.monitored_passages(series, fit, [7., 8.35, 16.35], h, n)["times"]
+        for target, stop in ((7., None), (7., 16.35), (8.35, 16.35)):
+            with patch.object(execution, "_account", wraps=execution._account) as account:
+                result = execution.evaluate(series, fit, h, 365, -1, simulations=n, target=target,
+                                            stop_type="Fixed level" if stop else "No stop", stop=stop,
+                                            size_rule="One unit")
+            account.assert_called_once()
+            np.testing.assert_array_equal(account.call_args.args[0], paths)
+            self.assertEqual([r["rule"] for r in result["rows"]], ["Your plan", "Hold to horizon"])
+            plan, hold = result["rows"]
+            self.assertEqual((plan["target"], plan["stop"]), (target, stop))
+            np.testing.assert_allclose([hold["mean"], hold["sd"]], [pnl.mean(), pnl.std(ddof=1)])
+            self.assertLess(abs(hold["mean"] - (series[0] - result["mean"][-1])), 5 * hold["se"])
+            self.assertAlmostEqual(hold["sd"], result["sd"][-1], delta=.06 * result["sd"][-1])
+            if stop is None:
+                self.assertEqual(plan["target_first"], (hits[target] <= h).mean())
+            else:
+                order = models.exit_order(hits[target], hits[stop], [h])[0]
+                np.testing.assert_array_equal([plan[k] for k in ("target_first", "stop_first", "time_exit")], order)
 
     def test_execution_units_and_common_costs(self):
-        def compare(scale):
+        def evaluate(scale):
             series = np.array([-.4, -.5]) * scale
             p = dict(m=.5*scale, r0=.75, omega=.01*scale**2, alpha=.08, beta=.82, q=.01, nu=6.)
             fit = dict(mean="linear", params=p, scale=scale, change=[.225*scale], h=[.04*scale**2])
-            result = execution.compare(series, fit, 12, 252, 1, target=.1*scale, stop=-.9*scale,
-                                       carry=.21*scale, cost=.02*scale, simulations=500)
-            hold = next(row for row in result["rows"] if row["rule"] == "Hold")
+            result = execution.evaluate(series, fit, 12, 252, 1, target=.1*scale, stop=-.9*scale,
+                                        stop_type="Fixed level", size_rule="Capped scaling", cap=1.5,
+                                        carry=.21*scale, cost=.02*scale, simulations=500)
+            plan, hold = result["rows"]
+            self.assertTrue(plan["scaled"])
+            self.assertLessEqual(plan["peak"], 1.5)
             paths = next(models.path_batches(series, fit, 12, 500))
             pnl = paths[:, -1] - series[-1] + scale * (.21*12/252 - 2*.02)
             np.testing.assert_allclose([hold["mean"], hold["sd"]], [pnl.mean(), pnl.std(ddof=1)])
-            return {r["rule"]: r for r in result["rows"] if r["ratio"] is not None}
+            return plan, hold
 
-        a, b = compare(1.), compare(100.)
-        self.assertEqual(a.keys(), b.keys())
-        for rule, row in a.items():
-            for key in ("ratio", "loss", "target_first", "stop_first", "time_exit"):
-                self.assertAlmostEqual(row[key], b[rule][key])
+        for a, b in zip(evaluate(1.), evaluate(100.)):
+            for key in ("ratio", "loss", "target_first", "stop_first", "time_exit", "peak", "turnover"):
+                self.assertAlmostEqual(a[key], b[key])
             for key in ("mean", "sd", "drawdown"):
-                self.assertAlmostEqual(100*row[key], b[rule][key])
+                self.assertAlmostEqual(100*a[key], b[key])
 
-    @staticmethod
-    def controlled_paths(fresh=None):
-        pilot = [[0., 5., y] for y in (1.25, 1.3, 1.35, 1.4)]
-        ranking = [[0., .5, -4.], [0., .9, -2.], [0., .6, -3.], [0., 1.2, -2.5]]
-        if fresh is None:
-            fresh = [[0., -1.5, y] for y in (-1.9, -1.5, -1.3, -1.)]
-        def batches(series, *args, stream):
-            yield np.asarray(series)[-1] + np.array([ranking, pilot, fresh][stream] * 10)
+    def test_moving_stop_and_independent_pilot(self):
+        fit = dict(mean="threshold", params=dict(m=1., r0=.5, r1=.4, omega=.04, nu=3.), scale=1., change=[0.], h=[.04])
+        pilot = np.array([[0., 5., y] for y in (1.25, 1.3, 1.35, 1.4)])
+        market = np.array([[0., -.2, 1.], [0., .9, 1.1], [0., .6, 1.4], [0., 1.2, 1.6]])
+        plan = dict(stop_type="Moving 2 SD band", size_rule="One unit", simulations=4)
+        with patch.object(models, "path_batches", side_effect=[[pilot], [market]]) as paths:
+            result = execution.evaluate([0., 0.], fit, 2, 252, 1, **plan)
+        self.assertEqual([call.kwargs.get("stream", 0) for call in paths.call_args_list], [1, 0])
+        np.testing.assert_allclose(result["mean"], [.5, 1.325])
+        np.testing.assert_allclose(result["band"], [.1, 1.325 - 2*pilot[:, -1].std(ddof=1)])
+        trade, hold = result["rows"]
+        self.assertEqual((trade["stop_first"], hold["stop_first"]), (.5, 0.))
+        with patch.object(models, "path_batches", return_value=[pilot]) as paths:
+            with self.assertRaisesRegex(ValueError, "crosses the target"):
+                execution.evaluate([0., 0.], fit, 2, 252, 1, target=1., **plan)
+            paths.assert_called_once()  # Pilot only.
 
-        return patch.object(models, "path_batches", side_effect=batches)
-
-    @classmethod
-    def adverse_confirmation(cls, fresh=None, nu=None):
-        params = dict(m=1., r0=.5, r1=.4, omega=.04)
-        if nu is not None:
-            params["nu"] = nu
-        fit = dict(mean="threshold", params=params, scale=1., change=[0.], h=[.04])
-        with cls.controlled_paths(fresh) as paths:
-            result = execution.compare([0., 0.], fit, 2, 252, 1, limit=1., simulations=40)
-        return result, [call.kwargs["stream"] for call in paths.call_args_list]
-
-    def test_pilot_and_confirmation_use_independent_paths(self):
-        result, calls = self.adverse_confirmation()
-        self.assertEqual(calls, [1, 0, 2])
-        np.testing.assert_allclose(result["mean"], [.5, 1.325])  # Exact first step.
-        rows = result["rows"]
-        self.assertEqual(rows[0]["target"], .25)
-        self.assertFalse(rows[0]["scaled"])
-        self.assertEqual(sum(r["status"] == "Overlapping barriers" for r in rows), 8)
-        self.assertEqual(rows[0]["breach"], 0.)
-        self.assertEqual(result["confirmation"]["breach"], 1.)
-        self.assertIn("exceeded", result["confirmation"]["status"])
-
-    def test_hold_leads_without_comparing_it_to_itself(self):
-        ranking = np.array([[0., .1], [0., .2]] * 10)
-        fresh = np.array([[0., 1.1], [0., 1.2]] * 10)
-        for side, limit, streams in [(-1, None, [0]), (-1, 1., [0, 2]), (1, 1., [0, 2])]:
-            with (patch.object(models, "path_batches", side_effect=[[ranking], [fresh]]) as paths,
-                  patch.object(execution, "_paired_interval", side_effect=AssertionError)):
-                result = execution.compare([0.], dict(mu=1., k=.1, v=.2), 1, 252, side, limit=limit, simulations=20)
-            check = result["confirmation"]
-            self.assertEqual([call.kwargs["stream"] for call in paths.call_args_list], streams)
-            self.assertEqual("only eligible" in check["status"], side == -1)
-            self.assertEqual("exceeded" in check["status"], side == -1 and limit is not None)
-            self.assertEqual(list(check["fresh"]), ["Hold"] if limit else [])
-            self.assertIsNone(check["difference"])
-
-    def test_fresh_comparison(self):
-        for fresh, message, bounds in [
-            ([[0., 0., 0.]] * 4, "Undefined ratio", (None, None)),
-            ([[0., x, 1.] for x in (.4, .5, .6, .7)], "Hold's ratio is undefined", (None, None)),
-            ([[0., 0., x] for x in (.1, .2, .3, .4)], "inconclusive", (0., 0.)),
-        ]:
-            result, _ = self.adverse_confirmation(fresh)
-            check = result["confirmation"]
-            self.assertIn(message, check["status"])
-            self.assertEqual((check["low"], check["high"]), bounds)
-        fresh = [[0., .4, 1.], [0., .8, 1.05], [0., 1., 1.], [0., 1.2, 1.1]]
-        result, _ = self.adverse_confirmation(fresh)
-        check = result["confirmation"]
-        self.assertLess(check["high"], 0.)
-        self.assertIn("favours Hold", check["status"])
-        for nu in (3., 4.):
-            with patch.object(execution, "_paired_interval", side_effect=AssertionError):
-                result, _ = self.adverse_confirmation(fresh, nu)
-            heavy = result["confirmation"]
-            self.assertTrue(heavy["heavy"])
-            self.assertEqual((heavy["low"], heavy["high"]), (None, None))
-            self.assertEqual(heavy["difference"], check["difference"])
-            for name, pnl in zip((heavy["rule"], "Hold"), np.array(fresh * 10).T[1:]):
-                row = heavy["fresh"][name]
-                self.assertAlmostEqual(row["ratio"], pnl.mean() / pnl.std(ddof=1))
-                self.assertAlmostEqual(row["se"], pnl.std(ddof=1) / np.sqrt(len(pnl)))
-                self.assertEqual(row["breach"], 0.)
-
-    def test_infeasible_and_undefined_rules(self):
+    def test_hold_alone_and_drawdown(self):
         fit = dict(mu=1., k=.1, v=.2)
-        result = execution.compare([0.], fit, 5, 252, 1, cost=.1, limit=.05, tolerance=0., simulations=50)
-        self.assertIsNone(result["confirmation"])
-        self.assertIn("Hold", [row["rule"] for row in result["rows"]])
-        self.assertFalse(any(row["status"] == "Feasible" for row in result["rows"]))
-        with patch.object(models, "path_batches", return_value=[np.zeros((20, 2))]):
-            result = execution.compare([0.], fit, 1, 252, 1, simulations=20)
-        self.assertIsNone(result["confirmation"])
-        self.assertTrue(all(row["ratio"] is None for row in result["rows"]))
+        # Summing the successive changes would give slightly different final P&Ls.
+        paths = np.array([[0., -2., .2], [0., .5, .2]])
+        for side in (-1, 1):
+            with patch.object(models, "path_batches", return_value=[side * paths]) as market:
+                result = execution.evaluate([0.], fit, 2, 252, side, stop_type="No stop", size_rule="One unit",
+                                            simulations=2, limit=1., tolerance=.25)
+            market.assert_called_once()
+            row, = result["rows"]
+            self.assertEqual((row["mean"], row["ratio"], row["time_exit"]), (.2, None, 1.))
+            self.assertEqual((row["breach"], row["status"]), (.5, "Drawdown limit exceeded"))
+            with patch.object(models, "path_batches", return_value=[side * paths]):
+                result = execution.evaluate([0.], fit, 2, 252, side, stop_type="Fixed level", stop=-side,
+                                            size_rule="One unit", simulations=2)
+            trade, hold = result["rows"]
+            self.assertEqual((trade["mean"], trade["stop_first"]), (-.9, .5))
+            self.assertEqual(hold["status"], "Undefined ratio")
+
+    def test_invalid_plans_do_not_simulate(self):
+        settings = dict(direction=1, steps=2, stop_type="No stop", size_rule="One unit")
+        invalid = [dict(direction=None), dict(stop_type=None), dict(size_rule=None), dict(steps=0), dict(steps=.5),
+                   dict(target=0.), dict(target=-1.), dict(direction=-1, target=1.), dict(stop=1.),
+                   dict(stop_type="Fixed level"), dict(stop_type="Moving 2 SD band", stop=-1.),
+                   dict(stop_type="Fixed level", stop=0.), dict(stop_type="Fixed level", stop=1.),
+                   dict(direction=-1, stop_type="Fixed level", stop=-1.), dict(target=np.inf),
+                   dict(size_rule="Capped scaling", cap=2.), dict(size_rule="Capped scaling", target=1.),
+                   dict(size_rule="Capped scaling", target=1., cap=.9)]
+        with patch.object(models, "path_batches", side_effect=AssertionError):
+            for bad in invalid:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    execution.evaluate([0.], {}, periods=252, **(settings | bad))
 
 
 class DataChecks(unittest.TestCase):
@@ -813,7 +785,8 @@ class DiagnosticChecks(unittest.TestCase):
         self.assertIn("1982-06-30", app.text[0].value)
         self.assertEqual(app.echarts_chart[0].spec["series"][-1]["markLine"]["data"], [{"xAxis": 10.39}])
         click(app, "passage")
-        self.assertAlmostEqual(app.number_input(key="passage_target").value, 9.50033186349)
+        self.assertIsNone(app.number_input(key="passage_target").value)
+        app.number_input(key="passage_target").set_value(9.5).run()
         app.number_input(key="passage_stop").set_value(0.).run()
         click(app, "spread")
         self.assertEqual(app.selectbox(key="analysis_period").value, periods.options[2])
@@ -919,7 +892,6 @@ class DiagnosticChecks(unittest.TestCase):
                 ("precision", "simulations", 3, "run", "simulation"),
                 ("distributions", "forward_count", 200, "run_forecast", "forecast"),
                 ("passage", "passage_count", 200, "run_passage", "passage_result"),
-                ("execution", "passage_count", 200, "compare", "execution_result"),
             ):
                 if page != "precision":
                     click(app, page)
@@ -927,6 +899,14 @@ class DiagnosticChecks(unittest.TestCase):
                 click(app, run)
                 self.assertIn(result, app.session_state)
                 self.assertIs(app.session_state["fit"], winner)
+            click(app, "execution")
+            self.assertTrue(app.button(key="evaluate").disabled)
+            select(app, "Direction", "Short spread")
+            select(app, "Stop type", "Moving 2 SD band")
+            select(app, "Size rule", "One unit")
+            click(app, "evaluate")
+            self.assertIs(app.session_state["fit"], winner)
+            self.assertEqual(app.dataframe[0].value.Plan.tolist(), ["Your plan", "Hold to horizon"])
             fit.assert_called_once()
         click(app, "individual")
         self.assertEqual(len(plotted(app.echarts_chart[0])), len(y))
@@ -1684,6 +1664,8 @@ class WorkflowChecks(unittest.TestCase):
                 click(app, "estimation")
                 click(app, "estimate")
                 click(app, "distributions")
+                self.assertIsNone(app.selectbox(key="side").value)
+                select(app, "Direction", "Long spread")
                 table = app.dataframe[0].value
                 weeks = [252/5, 252/10] if frequency == "Daily" else [52, 26]
                 factors = np.sqrt([*weeks, 12, 6, 4, 2, 4/3, 1])
@@ -1710,8 +1692,8 @@ class WorkflowChecks(unittest.TestCase):
         self.assertTrue(any("between observations" in c.value for c in app.caption))
         table, = app.dataframe
         rows = table.value
-        self.assertEqual(rows.columns.tolist(), ["Horizon", *FORECAST_COLUMNS, *SHARPE_COLUMNS])
-        self.assertIn("Long spread", app.main.text[-1].value)
+        self.assertEqual(rows.columns.tolist(), ["Horizon", *FORECAST_COLUMNS])
+        self.assertIsNone(app.selectbox(key="side").value)
         labels = ["1W", "2W", "1M", "2M", "3M", "6M", "9M", "1Y"]
         self.assertEqual(rows.Horizon.tolist(), labels)
         n = np.array([12/52, 24/52, 1, 2, 3, 6, 9, 12])
@@ -1733,23 +1715,27 @@ class WorkflowChecks(unittest.TestCase):
             self.assertAlmostEqual(y.max(), 1 / (sd * np.sqrt(2 * np.pi)))
             np.testing.assert_allclose([x.min(), x.max()], [mean - 4 * sd, mean + 4 * sd])
 
-        # Reflect the fitted mean around the current level of 1, then place it at equilibrium.
+        select(app, "Direction", "Long spread")
+        long = app.dataframe[0].value
+        self.assertEqual(long.columns.tolist(), [*rows.columns, *SHARPE_COLUMNS])
+        # Reflect the fitted mean with the chosen position unchanged, then choose the other side.
         app.session_state["selection"]["ou"] = dict(fit, mu=2 - fit["mu"])
         app.run()
-        self.assertIn("Short spread", app.main.text[-1].value)
+        np.testing.assert_allclose(app.dataframe[0].value[SHARPE_COLUMNS], -long[SHARPE_COLUMNS])
+        select(app, "Direction", "Short spread")
         short = app.dataframe[0].value
-        np.testing.assert_allclose(short[SHARPE_COLUMNS], rows[SHARPE_COLUMNS])
+        np.testing.assert_allclose(short[SHARPE_COLUMNS], long[SHARPE_COLUMNS])
         np.testing.assert_allclose(short["Expected change"], -rows["Expected change"])
         np.testing.assert_allclose(short["P(decrease)"], rows["P(increase)"])
         app.session_state["selection"]["ou"] = dict(fit, mu=1)
-        app.run()
-        self.assertIn("No convergence signal", app.main.text[-1].value)
-        self.assertTrue(app.dataframe[0].value[SHARPE_COLUMNS].isna().all(axis=None))
-        select(app, "Direction", "Short")
+        select(app, "Direction", None)
+        self.assertEqual(app.dataframe[0].value.columns.tolist(), rows.columns.tolist())
+        select(app, "Direction", "Short spread")
         np.testing.assert_array_equal(app.dataframe[0].value[SHARPE_COLUMNS].to_numpy(), 0)
 
         custom_dates(app, (date(2024, 1, 2), date(2024, 1, 9)))
         self.assertNotIn("selection", app.session_state)
+        self.assertNotIn("side", app.session_state)
         click(app, "distributions")
         self.assertTrue(app.info)
         self.assertFalse(app.echarts_chart or app.dataframe)
@@ -1767,7 +1753,7 @@ class WorkflowChecks(unittest.TestCase):
               patch.object(models, "fit_ou") as refit):
             click(app, "passage")
             self.assertEqual(app.sidebar.button[-2].label, "08 First Passage Times")
-            self.assertEqual([box.value for box in app.number_input], [(1 + fit["mu"]) / 2, None, 12, 10000, 42])
+            self.assertEqual([box.value for box in app.number_input], [None, None, 12, 10000, 42])
             app.number_input(key="passage_count").set_value(300).run()
             simulate.assert_not_called()
             click(app, "run_passage")
@@ -1775,8 +1761,9 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual(len(app.echarts_chart), 1)
             summary, probabilities = [table.value for table in app.dataframe[:2]]
             self.assertIn("Mean hitting time", summary.columns)
-            self.assertEqual(summary.Level.tolist(), ["Target", "Long-run mean"])
-            self.assertEqual(probabilities.columns.tolist(), ["Horizon", "Target", "Long-run mean"])
+            self.assertEqual(summary.Level.tolist(), ["Long-run mean"])
+            self.assertEqual(probabilities.columns.tolist(), ["Horizon", "Long-run mean"])
+            self.assertIsNone(app.selectbox(key="side").value)
             self.assertEqual(len(probabilities), 8)
             app.segmented_control[0].set_value("Cumulative probability").run()
             self.assertEqual(app.echarts_chart[0].spec["yAxis"]["max"], 100)
@@ -1801,7 +1788,7 @@ class WorkflowChecks(unittest.TestCase):
             self.assertTrue(pd.isna(summary["Mean hitting time"].iloc[-1]))
             self.assertEqual(summary.Median.iloc[-1], "> 6 months")
             self.assertEqual(probabilities.Horizon.tolist(), ["1W", "2W", "1M", "2M", "3M", "6M"])
-            self.assertTrue(probabilities["Stop loss"].eq(0).all())
+            self.assertTrue(probabilities.iloc[:, -1].eq(0).all())
             app.number_input(key="passage_steps").set_value(24).run()
             click(app, "run_passage")
             self.assertEqual(app.dataframe[1].value.Horizon.iloc[-1], "2Y")
@@ -1946,10 +1933,11 @@ class WorkflowChecks(unittest.TestCase):
                 self.assertEqual([s.get("type") for s in app.echarts_chart[-1].spec["series"]], ["bar", "line"])
             select(app, "Bandwidth multiplier", 2.)
             pd.testing.assert_frame_equal(app.dataframe[0].value, forecasts)
-            select(app, "Direction", "Short")
-            np.testing.assert_allclose(app.dataframe[0].value["Sharpe ratio"], -forecasts["Sharpe ratio"])
+            select(app, "Direction", "Short spread")
+            np.testing.assert_allclose(app.dataframe[0].value["Sharpe ratio"],
+                                       -forecasts["Expected change"] / forecasts["Std. dev."])
             self.assertLess(app.dataframe[0].value["Sharpe ratio"].iloc[0], 0)
-            select(app, "Direction", None)
+            select(app, "Direction", "Long spread")
             app.number_input(key="carry").set_value(-2.).run()
             app.number_input(key="cost").set_value(.2).run()
             adjusted = app.dataframe[0].value
@@ -1957,6 +1945,7 @@ class WorkflowChecks(unittest.TestCase):
                                        (forecasts["Expected change"].iloc[-1]-2.4)/forecasts["Std. dev."].iloc[-1])
         click(app, "passage")
         app.number_input(key="passage_count").set_value(200).run()
+        app.number_input(key="passage_target").set_value(1.5).run()
         app.number_input(key="passage_stop").set_value(-.5).run()
         click(app, "run_passage")
         self.assertEqual(app.segmented_control(key="passage_view").value, "Probability mass")
@@ -1964,25 +1953,30 @@ class WorkflowChecks(unittest.TestCase):
         np.testing.assert_allclose(exits.sum(axis=1), 1)
         click(app, "execution")
         self.assertEqual(app.number_input(key="carry").value, -2.)
-        click(app, "compare")
+        select(app, "Stop type", "Fixed level")
+        select(app, "Size rule", "One unit")
+        self.assertEqual(app.number_input(key="passage_stop").value, -.5)
+        click(app, "evaluate")
         result = app.session_state["execution_result"]
-        fixed = next(r for r in result["rows"] if r["rule"] == "50% · Fixed stop · One unit")
+        fixed = result["rows"][0]
         np.testing.assert_allclose(exits.iloc[-1], [fixed["target_first"], fixed["stop_first"], fixed["time_exit"]])
         with patch.object(models, "path_batches", side_effect=AssertionError):
-            select(app, "Inspect rule", "Hold")
             click(app, "diagnostics")
             app.number_input(key="buckets").set_value(6).run()
             click(app, "execution")
             self.assertIs(app.session_state["execution_result"], result)
-            select(app, "Direction", "Short")
+            select(app, "Direction", "Short spread")
+            self.assertTrue(app.button(key="evaluate").disabled)
             self.assertIsNone(app.number_input(key="carry").value)
-            self.assertIsNone(app.number_input(key="cost").value)
+            self.assertEqual(app.number_input(key="cost").value, .2)
             self.assertNotIn("execution_result", app.session_state)
             self.assertIn("forecast", app.session_state)
             select(app, "Active model", "OU benchmark")
             for key in ("simulation", "forecast", "passage_result", "execution_result"):
                 self.assertNotIn(key, app.session_state)
-            self.assertIsNone(app.selectbox(key="side").value)
+            for key in ("side", "stop_type", "size_rule"):
+                self.assertIsNone(app.selectbox(key=key).value)
+            self.assertIsNone(app.number_input(key="passage_target").value)
             for page in ("passage", "precision", "distributions", "execution"):
                 click(app, page)
                 self.assertIn("OU benchmark", [item.value for item in app.main.subheader])
@@ -2005,39 +1999,41 @@ class WorkflowChecks(unittest.TestCase):
         original = app.dataframe[0].value
         self.assertFalse(app.checkbox(key="use_stationary").value)
         with patch.object(models, "forecast", side_effect=AssertionError):
-            app.number_input(key="carry").set_value(-2.).run()
             app.checkbox(key="use_stationary").check().run()
-            self.assertIsNone(app.number_input(key="carry").value)
-            np.testing.assert_allclose(app.dataframe[0].value["Sharpe ratio"], -original["Sharpe ratio"])
-            self.assertLess(app.dataframe[0].value["Sharpe ratio"].iloc[0], 0)
+            self.assertIsNone(app.selectbox(key="side").value)
+            pd.testing.assert_frame_equal(app.dataframe[0].value, original)
             click(app, "passage")
-            self.assertEqual(app.number_input(key="passage_target").value, 1.5)
+            self.assertIsNone(app.number_input(key="passage_target").value)
             app.number_input(key="passage_count").set_value(200).run()
             click(app, "run_passage")
-            self.assertEqual(app.segmented_control(key="passage_direction").value, "Lower")
-            click(app, "execution")
-            app.number_input(key="carry").set_value(2.).run()
-            click(app, "compare")
-            rows = app.session_state["execution_result"]["rows"]
-            self.assertEqual({r["target"] for r in rows}, {None, 1.25, 1.5, 1.75, 2.})
-            app.checkbox(key="use_stationary").uncheck().run()
-            self.assertEqual(app.number_input(key="passage_target").value, .5)
-            self.assertIsNone(app.number_input(key="carry").value)
-            for key in ("execution_result", "passage_result"):
-                self.assertNotIn(key, app.session_state)
-            click(app, "passage")
-            click(app, "run_passage")
-            self.assertEqual(app.segmented_control(key="passage_direction").value, "Upper")
+            self.assertEqual(app.dataframe[0].value.Level.tolist(), ["Stationary mean"])
+            self.assertIsNone(app.segmented_control(key="passage_direction").value)
+            select(app, "Direction", "Long spread")
             click(app, "distributions")
-            pd.testing.assert_frame_equal(app.dataframe[0].value, original)
-            select(app, "Direction", "Short")
+            app.number_input(key="carry").set_value(-2.).run()
+            signed = app.dataframe[0].value
+            self.assertLess(signed["Sharpe ratio"].iloc[0], 0)
+            app.checkbox(key="use_stationary").uncheck().run()
+            self.assertNotIn("passage_result", app.session_state)
+            pd.testing.assert_frame_equal(app.dataframe[0].value, signed)
+            click(app, "execution")
+            self.assertEqual(app.selectbox(key="side").value, "Long spread")
+            self.assertEqual(app.number_input(key="carry").value, -2.)
+            app.number_input(key="passage_target").set_value(1.5).run()
             app.checkbox(key="use_stationary").check().run()
+            self.assertEqual(app.number_input(key="passage_target").value, 1.5)
+            click(app, "distributions")
             self.assertIs(app.session_state["forecast"], forecast)
+            app.checkbox(key="show_sharpe").check().run()
+            select(app, "Direction", None)
+            self.assertIsNone(app.number_input(key="carry").value)
+            self.assertEqual(len(app.echarts_chart), 2)
             pd.testing.assert_frame_equal(app.dataframe[0].value, original)
             app.number_input(key="forward_seed").set_value(44).run()
             self.assertNotIn("use_stationary", app.session_state)
             click(app, "passage")
-            self.assertEqual(app.number_input(key="passage_target").value, .5)
+            self.assertIsNone(app.selectbox(key="side").value)
+            self.assertEqual(app.number_input(key="passage_target").value, 1.5)
         self.selection.assert_called_once()
 
     def test_symmetric_centre_and_threshold_equality(self):
@@ -2050,26 +2046,71 @@ class WorkflowChecks(unittest.TestCase):
             self.assertFalse(any("one-step" in c.value for c in app.main.caption))
             self.assertEqual(any(c.key == "use_stationary" for c in app.checkbox), mean == "threshold")
             table = app.dataframe[0].value
-            self.assertTrue(table[SHARPE_COLUMNS].isna().all(axis=None))
-            select(app, "Direction", "Short")
+            self.assertEqual(table.columns.tolist(), ["Horizon", *FORECAST_COLUMNS])
+            select(app, "Direction", "Short spread")
             np.testing.assert_allclose(app.dataframe[0].value["Sharpe ratio"],
                                        -table["Expected change"] / table["Std. dev."])
 
-    def test_failed_confirmation_is_visible(self):
+    def test_passage_labels_follow_explicit_side_only(self):
+        app = self.nonlinear_fit(m=0.)
+        click(app, "passage")
+        for key, value in (("passage_target", .5), ("passage_stop", 1.75), ("passage_count", 200)):
+            app.number_input(key=key).set_value(value).run()
+        click(app, "run_passage")
+        paths = app.session_state["passage_result"]
+        exits = app.dataframe[2].value
+        self.assertEqual(exits.columns.tolist(), ["Upper first", "Lower first", "Neither"])
+        with patch.object(models, "path_batches", side_effect=AssertionError):
+            select(app, "Direction", "Short spread")
+            self.assertEqual(app.dataframe[2].value.columns.tolist(), ["Target first", "Stop first", "Neither"])
+            np.testing.assert_array_equal(app.dataframe[2].value, exits.iloc[:, [1, 0, 2]])
+            select(app, "Direction", "Long spread")
+            pd.testing.assert_frame_equal(app.dataframe[2].value, exits)
+            self.assertIs(app.session_state["passage_result"], paths)
+            click(app, "execution")
+            select(app, "Stop type", "Fixed level")
+            select(app, "Size rule", "One unit")
+            self.assertTrue(app.button(key="evaluate").disabled)
+            self.assertEqual(app.number_input(key="passage_target").value, .5)
+            self.assertEqual(app.number_input(key="passage_stop").value, 1.75)
+        click(app, "passage")
+        app.number_input(key="passage_target").set_value(1.).run()
+        click(app, "run_passage")
+        np.testing.assert_array_equal(app.session_state["passage_result"]["times"][1.], 0.)
+
+    def test_manual_execution(self):
         app = self.nonlinear_fit(m=2., frequency="Daily", nu=3.)
         click(app, "execution")
-        for key, value in (("drawdown_limit", 1.), ("passage_steps", 2), ("passage_count", 40)):
-            app.number_input(key=key).set_value(value).run()
-        with ExecutionChecks.controlled_paths():
-            click(app, "compare")
-        self.assertEqual(app.dataframe[0].value["P(breach)"].iloc[0], 0.)
-        self.assertIn("Initial ranking", [h.value for h in app.subheader])
-        self.assertTrue(any("Drawdown limit exceeded on fresh paths" in t.value for t in app.main.text))
-        self.assertTrue(any("100.00%" in c.value and "5.00%" in c.value for c in app.main.caption))
-        low, _ = models.binomial_interval(40, 40)
-        self.assertTrue(any(f"{low:.2%} to 100.00%" in c.value for c in app.expander[0].caption))
-        self.assertTrue(any("fourth moment" in c.value for c in app.expander[0].caption))
-        self.assertFalse(any("paired 95%" in c.value for c in app.caption))
+        for key in ("side", "stop_type", "size_rule"):
+            self.assertIsNone(app.selectbox(key=key).value)
+        self.assertFalse(app.dataframe or app.echarts_chart)
+        self.assertFalse({"size_cap", "passage_stop"} & {box.key for box in app.number_input})
+        with patch.object(execution, "evaluate", wraps=execution.evaluate) as evaluate:
+            select(app, "Direction", "Long spread")
+            select(app, "Stop type", "No stop")
+            self.assertTrue(app.button(key="evaluate").disabled)
+            select(app, "Size rule", "One unit")
+            for key, value in (("drawdown_limit", 0.), ("cost", .1), ("passage_steps", 2), ("passage_count", 40)):
+                app.number_input(key=key).set_value(value).run()
+            evaluate.assert_not_called()
+            click(app, "evaluate")
+            evaluate.assert_called_once()
+            table = app.dataframe[0].value
+            self.assertEqual(table.Plan.tolist(), ["Your plan"])
+            self.assertEqual(table["P(breach)"].iloc[0], 1.)
+            self.assertIn("exceeded", table.Status.iloc[0])
+            self.assertEqual(len(app.echarts_chart), 1)
+        select(app, "Size rule", "Capped scaling")
+        self.assertFalse(app.dataframe or app.echarts_chart)
+        self.assertTrue(app.button(key="evaluate").disabled)
+        app.number_input(key="size_cap").set_value(1.5).run()
+        app.number_input(key="passage_target").set_value(2.).run()
+        click(app, "evaluate")
+        self.assertEqual(app.dataframe[0].value.Plan.tolist(), ["Your plan", "Hold to horizon"])
+        select(app, "Direction", None)
+        self.assertFalse(app.dataframe or app.echarts_chart)
+        self.assertNotIn("execution_result", app.session_state)
+        self.assertEqual(app.number_input(key="cost").value, .1)
 
 
     def test_exploratory_use_requires_a_choice(self):
