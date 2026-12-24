@@ -414,21 +414,99 @@ def histogram(values, observed, label):
     return figure
 
 
+def _lines(values, x_label, y_label, dashed=()):
+    """Line comparisons with the same axes and legend as the density chart."""
+    axis = dict(type="value" if x_label else "time", scale=True, name=x_label,
+                nameLocation="middle", nameGap=34)
+    if not x_label:
+        axis = date_axis(values.index)
+        values = values.set_axis(values.index.as_unit("ms").asi8)
+    figure = _axes(axis, y_label, scale=True)
+    lines = [dict(type="line", name=name, encode=dict(x=0, y=i), showSymbol=False,
+                  lineStyle=dict(width=1.6, type="dashed" if name in dashed else "solid"))
+             for i, name in enumerate(values.columns, 1)]
+    figure["grid"]["top"] = 52
+    figure.update(dataset=dict(source=values.reset_index()), series=lines,
+                  legend=dict(type="scroll", top=0, data=list(values.columns)),
+                  color=["#2563eb", "#008497", "#008497", "#51565a", "#289348", "#c03250"])
+    return figure
+
+
+def aligned_legs(x, y, unit):
+    values = pd.DataFrame({f"X · {x.name}": x, f"Y · {y.name}": y})
+    return _lines(values, "", f"Aligned levels ({unit})")
+
+
+def distance_chart(series, fit):
+    starts = series.to_numpy()[:-1]
+    distance = models.reference(fit) - starts
+    grid = np.linspace(starts.min(), starts.max(), 401)
+    if "params" in fit:
+        fitted = models.expected_change(grid, fit["mean"], fit["params"], fit["scale"])
+    else:
+        fitted = models.moments(fit, grid)[0]
+    label = "Long-run mean" if fit.get("mean", "linear") == "linear" else "Zero-drift level"
+    axis = dict(type="value", name=f"{label} minus starting level ({change_unit(series)})",
+                nameLocation="middle", nameGap=34, scale=True)
+    points = pd.Series(np.diff(series), index=pd.Index(distance, name="distance"), name="change")
+    figure = chart(points, axis, f"Next change ({change_unit(series)})",
+                   dict(type="scatter", symbolSize=4, itemStyle=dict(color="#495962", opacity=.4)))
+    figure["series"].append(dict(type="line", showSymbol=False, lineStyle=dict(color="#2563eb", width=2),
+                                 data=np.column_stack((models.reference(fit) - grid, fitted)).tolist()))
+    return figure
+
+
+def strategy_chart(result, row, entry, clock, unit):
+    mean, sd = result["mean"], result["sd"]
+    curves = {"Expected level": np.r_[entry, mean], "+2 SD": np.r_[entry, mean + 2*sd],
+              "−2 SD": np.r_[entry, mean - 2*sd], "Entry": entry}
+    if row["target"] is not None:
+        curves["Target"] = row["target"]
+    if row["moving"]:
+        curves["Moving stop"] = np.r_[np.nan, result["band"]]
+    elif row["stop"] is not None:
+        curves["Stop"] = row["stop"]
+    return _lines(pd.DataFrame(curves), clock.capitalize(), f"Level ({unit})", ("+2 SD", "−2 SD", "Entry"))
+
+
+def sharpe_chart(steps, ratios, clock):
+    frame = pd.DataFrame({"Holding period": ratios["sharpe"], "Annualized": ratios["annualized_sharpe"]},
+                         index=pd.Index(steps, name="steps"))
+    return _lines(frame, clock.capitalize(), "Convergence Sharpe ratio")
+
+
+def terminal_chart(samples, curve, kde, unit):
+    """Normalized terminal histogram, model density and optional bandwidth comparison."""
+    height, edges = np.histogram(samples, bins="sturges", density=True)
+    axis = dict(type="value", name=f"Future level ({unit})", nameLocation="middle", nameGap=34, scale=True)
+    values = pd.Series(height, index=(edges[:-1] + edges[1:]) / 2, name="density")
+    figure = chart(values, axis, "Probability density",
+                   dict(type="bar", barWidth="100%", name="Terminal draws", itemStyle=dict(color="#b3cde9")))
+    for name, points, color in (("Model density", curve, "#2563eb"), ("KDE", kde, "#008497")):
+        if points is not None:
+            figure["series"].append(dict(type="line", name=name, showSymbol=False, lineStyle=dict(color=color),
+                                         data=np.column_stack(points).tolist()))
+    figure["legend"] = dict(top=0)
+    figure["grid"]["top"] = 52
+    return figure
+
+
 def densities(curves, current, unit):
-    """Scale a standard normal grid separately for each (mean, standard deviation)."""
-    z = np.linspace(-4, 4, 321)
-    normal = np.exp(-z ** 2 / 2) / np.sqrt(2 * np.pi)
+    """Render exact normal parameters or supplied numerical density coordinates."""
     points, lines = {}, []
     low = high = current
     for name, (mean, sd) in curves.items():
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            level, density = mean + sd * z, normal / sd
+        if np.isscalar(mean):
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                level, density = models.normal_grid(mean, sd)
+        else:
+            level, density = mean, sd
         if not np.isfinite([level, density]).all() or np.any(np.diff(level) <= 0):
             raise ValueError(f"The {name} density exceeds the available numerical precision.")
         low, high = min(low, level[0]), max(high, level[-1])
         x, y = f"{name} level", f"{name} density"
-        points[x], points[y] = level, density
-        style = dict(width=2, type="dashed") if name == "Unconditional" else dict(width=1.5)
+        points[x], points[y] = pd.Series(level), pd.Series(density)
+        style = dict(width=2, type="dashed") if name in ("Unconditional", "Stationary") else dict(width=1.5)
         lines.append(dict(type="line", name=name, encode=dict(x=x, y=y), lineStyle=style,
                           showSymbol=False, symbol="none"))
 
@@ -455,13 +533,17 @@ def passage_chart(results, horizon, unit, cumulative=False):
     """Plot marginal hitting times, keeping censored paths in the histogram denominator."""
     axis = dict(type="value", name=f"First passage time ({unit})", nameLocation="middle", nameGap=34,
                 min=0, max=horizon, axisLabel=dict(hideOverlap=True))
-    figure = _axes(axis, "Cumulative probability (%)" if cumulative else "Probability density")
+    discrete = any(result["mass"] is not None for result in results.values())
+    if discrete:
+        axis["minInterval"] = 1
+    label = "Probability mass (%)" if discrete else "Probability density"
+    figure = _axes(axis, "Cumulative probability (%)" if cumulative else label)
     figure["grid"]["top"] = 48
     figure["yAxis"]["min"] = 0
     datasets, series = [], []
     if cumulative:
         figure["yAxis"]["max"] = 100
-    else:
+    elif not discrete:
         # A jump at entry is a point mass. Only positive first passage times belong in a histogram.
         observed = [(name, r) for name, r in results.items() if r["cdf"][1][-1] > r["cdf"][1][0]]
         if len(observed) == 1:
@@ -475,8 +557,16 @@ def passage_chart(results, horizon, unit, cumulative=False):
             label = "Histogram" if result["density"] is not None else f"{name} histogram"
             series.append(dict(type="bar", name=label, datasetIndex=0, barWidth="100%", itemStyle=dict(color="#b6c8d8")))
 
-    styles = [("#2563eb", "solid"), ("#008497", "dashed"), ("#c95617", "dotted")]
-    for (name, result), (color, style) in zip(results.items(), styles):
+    styles = [("#2563eb", "solid", "circle"), ("#008497", "dashed", "diamond"), ("#c95617", "dotted", "triangle")]
+    for (name, result), (color, style, marker) in zip(results.items(), styles):
+        if discrete and not cumulative:
+            dates, mass = result["mass"]
+            if len(dates):
+                samples = pd.DataFrame(dict(time=dates, probability=100 * mass))
+                series.append(dict(type="scatter", name=name, datasetIndex=len(datasets), symbol=marker,
+                                   symbolSize=8, clip=False, itemStyle=dict(color=color)))
+                datasets.append(dict(source=samples))
+            continue
         curve = result["cdf" if cumulative else "density"]
         if curve is None:
             continue
