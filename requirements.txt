@@ -1,8 +1,5 @@
 numpy
-pandas
-scipy
-statsmodels
-matplotlib
-ipykernel
-nbclient
-nbformat
+pandas>=2.0
+scipy>=1.6
+statsmodels>=0.15
+streamlit>=1.69
