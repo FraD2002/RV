@@ -10,7 +10,12 @@ import pandas as pd
 from statsmodels.tools.sm_exceptions import SingularMatrixWarning
 from statsmodels.tsa.stattools import adfuller
 
+import data
 import models
+
+
+INK = "#252b2e"
+ACCENT = "#116964"
 
 
 STATIONARITY_SPECIFICATION = "ADF-AIC / KPSS-AR(1)-Bartlett-auto-v1"
@@ -201,7 +206,7 @@ def _axes(x_axis, y_label, scale=False):
     return dict(
         animation=False, useUTC=True, backgroundColor="white",
         grid=dict(left=110, right=35, top=26, bottom=55),
-        xAxis=dict(**axis, **x_axis),
+        xAxis={**axis, "axisLabel": dict(hideOverlap=True), **x_axis},
         yAxis=dict(**axis, type="value", scale=scale, name=y_label,
                    nameLocation="middle", nameGap=60),
     )
@@ -254,14 +259,14 @@ def history(series, *, differences=None, periods=None, sample=None):
                 marks.append(dict(xAxis=first, lineStyle=dict(type="dashed", color="#64748b", width=1)))
             marks.append([dict(coord=[first, row.Mean]), dict(coord=[last, row.Mean])])
         line["markLine"] = dict(symbol="none", label=dict(show=False), data=marks,
-                                lineStyle=dict(type="solid", color="#008497", width=1.5))
+                                lineStyle=dict(type="solid", color=ACCENT, width=1.5))
     if sample is not None:
         start, end = sample.index.as_unit("ms").asi8[[0, -1]]
         if start == end:
             line["markPoint"] = dict(symbol="circle", symbolSize=8, label=dict(show=False),
                                      data=[dict(coord=[start, sample.iloc[0]])])
         else:
-            line["markArea"] = dict(itemStyle=dict(color="rgba(37,99,235,0.09)"),
+            line["markArea"] = dict(itemStyle=dict(color=ACCENT, opacity=.09),
                                     data=[[dict(xAxis=start), dict(xAxis=end)]])
     points = pd.Series(values.to_numpy(), index=values.index.as_unit("ms").asi8, name="value")
     return chart(points, date_axis(series.index), label, line, scale=differences is None)
@@ -312,14 +317,14 @@ def _fitted_changes(series, table, bounds, fit):
     return (x, change), (table.index[keep], np.sqrt(variance.loc[keep]))
 
 
-def estimates(series, table, paired, fit=None, steps=False, annual=None):
+def estimates(series, table, fit=None, steps=False, annual=None):
     """Show one-step changes or the annual OU coefficients on the same starting range."""
-    name = "spread" if paired else series.name
+    name = series.name
     bounds = [table.lower.iloc[0], table.upper.iloc[-1]]
     axis = dict(type="value", name=fill(f"Level of {name} ({series.attrs['unit']})", width=34),
                 nameLocation="middle", nameGap=34, scale=True, min=bounds[0], max=bounds[1])
-    blue = dict(z=1, lineStyle=dict(color="#2563eb", width=1.5, opacity=1))
-    line = dict(type="line", showSymbol=False, **blue)
+    overlay = dict(z=1, lineStyle=dict(color=ACCENT, width=1.5, opacity=1))
+    line = dict(type="line", showSymbol=False, **overlay)
     if annual is not None:
         drift, diffusion = models.coefficients(annual, bounds)
         levels = pd.Index(bounds, name="level")
@@ -352,7 +357,7 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
             if field == "diffusion" and garch and len(levels):
                 label = "Fitted SD by starting interval"
                 style = dict(type="scatter", name=label, symbol="circle", symbolSize=13,
-                             itemStyle=dict(color="transparent", borderColor="#2563eb", borderWidth=2))
+                             itemStyle=dict(color="transparent", borderColor=ACCENT, borderWidth=2))
                 figure["legend"] = dict(data=[label], selectedMode=False, top=0)
             if len(levels):
                 points = [[x, y] for x, y in zip(levels, values)]
@@ -361,7 +366,8 @@ def estimates(series, table, paired, fit=None, steps=False, annual=None):
         elif steps and not supported.empty:
             rows = supported[["lower", "upper", field]].itertuples(index=False)
             segments = [dict(coords=[[a, y], [b, y]]) for a, b, y in rows]
-            figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments, silent=True, **blue))
+            figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments,
+                                         silent=True, **overlay))
 
         if field == "drift":
             caption = "Each diamond pools changes starting in one interval."
@@ -408,7 +414,7 @@ def histogram(values, observed, label):
     # ECharts otherwise rounds the marker coordinate to two decimal places.
     marker = dict(symbol="none", precision=-1, data=[dict(xAxis=observed)], label=dict(formatter="Observed"),
                   lineStyle=dict(type="dashed", color="#27333d", width=2))
-    bars = dict(type="bar", barWidth="100%", itemStyle=dict(color="#7da9d8"), markLine=marker)
+    bars = dict(type="bar", barWidth="100%", itemStyle=dict(color="#a9b5b5"), markLine=marker)
     figure = chart(pd.Series(counts, index=midpoints, name="count"), axis, "Valid refits", bars)
     figure["yAxis"].update(min=0, minInterval=1)
     return figure
@@ -428,67 +434,114 @@ def _lines(values, x_label, y_label, dashed=()):
     figure["grid"]["top"] = 52
     figure.update(dataset=dict(source=values.reset_index()), series=lines,
                   legend=dict(type="scroll", top=0, data=list(values.columns)),
-                  color=["#2563eb", "#008497", "#008497", "#51565a", "#289348", "#c03250"])
+                  color=[INK, ACCENT, ACCENT, "#51565a", "#838c90", "#474e53"])
     return figure
 
 
-def timeline(series, unit):
-    """Fixed scale by date with the last matched point marked."""
-    figure = _lines(series.to_frame(), "", f"{series.name} ({unit})")
-    figure["grid"]["top"] = 20
-    figure.pop("legend")
+def _latest(x, y):
+    return dict(symbol="circle", symbolSize=10, label=dict(show=False),
+                itemStyle=dict(color=ACCENT, borderColor="white", borderWidth=1.5),
+                data=[dict(name="Latest", coord=[x, y])])
+
+
+def timeline(values, label, right=None):
+    """Compare raw levels on one time axis. The final series may have a separate scale."""
+    if right:
+        names = [f"{c} ({'right' if i == len(values.columns)-1 else 'left'})"
+                 for i, c in enumerate(values.columns)]
+        values = values.set_axis(names, axis=1)
+    figure = _lines(values, "", label)
+    figure["grid"].update(left=76, right=76 if right else 28, top=42)
     figure["xAxis"].update(name="Date", nameLocation="middle", nameGap=32)
-    line = figure["series"][0]
-    line["markLine"] = zero_line()
-    figure["yAxis"]["scale"] = False
-    if pd.notna(series.iloc[-1]):
-        point = [series.index[-1].timestamp()*1000, float(series.iloc[-1])]
-        line["markPoint"] = dict(symbol="circle", symbolSize=8, data=[dict(coord=point)])
-    figure["tooltip"] = dict(trigger="axis")
+    figure["yAxis"].update(nameGap=50, scale=bool(right) and len(values.columns) == 2)
+    if right:
+        axis = figure["yAxis"]
+        figure["yAxis"] = [axis, dict(axis, name=right, position="right", splitLine=dict(show=False))]
+    if len(values.columns) == 1:
+        figure.pop("legend")
+        figure["grid"]["top"] = 16
+    figure["series"][0]["markLine"] = zero_line()
+    for i, line in enumerate(figure["series"]):
+        line["yAxisIndex"] = int(bool(right) and i == len(values.columns)-1)
+        line["lineStyle"].update(width=[1.9, 1.3, 1.9][i], type=["solid", "dashed", "solid"][i])
+        y = values.iloc[-1, i]
+        if pd.notna(y):
+            line["markPoint"] = _latest(values.index[-1].timestamp() * 1000, y)
+    figure.update(color=[INK, "#555d61", "#92999c"], tooltip=dict(trigger="axis", confine=True))
     return figure
 
 
-def profile(values, axis, label, bars=False):
-    """Cross-sections in the panel's economic order, including unordered assets."""
+def profile(values, axis, label, bars=True):
+    """Show sensitivities, residuals or observed and reconstructed curves in panel order."""
     figure = _lines(values, axis, label)
-    figure["xAxis"].update(type="category", axisLabel=dict(hideOverlap=True))
-    figure["yAxis"]["scale"] = not bars and values.shape[1] > 1
-    figure["tooltip"] = dict(trigger="axis")
-    figure["color"][2] = "#c03250"
-    for line in figure["series"]:
-        line.update(type="bar" if bars else "line", showSymbol=True, symbolSize=7)
+    figure["grid"].update(left=76, right=24, top=44)
+    figure["xAxis"].update(type="category", axisLabel=dict(hideOverlap=True), splitLine=dict(show=False))
+    figure["yAxis"].update(scale=not bars, nameGap=50)
+    figure.update(color=[INK, "white", "#b4b8ba", "#676e71"], tooltip=dict(trigger="axis", confine=True))
+    if len(values.columns) == 1:
+        figure.pop("legend")
+        figure["grid"]["top"] = 16
+        figure["color"] = ["#b4b8ba"]
     if bars:
+        for line in figure["series"]:
+            line.update(type="bar", barGap="5%", barMaxWidth=85,
+                        itemStyle=dict(borderColor=INK, borderWidth=1))
         figure["series"][0]["markLine"] = zero_line()
+    else:
+        figure["color"] = [INK, "#697579"]
+        for line, style in zip(figure["series"], ("solid", "dashed")):
+            line.update(showSymbol=True, symbolSize=6, lineStyle=dict(type=style, width=1.6))
     return figure
 
 
-def scatter(x, y, xlabel, ylabel, fit=None):
+def scatter(x, y, xlabel, ylabel, fit=None, limits=None):
     """Label instrument pairs or mark the latest observation and fitted relationship."""
-    figure = _axes(dict(type="value", scale=True, name=xlabel, nameLocation="middle", nameGap=33),
+    figure = _axes(dict(type="value", scale=True, name=xlabel, nameLocation="middle", nameGap=30),
                    ylabel, scale=True)
-    points: dict = dict(type="scatter", symbolSize=7, color="#2563eb",
-                  data=[dict(value=[a, b], name=str(i)) for i, a, b in zip(x.index, x, y)])
-    figure.update(series=[points], tooltip=dict(trigger="item"))
+    figure["grid"].update(left=72, right=24, top=18, bottom=48)
+    figure["yAxis"]["nameGap"] = 48
+    if limits:
+        figure["yAxis"].update(min=limits[0], max=limits[1],
+                               axisLabel=dict(showMinLabel=False, showMaxLabel=False, hideOverlap=True))
+    labels = x.index.strftime("%Y-%m-%d") if fit else x.index
+    if xlabel == ylabel:
+        xlabel = f"X · {xlabel}"
+    frame = pd.DataFrame({"Label": labels, xlabel: x.to_numpy(), ylabel: y.to_numpy()})
+    points: dict = dict(type="scatter", symbol="diamond", symbolSize=6, color="#5b6265",
+                        encode=dict(x=1, y=2, itemName=0, tooltip=[0, 1, 2]))
+    figure.update(dataset=dict(source=frame), series=[points], tooltip=dict(trigger="item", confine=True))
     if fit is None:
         points.update(label=dict(show=True, formatter="{b}", position="top"), labelLayout=dict(hideOverlap=True))
     else:
         ends = [[a, fit["intercept"] + fit["slope"] * a] for a in (x.min(), x.max())]
-        figure["series"].append(dict(type="line", data=ends, showSymbol=False, color="#008497"))
-        points["data"][-1].update(itemStyle=dict(color="#c03250"), symbolSize=12)
+        figure["series"].append(dict(type="line", data=ends, showSymbol=False, color=INK,
+                                     lineStyle=dict(width=1.5), silent=True))
+        points["markPoint"] = _latest(x.iloc[-1], y.iloc[-1])
     return figure
 
 
-def conditional_path(frame, clock, unit):
-    figure = _lines(frame, f"Time from entry ({clock})", f"Level ({unit})", dashed=["−2 SD", "+2 SD"])
-    figure["tooltip"] = dict(trigger="axis")
+def conditional_path(series, frame, clock):
+    """Align the past and future at step zero, leaving absent calendar periods empty."""
+    dates = series.index
+    if series.attrs["frequency"] == "Daily":
+        steps = ((dates - dates[-1]).days if (dates.day_of_week >= 5).any() else
+                 np.busday_count(dates[-1].date(), dates.to_numpy(dtype="datetime64[D]")))
+    else:
+        steps = dates.to_period(data.PERIOD[series.attrs["frequency"]]).asi8
+        steps = steps - steps[-1]
+    frame = frame.reindex(range(int(steps[0]), len(frame)))
+    frame.insert(0, "History", series.set_axis(steps))
+    figure = _lines(frame, f"Steps from entry ({clock})", f"Level ({series.attrs['unit']})",
+                    dashed=["−2 SD", "+2 SD"])
+    figure["color"] = [INK, ACCENT, "#677174", "#677174", "#494f50"]
+    figure["tooltip"] = dict(trigger="axis", confine=True)
+    lines = figure["series"]
+    lines[0]["markLine"] = dict(symbol="none", data=[dict(xAxis=0)], lineStyle=dict(color=INK, width=1),
+                                label=dict(formatter="Entry", position="insideEndTop"))
+    lines[1]["lineStyle"]["width"] = 2.5
     if "Observed" in frame:
-        figure["series"][-1].update(showSymbol=True, symbolSize=4, color="#c03250")
+        lines[-1].update(showSymbol=True, symbolSize=4, symbol="diamond")
     return figure
-
-
-def aligned_legs(x, y, unit):
-    values = pd.DataFrame({f"X · {x.name}": x, f"Y · {y.name}": y})
-    return _lines(values, "", f"Aligned levels ({unit})")
 
 
 def reference_label(fit):
@@ -509,7 +562,7 @@ def distance_chart(series, fit):
     points = pd.Series(np.diff(series), index=pd.Index(distance, name="distance"), name="change")
     figure = chart(points, axis, f"Next change ({change_unit(series)})",
                    dict(type="scatter", symbolSize=4, itemStyle=dict(color="#495962", opacity=.4)))
-    figure["series"].append(dict(type="line", showSymbol=False, lineStyle=dict(color="#2563eb", width=2),
+    figure["series"].append(dict(type="line", showSymbol=False, lineStyle=dict(color=ACCENT, width=2),
                                  data=np.column_stack((models.reference(fit) - grid, fitted)).tolist()))
     return figure
 
@@ -539,12 +592,12 @@ def terminal_chart(samples, curve, kde, unit):
     axis = dict(type="value", name=f"Future level ({unit})", nameLocation="middle", nameGap=34, scale=True)
     values = pd.Series(height, index=(edges[:-1] + edges[1:]) / 2, name="density")
     figure = chart(values, axis, "Probability density",
-                   dict(type="bar", barWidth="100%", name="Terminal draws", itemStyle=dict(color="#b3cde9")))
-    for name, points, color in (("Exact density", curve, "#2563eb"), ("KDE", kde, "#008497")):
+                   dict(type="bar", barWidth="100%", name="Terminal draws", itemStyle=dict(color="#c9d1d1")))
+    for name, points, color in (("Exact density", curve, INK), ("KDE", kde, ACCENT)):
         if points is not None:
             figure["series"].append(dict(type="line", name=name, showSymbol=False, lineStyle=dict(color=color),
                                          data=np.column_stack(points).tolist()))
-    figure["legend"] = dict(top=0)
+    figure["legend"] = dict(type="scroll", top=0)
     figure["grid"]["top"] = 52
     return figure
 
@@ -559,7 +612,9 @@ def densities(curves, current, unit):
         low, high = min(low, level[0]), max(high, level[-1])
         x, y = f"{name} level", f"{name} density"
         points[x], points[y] = pd.Series(level), pd.Series(density)
-        style = dict(width=2, type="dashed") if name in ("Unconditional", "Stationary") else dict(width=1.5)
+        style = dict(width=1.6, type=("solid", "dashed", "dotted")[len(lines) % 3])
+        if name in ("Unconditional", "Stationary"):
+            style = dict(width=2, type="dashed")
         lines.append(dict(type="line", name=name, encode=dict(x=x, y=y), lineStyle=style,
                           showSymbol=False, symbol="none"))
 
@@ -577,8 +632,7 @@ def densities(curves, current, unit):
     figure.update(dataset=dict(source=pd.DataFrame(points)), series=lines,
                   legend=dict(type="scroll", top=0, data=list(curves), selectedMode="multiple",
                               pageButtonPosition="start", itemWidth=22, itemStyle=dict(opacity=0)),
-                  color=["#2563eb", "#008497", "#289348", "#97750a", "#c95617",
-                         "#c03250", "#a33499", "#663bbd", "#263440"])
+                  color=[INK, ACCENT, "#7b8387", "#434d55"])
     return figure
 
 
@@ -608,9 +662,9 @@ def passage_chart(results, horizon, unit, cumulative=False):
             samples = pd.DataFrame(dict(time=(edges[:-1] + edges[1:]) / 2, density=density))
             datasets.append(dict(source=samples))
             label = "Histogram" if result["density"] is not None else f"{name} histogram"
-            series.append(dict(type="bar", name=label, datasetIndex=0, barWidth="100%", itemStyle=dict(color="#b6c8d8")))
+            series.append(dict(type="bar", name=label, datasetIndex=0, barWidth="100%", itemStyle=dict(color="#bcc6c6")))
 
-    styles = [("#2563eb", "solid", "circle"), ("#008497", "dashed", "diamond"), ("#c95617", "dotted", "triangle")]
+    styles = [(INK, "solid", "circle"), (ACCENT, "dashed", "diamond"), ("#7b8387", "dotted", "triangle")]
     for (name, result), (color, style, marker) in zip(results.items(), styles):
         if discrete and not cumulative:
             dates, mass = result["mass"]
@@ -631,5 +685,13 @@ def passage_chart(results, horizon, unit, cumulative=False):
         datasets.append(dict(source=samples))
     if not series:
         return None
+    if len(results) == 1 and not cumulative:
+        result = next(iter(results.values()))
+        if result.get("fraction") == 1 and result.get("mean", 0) > 0:
+            mean = result["mean"]
+            series[-1]["markLine"] = dict(symbol="none", data=[dict(xAxis=mean)],
+                lineStyle=dict(color=ACCENT, type="solid", width=1.5),
+                label=dict(formatter=f"Mean {mean:.3g}", position="insideEndTop"))
+    figure["tooltip"] = dict(trigger="axis", confine=True)
     figure.update(dataset=datasets, series=series, legend=dict(type="scroll", top=0, pageButtonPosition="start"))
     return figure

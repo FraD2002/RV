@@ -324,8 +324,11 @@ def instrument(label, market):
 
 def coordinates(meta, market):
     """Validate labels, comparability and a one-to-one mapping to ordered coordinates."""
-    if len(meta) < 2 or not meta.index.is_unique or not all(meta.index):
-        raise ValueError("Select at least two instruments with distinct nonempty labels.")
+    if len(meta) < 2:
+        raise ValueError("Select at least two comparable series for PCA.")
+    invalid = meta.index.duplicated(keep=False) | (meta.index == "")
+    if invalid.any():
+        raise ValueError("Use distinct nonempty labels for " + ", ".join(meta.Column[invalid]) + ".")
     if meta.duplicated(["File", "Column"]).any():
         raise ValueError("Each source column may appear only once.")
     missing = meta.index[meta.Unit.fillna("").str.strip().eq("")]
@@ -333,8 +336,12 @@ def coordinates(meta, market):
         raise ValueError("Specify the quote unit for " + ", ".join(missing) + ".")
     if market == "Sovereign CDS":
         if meta.Maturity.nunique() != 1 or not np.isfinite(meta.Maturity).all() or meta.Maturity.min() <= 0:
-            raise ValueError("Specify one common positive CDS maturity in years.")
+            raise ValueError("Specify a common positive CDS maturity in years for " + ", ".join(meta.index) + ".")
         return meta
+    if "Direction" in meta:
+        bad = meta.index[~meta.Direction.isin(["As quoted", "Reciprocal"])]
+        if len(bad):
+            raise ValueError("Check the quote direction for " + ", ".join(bad) + ".")
     axes = {"Yield curve": ["Maturity"], "Swap forwards": ["Start", "End"],
             "Volatility surface": ["Expiry", "Underlying"]}.get(market)
     if not axes:
@@ -346,7 +353,7 @@ def coordinates(meta, market):
         raise ValueError("Check missing, invalid or duplicate coordinates for " + ", ".join(meta.index[invalid]) + ".")
     meta = meta.sort_values(axes)
     if market == "Swap forwards" and not np.allclose(meta.Start.iloc[1:], meta.End.iloc[:-1]):
-        raise ValueError("Supply consecutive forward intervals with matching end and start tenors.")
+        raise ValueError("Supply consecutive forward intervals for " + ", ".join(meta.index) + ".")
     return meta
 
 
@@ -358,20 +365,27 @@ def common_quotes(quotes, weekly=False):
     return frame
 
 
+def analysis_unit(meta, market, rebase=False):
+    """Check comparable quote units before asking for dates or computing scales."""
+    if market in ("Yield curve", "Swap forwards", "Sovereign CDS"):
+        bad = meta.index[~meta.Unit.isin(FACTORS)]
+        if len(bad):
+            raise ValueError("Use %, bp or decimal for " + ", ".join(bad) + ".")
+        return "bp"
+    if rebase:
+        return "dimensionless"
+    if meta.Unit.nunique() != 1:
+        raise ValueError("Incompatible quote units · " + ", ".join(meta.index + " (" + meta.Unit + ")"))
+    return meta.Unit.iloc[0]
+
+
 def transform(levels, later, meta, market, base=None):
     """Fit quote scales on the eligible history and freeze them for later dates."""
     meta = meta.copy()
     if levels.empty:
         raise ValueError("The selected series have no common dates by the cutoff.")
-    if market in ("Yield curve", "Swap forwards", "Sovereign CDS"):
-        bad = meta.index[~meta.Unit.isin(FACTORS)]
-        if len(bad):
-            raise ValueError("Use %, bp or decimal for " + ", ".join(bad) + ".")
-        scale, unit = meta.Unit.map(FACTORS), "bp"
-    else:
-        scale, unit = pd.Series(1., index=meta.index), meta.Unit.iloc[0]
-        if base is None and meta.Unit.nunique() != 1:
-            raise ValueError("Incompatible quote units · " + ", ".join(meta.index + " (" + meta.Unit + ")"))
+    unit = analysis_unit(meta, market, base is not None)
+    scale = meta.Unit.map(FACTORS) if unit == "bp" else pd.Series(1., index=meta.index)
     if "Direction" in meta:
         inverted = meta.index[meta.Direction.eq("Reciprocal")]
         required = meta.index if base is not None else inverted
@@ -387,7 +401,7 @@ def transform(levels, later, meta, market, base=None):
         for frame in (levels, later):
             frame[inverted] = 1 / frame[inverted]
         if base is not None:
-            scale, unit = 1 / levels.loc[base], "dimensionless"
+            scale = 1 / levels.loc[base]
     meta["Scale"] = scale
     if unit == "bp":
         def convert(frame):
@@ -395,34 +409,3 @@ def transform(levels, later, meta, market, base=None):
                                  for k, f in scale.items()}, index=frame.index, dtype=float)
         return convert(levels), convert(later), meta, unit
     return levels.mul(scale), later.mul(scale), meta, unit
-
-
-def spread(x, y):
-    """Subtract comparable quotes on common dates without shortening either history."""
-    a, b = x.attrs["unit"], y.attrs["unit"]
-    if AS_QUOTED in (a, b):
-        raise ValueError("Declare the units for X and Y before subtracting.")
-    rates = a in FACTORS and b in FACTORS
-    if not rates and a != b:
-        raise ValueError("Choose two rates or two series in the same unit.")
-    # A short window can obscure a known conflict between the original schedules.
-    fx, fy = (s.attrs["frequency"] or s.attrs.get("source_frequency") for s in (x, y))
-    if fx and fy and fx != fy:
-        raise ValueError(f"Incompatible frequencies. X is {fx.lower()} and Y is {fy.lower()}.")
-    left, right = x.name, y.name
-    if left == right:
-        if x.attrs["source"] == y.attrs["source"]:
-            raise ValueError("Choose two distinct series.")
-        left, right = (f"{s.name} ({s.attrs['source']})" for s in (x, y))
-    dates = x.index.intersection(y.index)
-    if dates.empty:
-        raise ValueError("The selected series have no common dates.")
-    # Convert quoted decimals before subtraction to preserve exact equal moves in bp.
-    mx, my = FACTORS.get(a, 1), FACTORS.get(b, 1)
-    values = [float(Decimal(str(u)) * mx - Decimal(str(v)) * my)
-              for u, v in zip(x.loc[dates], y.loc[dates])]
-    if not np.isfinite(values).all():
-        raise ValueError("The spread exceeds the numeric range. Check the quotes and units.")
-    result = pd.Series(values, index=dates, name=f"{left} − {right} spread")
-    result.attrs.update(unit="bp" if rates else a, frequency=_frequency(dates))
-    return result

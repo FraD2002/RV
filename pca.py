@@ -64,7 +64,7 @@ def bond_size(weights, terms, side, amount, anchor=None):
 
 
 def carry_horizons(paths, grid):
-    """Use page 08's reference, retaining censored times as infinity in the inverse CDF."""
+    """Use the first passage reference, retaining censored times as infinity in the inverse CDF."""
     mode = "grid" if grid or "bridge" not in paths else "bridge"
     stats = paths[mode][paths["reference"]]
     slow = np.quantile(stats["times"], .9, method="inverted_cdf")
@@ -385,8 +385,8 @@ def external_shock(b, index, shock, start=None):
     return b["loadings"][slopes.index] @ (slopes * shock), slopes
 
 
-def regressions(b, position, recent=False):
-    """Compare fixed scores against a level portfolio or its matched, consecutive changes."""
+def regressions(b, position, recent=False, *, fits=None):
+    """Compare fixed scores with levels or matched changes, optionally saving the fits for plotting."""
     y = position.reindex(b["levels"].index)
     if b["changes"]:
         y = y.diff()
@@ -406,13 +406,15 @@ def regressions(b, position, recent=False):
             continue
         try:
             fit = regress(y, score)
+            if fits is not None:
+                fits[factor] = fit
             row.update({"Slope": fit["slope"], "Correlation": fit["corr"], "R²": fit["r2"]})
         except ValueError as error:
             row["Reason"] = str(error)
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("Factor")
 
 
-def exposures(b, supplied):
+def exposures(b, supplied, *, fits=None):
     """Check each calibration regression against its loading and variance decomposition."""
     w = weights(b, supplied)
     variance = w @ b["cov"] @ w
@@ -424,7 +426,7 @@ def exposures(b, supplied):
     beta = b["loadings"][values.index].T @ w
     risk = beta * np.sqrt(values)
     shares = risk**2 / variance
-    table = regressions(b, project(b["levels"], b["center"], w))
+    table = regressions(b, project(b["levels"], b["center"], w), fits=fits)
     # Small eigenvalues amplify covariance roundoff in regression slopes.
     error = 64 * tol * scale / variance
     if (abs(shares.sum() - 1) > error

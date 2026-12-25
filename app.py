@@ -1,10 +1,9 @@
-"""Relative value · Direct and PCA positions, mean reversion and execution."""
+"""Relative value · Principal components, position analysis and implementation."""
 
 from datetime import date
 import math
 
 import numpy as np
-
 import pandas as pd
 import streamlit as st
 
@@ -17,20 +16,60 @@ import pca
 
 
 PAGES = {
-    "sources": "01 Sources",
-    "individual": "02 Individual Series",
-    "spread": "03 Spread",
-    "diagnostics": "04 Diagnostics for Model Selection",
-    "estimation": "05 Model Specification & Estimation",
-    "precision": "06 Precision of the Estimates",
-    "distributions": "07 Conditional Distributions",
-    "passage": "08 First Passage Times",
-    "execution": "09 Execution Strategies",
+    "sources": ("Data", "Sources", "1",
+        "Choose the market, instruments and dates used to estimate the principal components. Check "
+        "the units and sampling frequency before continuing."),
+    "individual": ("Data", "Individual Series", "",
+        "Inspect each series on the dates shared by the instruments. Check for gaps, unusual moves "
+        "and inconsistent units."),
+    "structure": ("Principal Component Analysis", "Factor Structure", "2–4",
+        "See how much variation each component explains and how each maturity responds to it. "
+        "Decide which movements have an economic interpretation."),
+    "factors": ("Principal Component Analysis", "Factor Histories", "5–6",
+        "Compare the current value of each factor with its history. Choose the movement you want "
+        "to investigate."),
+    "external": ("Principal Component Analysis", "External Variables", "",
+        "Check whether a factor has moved with another market or an economic variable. This "
+        "comparison leaves the position unchanged."),
+    "maturities": ("Trade Construction", "Maturity Selection", "7",
+        "Compare observed yields with the curve reconstructed from the retained factors. Choose "
+        "the maturities that best express your view."),
+    "hedge": ("Trade Construction", "Hedge Ratios", "8",
+        "Set the relative weights of the instruments. Inspect the history of the position those "
+        "weights produce."),
+    "exposure": ("Trade Construction", "Factor Exposure", "9",
+        "Check which factors explain the position. Compare its exposure with the conventional "
+        "hedge on the same instruments."),
+    "stability": ("Trade Construction", "Hedge Stability", "9",
+        "Check whether the hedge behaved differently in recent months and whether factor "
+        "sensitivities changed over time. Confirm the spread to analyse."),
+    "spread": ("Mean Reversion", "Spread", "10",
+        "Choose the period for the confirmed spread. Check for changes in its mean and examine the "
+        "evidence for stationarity."),
+    "diagnostics": ("Mean Reversion", "Diagnostics", "10",
+        "Compare the average change and the variability of changes at different starting levels of "
+        "the spread."),
+    "estimation": ("Mean Reversion", "Specification & Estimation", "10",
+        "Compare the fitted model with the empirical drift and volatility. Review the parameter "
+        "estimates and the evidence behind the model choice."),
+    "precision": ("Mean Reversion", "Precision", "10",
+        "Examine how much the parameter estimates could vary across samples under the fitted "
+        "model. The position weights are held fixed."),
+    "distributions": ("Mean Reversion", "Conditional Distributions", "10",
+        "Starting at the last observed spread, compare expected changes and risk across holding "
+        "periods."),
+    "passage": ("Mean Reversion", "First Passage Times", "10",
+        "Estimate how long it may take to reach a chosen level and the probability of reaching it "
+        "before a given date."),
+    "bonds": ("Trade Implementation", "Bond Selection & Carry", "11–12",
+        "Select the bonds, translate the spread weights into face amounts and calculate carry over "
+        "the holding period."),
+    "execution": ("Trade Implementation", "Execution Strategies", "",
+        "Evaluate the direction, size and exit rules you choose. Compare the result with holding "
+        "the same side to the horizon."),
 }
-PCA_PAGES = {"factors": "Factors", "maturities": "Maturity Selection", "hedge": "Hedge Ratios & Exposure"}
 FIT_PAGES = {"precision", "distributions", "passage", "execution"}
 RESEARCH = {"diagnostics", "estimation"} | FIT_PAGES
-FIT_REQUIRED = "Fit a model on page 05 first."
 VIEWS = ("Observed and fitted changes", "Drift and diffusion")
 PERIODS = {"Daily": "trading days", "Weekly": "weeks", "Monthly": "months", "Quarterly": "quarters", "Annual": "years"}
 state = st.session_state
@@ -40,11 +79,11 @@ parse = st.cache_data(show_spinner=False)(data.parse_csv)
 def change_files(key):
     state.pop(key + "_columns", None)
     if key == "pca":
-        for setting in ("pca_currency", "pca_frequency", "pca_base"):
+        for setting in ("pca_currency", "pca_frequency", "pca_base", "pca_equal_time"):
             state.pop(setting, None)
 
 
-def source_columns(key, many):
+def source_columns(key, many, files=st):
     """Keep local source selections separate for the panel and external relationships."""
     available = data.local_files()
     files_key, columns_key = key + "_files", key + "_columns"
@@ -55,7 +94,7 @@ def source_columns(key, many):
             st.warning("No longer available · " + ", ".join(missing))
             available += missing
     options: dict = dict(key=files_key, persist_state="session", on_change=change_files, args=(key,))
-    names = (st.multiselect("CSV files", available, **options) if many
+    names = (files.multiselect("CSV files", available, wrap=True, **options) if many
              else st.selectbox("CSV file", available, index=None, **options))
     if not names:
         return {}
@@ -108,7 +147,9 @@ def quote_history(columns, units, asof, key):
             st.caption(future.attrs["warning"])
         series[label], later[label] = quotes, future
         details.append({"Label": label, "Quotes": len(quotes), "Excluded": quotes.attrs["excluded"],
-                        "Publication dates": file.publication is not None, "Cleaning": note})
+                        "Date format": settings["date_format"] or "Detected",
+                        "Decimal": settings.get("decimal", "Detected"),
+                        "Publication dates": file.publication is not None, "Cleaning": note or "None"})
         identity.append((file.name, pos, file.labels[pos], label, quotes.attrs["unit"],
                          quotes.attrs["digest"], tuple(settings.items())))
     digests = {file.name: file.digest for file, _ in columns.values()}
@@ -138,67 +179,123 @@ def external_series(panel, key, many=False):
         st.warning(str(exc))
 
 
-def instrument_table(columns, market, unit):
+def set_source_unit(editor):
+    """Apply a bulk edit once, solely to the currently selected instruments."""
+    unit = state.pop("pca_unit", None)
+    if unit:
+        state.pca_tables[editor]["Unit"] = unit
+        state.pop(editor, None)
+
+
+def instrument_table(columns, market):
     rows = [{"File": f.name, "Column": f.labels[i], "Label": label,
              **data.instrument(f.labels[i], market)} for label, (f, i) in columns.items()]
     meta = pd.DataFrame(rows)
-    currency = ""
-    if market == "Yield curve":
-        curves = set(meta.pop("Curve").dropna()) if "Curve" in meta else set()
-        currencies = set(meta.pop("Currency").dropna()) if "Currency" in meta else set()
-        if len(curves) > 1:
-            raise ValueError("Use one yield curve and currency · " + ", ".join(sorted(curves)))
-        currency = st.text_input("Curve currency", next(iter(currencies), ""), key="pca_currency",
-                                 persist_state="session", width=180).strip().upper()
-        st.caption("Use one market and quote convention, preferably constant maturities. Enter tenors in years.")
-        if not currency or (currencies and currency not in currencies):
-            raise ValueError("Specify the common currency of the selected yield curve.")
-    elif market in ("Swap forwards", "Volatility surface", "Sovereign CDS"):
-        st.caption("Enter tenors in years.")
-    elif market == "FX":
-        st.caption("Set quote directions for a common reference currency. Enter units after inversion.")
-    if unit:
-        meta["Unit"] = unit
-    config = {"Direction": st.column_config.SelectboxColumn(options=["As quoted", "Reciprocal"], required=True)}
-    settings = data.sha256(repr((market, unit, rows)).encode()).hexdigest()[:16]
-    # Data editors have no persist_state option. Restore the last edits on returning to Sources.
+    curves = meta.pop("Curve").dropna() if "Curve" in meta else pd.Series(dtype=str)
+    suggested = meta.pop("Currency").dropna() if "Currency" in meta else pd.Series(dtype=str)
+    expected = suggested.iloc[0] if not suggested.empty else ""
+    currency = state.get("pca_currency", expected).strip().upper() if market == "Yield curve" else ""
+    settings = data.sha256(repr((market, rows)).encode()).hexdigest()[:16]
     editor = f"pca_meta_{settings}"
+    tables = state.setdefault("pca_tables", {})
+    previous = tables.setdefault(editor, meta)
+    # Streamlit keeps cell edits only while the widget is mounted.
     if editor not in state:
-        state.pca_table_source = state.get("pca_tables", {}).get(editor, meta)
-    meta = st.data_editor(state.pca_table_source, hide_index=True, disabled=["File", "Column"], column_config=config,
-                          key=editor,
-                          alt="Selected quotes, display labels, units and tenor details")
-    state.setdefault("pca_tables", {})[editor] = meta.copy()
+        state.pca_table_source = previous.copy()
+    needs_edit = curves.nunique() > 1 or (market == "Yield curve" and (not currency or expected and currency != expected))
+    try:
+        ordered = data.coordinates(previous.set_index("Label"), market)
+        rebase = market in ("Commodities", "FX") and state.get("pca_rebase", False)
+        data.analysis_unit(ordered, market, rebase)
+    except ValueError:
+        ordered = None
+    with st.expander("Edit instruments", expanded=bool(needs_edit or ordered is None)):
+        with st.container(horizontal=True):
+            if market == "Yield curve":
+                currency = st.text_input("Curve currency", expected, key="pca_currency",
+                                         persist_state="session", width=180).strip().upper()
+            st.selectbox("Set the source unit for all selected instruments",
+                         [*data.FACTORS, "volatility points", "index points", "USD", "EUR"], index=None,
+                         placeholder="Keep individual units", accept_new_options=True, key="pca_unit",
+                         on_change=set_source_unit, args=(editor,))
+        if market in ("Yield curve", "Swap forwards", "Volatility surface", "Sovereign CDS"):
+            st.caption("Enter tenors in years.")
+        elif market == "FX":
+            st.caption("Set quote directions for a common reference currency. Enter units after inversion.")
+        config = {"Direction": st.column_config.SelectboxColumn(options=["As quoted", "Reciprocal"], required=True)}
+        meta = st.data_editor(state.pca_table_source, hide_index=True, disabled=["File", "Column"],
+                              column_config=config, key=editor,
+                              alt="Selected quotes, display labels, source units and tenor details")
     meta["Label"] = meta.Label.fillna("").str.strip()
     meta["Unit"] = meta.Unit.fillna("").str.strip()
-    return data.coordinates(meta.set_index("Label"), market), currency
+    tables[editor] = meta.copy()
+    if curves.nunique() > 1:
+        raise ValueError("Choose one yield curve. Incompatible series · " + ", ".join(meta.Column[curves.index]))
+    if market == "Yield curve" and (not currency or expected and currency != expected):
+        raise ValueError("Check the curve currency for " + ", ".join(meta.Column) + ".")
+    if ordered is None or not previous.equals(meta):
+        ordered = data.coordinates(meta.set_index("Label"), market)
+    return ordered, currency
+
+
+def instrument_summary(meta, currency, unit):
+    summary = meta.drop(columns=["File", "Column", "Base", "Scale"], errors="ignore").reset_index()
+    for field in ("Maturity", "Expiry", "Underlying", "Start", "End"):
+        if field in summary:
+            summary[field] = summary[field].map(lambda y: f"{y * 12:g}M" if y < 1 else f"{y:g}Y")
+    if currency:
+        summary["Currency"] = currency
+    summary["Source unit"] = summary.pop("Unit")
+    summary["Analysis unit"] = unit
+    st.dataframe(summary.rename(columns={"Label": "Instrument"}),
+                 hide_index=True, row_height=28,
+                 alt="Instruments in PCA order with source and analysis units")
+
+
+def observation_clock(levels, frequency, identity):
+    """Explicit equal-time acknowledgement applies only to the same observation schedule."""
+    if not frequency:
+        state.pop("pca_equal_time", None)
+        st.warning("Choose a source frequency for time-based analysis.")
+        return False
+    dates, source = levels.index, "full history"
+    panel = state.get("panel")
+    if panel and identity == panel["identity"] and "confirmed" in state and data.regular(dates, frequency):
+        dates, source = state.confirmed["series"].index, "confirmed spread"
+    missing = data.missing_periods(dates, frequency)
+    schedule = (frequency, source, dates.asi8.tobytes()) if missing else None
+    if not missing or schedule != state.get("pca_schedule"):
+        state.pop("pca_equal_time", None)
+    state.pca_schedule = schedule
+    if not missing:
+        return False
+    st.warning(f"{missing:,} missing period{'s' if missing != 1 else ''} in the {source}, including any holidays. "
+               "Use a regular segment or specify equal observation time.")
+    return st.checkbox("Treat successive observations as equally spaced", key="pca_equal_time",
+                       persist_state="session", help="Count each interval as one period, including gaps.")
 
 
 def pca_sources():
     markets = ["Yield curve", "Swap forwards", "Volatility surface", "Sovereign CDS", "Commodities", "FX", "Other"]
     try:
         with st.container(horizontal=True):
-            market = st.selectbox("Market", markets, key="pca_market", persist_state="session",
-                                  on_change=state.pop, args=("pca_unit", None))
-            unit = st.selectbox("Quote unit", [*data.FACTORS, "volatility points", "index points", "USD", "EUR"],
-                                index=None, accept_new_options=True, placeholder="Set by series below",
-                                key="pca_unit", persist_state="session")
-            mode = st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
-        selected = source_columns("pca", True)
+            market = st.selectbox("Market", markets, key="pca_market", persist_state="session", width=250)
+            files = st.container()
+        selected = source_columns("pca", True, files)
         if len(selected) < 2:
-            st.info("Select at least two comparable series. Use Direct for a precomputed spread.")
+            if selected or state.get("pca_files"):
+                st.info("Select at least two comparable series for PCA.")
             return None
-        meta, currency = instrument_table(selected, market, unit)
+        summary = st.container(key="instrument_summary")
+        meta, currency = instrument_table(selected, market)
         lookup = {(f.name, f.labels[i]): (f, i) for f, i in selected.values()}
         columns = {row.Index: lookup[row.File, row.Column] for row in meta.itertuples()}
         with st.container(horizontal=True):
-            cutoff = st.date_input("As of", None, key="pca_asof", persist_state="session",
-                                   min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
-                                   help="Leave empty for the last common date.")
-            start = st.date_input("PCA start", None, key="pca_start", persist_state="session",
-                                  min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
-                                  help="Leave empty for the full eligible history.")
-            clock = st.empty()
+            mode = st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
+            dates: dict = dict(min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
+                               format="YYYY-MM-DD", persist_state="session")
+            start = st.date_input("PCA start", None, key="pca_start", help="Leave empty for full history.", **dates)
+            cutoff = st.date_input("As of", None, key="pca_asof", help="Leave empty for the last common date.", **dates)
         asof = pd.Timestamp(cutoff) if cutoff else None
         result = quote_history(columns, meta.Unit, asof, "pca")
         if result is None:
@@ -221,14 +318,16 @@ def pca_sources():
         observed = set(schedules.values()) - {""}
         if len(observed) > 1:
             raise ValueError("Different source frequencies · " + ", ".join(f"{k} {v}" for k, v in schedules.items()))
-        frequencies = list(data.FREQUENCIES)
-        inferred = next(iter(observed), "")
-        frequency = clock.selectbox("Source frequency", frequencies, key="pca_frequency", persist_state="session",
-                                    index=frequencies.index(inferred) if inferred else None) or ""
-        if inferred and frequency != inferred:
-            raise ValueError(f"The source observations appear {inferred.lower()}. Check the source frequency.")
+        frequency = next(iter(observed), "")
+        if frequency:
+            state.pop("pca_frequency", None)
+        else:
+            frequency = st.selectbox("Source frequency", list(data.FREQUENCIES), index=None,
+                                     key="pca_frequency", persist_state="session") or ""
         weekly = frequency == "Daily" and st.checkbox("Weekly sampling · last common observation by Friday",
                                                      value=True, key="pca_weekly", persist_state="session")
+        if frequency:
+            st.caption(f"Source frequency · {frequency}   |   PCA sampling · {'Weekly' if weekly else frequency}")
         if frequency in data.PERIOD:
             if any(not s.index.to_period(data.PERIOD[frequency]).is_unique for s in series.values()):
                 raise ValueError(f"Multiple observations per period. Check the {frequency.lower()} source frequency.")
@@ -246,36 +345,37 @@ def pca_sources():
                                 min_value=levels.index[0].date(), max_value=levels.index[-1].date(),
                                 key="pca_base", persist_state="session"))
         levels, later, meta, unit = data.transform(levels, later, meta, market, base)
+        with summary:
+            instrument_summary(meta, currency, unit)
         window = levels.loc[pd.Timestamp(start):] if start else levels
         if len(window) < 2 + (mode == "Changes"):
             raise ValueError("Choose a window with at least two usable PCA observations.")
         duplicates = window.columns[window.T.duplicated(keep=False)]
         if len(duplicates):
             raise ValueError("Duplicate series · " + ", ".join(duplicates))
+        if asof != levels.index[-1]:
+            st.caption(f"Decision cutoff {asof:%Y-%m-%d} · Last common observation {levels.index[-1]:%Y-%m-%d}")
         st.caption(f"Full history · {levels.index[0]:%Y-%m-%d} to {levels.index[-1]:%Y-%m-%d} · "
-                   f"{len(common):,} common dates · {len(levels):,} {frequency.lower()} observations · {unit}")
+                   f"{len(levels):,} sampled levels")
         count = len(window) - (mode == "Changes")
-        st.caption(f"PCA window · {window.index[0]:%Y-%m-%d} to {window.index[-1]:%Y-%m-%d} · "
-                   f"{count:,} {mode.lower()} · {details.Excluded.sum():,} source quotes excluded before alignment")
+        st.caption(f"PCA estimation period · {window.index[0]:%Y-%m-%d} to {window.index[-1]:%Y-%m-%d} · "
+                   f"{count:,} {mode.lower()}")
         with st.expander("Source details"):
+            st.caption(f"{len(common):,} exact common dates before sampling · "
+                       f"{details.Excluded.sum():,} source quotes excluded before alignment")
             details["Unmatched"] = details.Quotes - len(common)
             st.dataframe(details, hide_index=True, alt="Excluded, unmatched and retained source observations")
             if base is not None:
                 st.caption(f"Base quotes on {base:%Y-%m-%d} · scale applies after quote direction.")
-                st.dataframe(meta[["Direction", "Base", "Scale"]], alt="Frozen quote transformations")
+            st.dataframe(meta.drop(columns=["Maturity", "Expiry", "Underlying", "Start", "End"], errors="ignore"),
+                         alt="Original file and column identifiers with fixed quote conversions")
         if (window.index[-1] - window.index[0]).days < 365:
             st.caption("The PCA window covers less than a year.")
-        if not frequency:
-            st.warning("Choose a source frequency for time-based analysis.")
-        elif missing := data.missing_periods(levels.index, frequency):
-            st.warning(f"{missing:,} missing periods in the full history, including any holidays. "
-                       "Use a regular segment or specify equal observation time.")
-        equal = st.checkbox("Treat successive observations as equally spaced", key="pca_equal_time",
-                            persist_state="session", help="Count each interval as one period, including gaps.")
-        if mode == "Changes" and not (frequency and (equal or data.regular(window.index, frequency))):
-            raise ValueError("Changes require a frequency and a regular window or equal observation time.")
         signature = (identity, market, mode, currency, asof, start, frequency, weekly, base,
                      tuple(meta.itertuples(name=None)))
+        equal = observation_clock(levels, frequency, signature)
+        if mode == "Changes" and not (frequency and (equal or data.regular(window.index, frequency))):
+            raise ValueError("Changes require a frequency and a regular window or equal observation time.")
         return dict(levels=levels, window=window, later=later, mode=mode, market=market,
                     ordered=market in ("Yield curve", "Swap forwards"), frequency=frequency,
                     unit=unit, currency=currency, meta=meta, asof=asof, base=base, equal_time=equal,
@@ -284,136 +384,39 @@ def pca_sources():
         st.warning(str(exc))
 
 
-def selected_files():
-    available = data.local_files()
-    selected = [state.get(key) for key in ("file_x", "file_y")]
-    missing = [name for name in selected if name and name not in available]
-    if missing:
-        st.warning("No longer available · " + ", ".join(missing))
-        state.file_x = None
-        state.file_y = None
-    if not available:
-        st.info("No CSV files in data/raw.")
-        stop()
-    with st.container(horizontal=True):
-        first = choice("CSV file", available, "file_x", placeholder="Choose a local CSV",
-                       on_change=state.pop, args=("file_y", None))
-        if not first:
-            if not on_sources:
-                st.info("Select a CSV on Sources.")
-            stop()
-        others = [name for name in available if name != first]
-        second = None
-        if others:
-            second = choice("Second CSV (optional)", others, "file_y", placeholder="Use only the first file",
-                            help="With two files, the first supplies X and the second supplies Y.")
-    return [first, second] if second else [first]
-
-
-def choice(label, options, key, **kwargs):
-    if not on_sources:
-        return state.get(key)
-    return st.selectbox(label, options, index=None, key=key, persist_state="session", **kwargs)
-
-
-def select_series(side, file, date_formats, exclude=None):
-    columns = {label: pos for pos, label in file.labels.items() if label != exclude}
-    source = f"{file.name}:{file.digest}"
-    with st.container(horizontal=True):
-        if len(file.labels) == 1:
-            selected = next(iter(columns))
-            unit_label = f"Unit {side} · {selected}"
-        else:
-            selected = choice(f"Series {side} · {file.name}", list(columns), f"{side}:{source}:{exclude}",
-                              placeholder="Optional" if exclude else "Choose a column")
-            if not selected:
-                if not exclude and not on_sources:
-                    st.info(f"Select Series {side} on Sources.")
-                return None
-            unit_label = f"Unit {side}"
-        pos = columns[selected]
-        key = f"{side}:{source}:{pos}"
-        unit = choice(unit_label, ["%", "bp", "decimal"], key + ":unit", width=220,
-                      accept_new_options=True, placeholder="As quoted",
-                      help="Optional for a single series. For rates use %, bp or decimal. Otherwise type the common unit.")
-
-    settings = {}
-    while True:
-        try:
-            values, note = data.clean(file, pos, unit, **settings)
-            inputs.append((key, unit, settings))
-            if on_sources and note:
-                st.caption(f"{side} · {values.name} · Full CSV · {note}")
-            return values
-        except data.Ambiguous as exc:
-            if exc.field == "date_format":
-                if file.name not in date_formats:
-                    date_key = f"{source}:date"
-                    date_formats[file.name] = choice(f"{file.name} · {exc}", exc.options, date_key)
-                value = date_formats[file.name]
-            else:
-                value = choice(f"Series {side} · {exc}", exc.options, key + ":decimal")
-            if value is None:
-                if not on_sources:
-                    st.info(f"Clarify the format of {file.name} on Sources.")
-                stop()
-            settings[exc.field] = value
-
-
-def load_series():
-    names = selected_files()
-    date_formats = {}
-    series = []
-    valid = True
-    for side, name in zip(("X", "Y"), names):
-        try:
-            file = parse(data.read_local(name), name)
-            values = select_series(side, file, date_formats)
-            if values is None:
-                valid = False
-                continue
-            series.append(values)
-            if len(names) == 1 and len(file.labels) > 1:
-                second = select_series("Y", file, date_formats, exclude=values.name)
-                if second is not None:
-                    series.append(second)
-        except (OSError, ValueError) as exc:
-            st.error(f"{name} · {exc}")
-            valid = False
-    if not series:
-        stop()
-    if valid:
-        if len(series) == 1:
-            return series, series[0]
-        try:
-            return series, data.spread(*series)
-        except ValueError as exc:
-            st.warning(str(exc))
-    return series, None
-
-
 def drop_keys(*prefixes):
     for key in list(state):
         if key.startswith(prefixes):
             del state[key]
 
 
-def revoke():
+def clear_confirmation():
     state.pop("confirmed", None)
+    schedule = state.get("pca_schedule")
+    if schedule and schedule[1] == "confirmed spread" and page != "sources":
+        state.panel["equal_time"] = False
+        state.pop("pca_schedule", None)
+        state.pop("pca_equal_time", None)
     drop_keys("bond_cash", "bond_scale")
     reset_source()
+
+
+def revoke():
+    state.pop("draft", None)
+    state.pop("pc_residual", None)
+    clear_confirmation()
 
 
 def reset_panel():
     revoke()
     drop_keys("pc_", "bond_", "explore_")
-    for key in ("panel", "basis", "open_bonds"):
+    for key in ("panel", "basis"):
         state.pop(key, None)
 
 
 def reset_legs():
     revoke()
-    drop_keys("pc_anchor", "pc_weight", "pc_external", "pc_residual", "pc_restrict", "pc_size")
+    drop_keys("pc_anchor", "pc_weight", "pc_external", "pc_restrict", "pc_size")
 
 
 def reset_view():
@@ -423,7 +426,7 @@ def reset_view():
 
 def reset_source():
     clear_results()
-    for key in ("inputs", "analysis_period", "dates", "bounds", "frequency", "selected_leg",
+    for key in ("inputs", "analysis_period", "dates", "bounds",
                 "splits", "periods", "detector_error", "tests"):
         state.pop(key, None)
 
@@ -511,17 +514,6 @@ def clear_results():
         state.pop(key, None)
 
 
-def select_frequency(series):
-    if not series.attrs["frequency"]:
-        series.attrs["frequency"] = choice("Data frequency", list(data.FREQUENCIES), "frequency",
-                                           placeholder="Choose a frequency", width=250,
-                                           on_change=clear_results) or ""
-        if on_sources:
-            st.caption("The schedule is unclear. The model treats successive observations as equally spaced.")
-    if on_sources and data.has_gaps(series.index, series.attrs["frequency"]):
-        st.caption("Some periods have no observations. Holidays may explain gaps. No quotes were added.")
-
-
 def observation_unit(series):
     frequency = series.attrs["frequency"]
     if frequency == "Daily" and series.index.day_of_week.max() >= 5:
@@ -529,56 +521,112 @@ def observation_unit(series):
     return PERIODS[frequency]
 
 
-def stop():
-    reset_source()
-    if page in RESEARCH:
-        state.page = "sources"
-        st.rerun()
-    sidebar(None, locked=True)
-    st.stop()
-
-
 def period(series):
     dates = f"{series.index[0]:%Y-%m-%d} to {series.index[-1]:%Y-%m-%d}"
     return f"{dates} · {len(series):,} observation{'s' if len(series) != 1 else ''}"
 
 
-def pca_title(key):
+def title(key):
     if key == "maturities" and not state.get("panel", {}).get("ordered", True):
         return "Asset Selection"
-    return PCA_PAGES[key]
+    return PAGES[key][1]
 
 
-def sidebar(series, locked):
-    short = {"diagnostics": "04 Diagnostics", "estimation": "05 Specification & Estimation",
-             "precision": "06 Precision"}
+def header():
+    group, _, step, help_text = PAGES[page]
+    if state.get("panel", {}).get("market") != "Yield curve":
+        help_text = help_text.replace("maturity", "instrument").replace("maturities", "instruments")
+        help_text = help_text.replace("yields", "quotes").replace("curve reconstructed", "quotes reconstructed")
+    context = f" · Box 3.1 · Step{'s' if '–' in step else ''} {step}" if step else ""
+    st.caption(group + context)
+    with st.container(horizontal=True, vertical_alignment="center", wrap=False, key="page_header"):
+        st.title(title(page))
+        # Native disclosure supports touch and keyboard without a Python rerun.
+        st.html(f"""
+            <style>
+            .st-key-page_header {{overflow:visible}}
+            .rv-help {{position:relative; font-size:1rem}}
+            .rv-help summary {{cursor:pointer; list-style:none; text-align:center; width:2.5rem;
+                line-height:2.5rem; font-size:1.35rem; color:inherit}}
+            .rv-help span {{display:none; position:absolute; z-index:20; right:0; top:100%;
+                width:min(20rem,75vw); padding:.85rem 1rem; text-align:left; font:400 .93rem/1.5 sans-serif;
+                background:white; color:#252b2e; border:1px solid #aeb8b8; border-radius:.4rem}}
+            .rv-help summary:hover span,.rv-help summary:focus-visible span,.rv-help[open] span {{display:block}}
+            </style>
+            <details class="rv-help"><summary aria-label="About {title(page)}" aria-describedby="page-explanation">
+            ⓘ<span id="page-explanation">{help_text}</span></summary></details>
+        """, width="content")
+
+
+def position_label(draft):
+    label = f"{factor_name(draft['view'])} · " + " / ".join(draft["legs"])
+    if draft.get("external"):
+        return label + " · External residual"
+    return label + (" · External hedge incomplete" if draft.get("pending") else "")
+
+
+def context_line():
+    if "panel" not in state:
+        return
+    panel = state.panel
+    if "draft" in state and page not in ("sources", "individual", "structure", "factors", "external"):
+        status = "Confirmed" if "confirmed" in state else "Draft"
+        st.caption(f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}")
+    else:
+        st.caption(f"{panel['market']} · {panel['mode']} · {panel['unit']} · "
+                   f"{panel['frequency'] or 'Frequency unknown'} · {period(panel['window'])}")
+
+
+def locked(key, reason):
+    if key == "sources":
+        return None
+    if "panel" not in state:
+        return "Select at least two comparable series on Sources."
+    if key == "hedge":
+        view = state.get("pc_view")
+        if not view:
+            return "Choose a view on Factor Histories."
+        if view != EXISTING and len(state.get("pc_legs", [])) != required_legs(view):
+            return f"Choose {required_legs(view)} instruments on {title('maturities')}."
+    if key in ("exposure", "stability", "bonds"):
+        if key == "bonds" and state.panel["market"] != "Yield curve":
+            return "Bond calculations require a yield curve on Sources."
+        if "draft" not in state:
+            return "Define a position on Hedge Ratios."
+        if key == "bonds" and (state.draft["external"] or state.draft.get("pending")):
+            return "Bond calculations require a basket without an external hedge on Hedge Ratios."
+    if key == "spread" or key in RESEARCH:
+        if "confirmed" not in state:
+            return "Confirm a spread on Hedge Stability."
+        if key in RESEARCH and reason:
+            return "Spread · " + reason
+        if key in FIT_PAGES:
+            result = state.get("selection", {})
+            if result.get("winner") is None and result.get("ou") is None:
+                return "Fit a model on Specification & Estimation."
+    return None
+
+
+def sidebar(reason):
+    active = PAGES[page][0]
     with st.sidebar:
-        st.subheader("Data")
-        for key, title in PAGES.items():
-            if key == "spread" and is_pca:
-                st.subheader("Principal Component Analysis")
-                for name in PCA_PAGES:
-                    st.button(pca_title(name), key=name, width="stretch", type="primary" if page == name else "tertiary",
-                              on_click=state.update, kwargs={"page": name})
-            if key == "spread":
-                st.subheader("Mean Reversion")
-            disabled = locked and key in RESEARCH
-            st.button(short.get(key, title), key=key, width="stretch", disabled=disabled,
-                      type="primary" if page == key else "tertiary",
-                      help="Choose a period that passes the checks on 03 Spread." if disabled else None,
-                      on_click=state.update, kwargs={"page": key})
-        if series is not None:
-            st.divider()
-            st.text(f"{series.name} ({series.attrs['unit']})")
-            if page != "spread":
-                st.caption(period(series))
-            frequency = series.attrs["frequency"]
-            if frequency:
-                count = data.FREQUENCIES[frequency]
-                clock = f"{frequency} · {count} observation{'s' if count != 1 else ''} per year"
-                if observation_unit(series) == "observations":
-                    clock += " assumed · Weekend dates present"
-                st.caption(clock)
+        for group in dict.fromkeys(info[0] for info in PAGES.values()):
+            if group == active:
+                st.markdown(f"**{group}**")
+            section = st.container() if group == active else st.expander(group, type="compact")
+            with section:
+                for key, (name, *_) in PAGES.items():
+                    if name != group:
+                        continue
+                    why = locked(key, reason)
+                    st.button(title(key), key=key, width="stretch", type="primary" if page == key else "tertiary",
+                              disabled=bool(why), help=why, on_click=state.update, kwargs={"page": key})
+
+
+def forward(key, label=None):
+    if not locked(key, reason):
+        st.button(label or title(key), key=f"next_{key}", icon=":material/arrow_forward:", icon_position="right",
+                  on_click=state.update, kwargs={"page": key})
 
 
 def show_stationarity(tests, sample):
@@ -617,7 +665,8 @@ def show_period(series):
 
 def plot_history(series, **options):
     figure = diagnostics.history(series, **options)
-    st.echarts_chart(figure, height=315, theme=None, alt=figure["yAxis"]["name"] + " by date")
+    key = "full_history" if "periods" in options else "changes" if "differences" in options else "levels"
+    st.echarts_chart(figure, height=315, theme=None, key=key, alt=figure["yAxis"]["name"] + " by date")
 
 
 def show_history(series):
@@ -646,8 +695,8 @@ def show_full(full, periods, sample):
     ))
     plot_history(full, periods=periods, sample=sample)
     if state.splits is None:
-        st.caption(f"Level break analysis unavailable · {state.detector_error}")
-    elif not state.splits:
+        return
+    if not state.splits:
         st.caption("No level break selected")
     else:
         n = len(state.splits)
@@ -658,12 +707,13 @@ def show_full(full, periods, sample):
                      alt="Observed dates, sample means and standard deviations by estimated period")
 
 
-def show_sample(series, sample, tests, evidence, reason):
-    show_period(sample)
+def show_sample(sample, tests, evidence, reason):
     st.text(diagnostics.summary(sample))
     show_stationarity(tests, "Levels")
-    blocked = "Locked" if is_pca else "FAIL"
-    st.text(f"{blocked} · {reason}" if reason else "PASS · Continue to Diagnostics")
+    if reason:
+        st.warning(reason)
+    else:
+        st.text("Eligible for mean reversion analysis.")
     with st.expander("First differences"):
         changes = show_changes(sample)
         differences = selected_tests(changes, differences=True)
@@ -672,13 +722,25 @@ def show_sample(series, sample, tests, evidence, reason):
         st.caption(explanation)
         st.subheader("Order of integration")
         st.text(diagnostics.integration_order(evidence, support))
-    if not is_pca and len(series) == 2:
-        with st.expander("Aligned series and correlation"):
-            show_correlation(sample, *series)
+def analysis_dates(sample):
+    window = state.panel["window"]
+    if sample is not None and window.index.equals(sample.index):
+        st.caption(f"PCA estimation period and Spread analysis period · {period(sample)}")
+    else:
+        left, right = st.columns(2)
+        left.markdown("**PCA estimation period**")
+        left.caption(period(window))
+        right.markdown("**Spread analysis period**")
+        right.caption(period(sample) if sample is not None else "Select a date range.")
+    if sample is not None and sample.index[-1] < window.index[-1]:
+        st.warning("Retrospective analysis using later weights. For an earlier decision, change As of "
+                   "on Sources and confirm the recalculated position.")
 
 
-def screen(series, full):
-    identity = (inputs, breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
+def screen():
+    confirmed = state.confirmed
+    full = confirmed["series"]
+    identity = (confirmed["identity"], breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
     if identity != state.get("inputs"):
         reset_source()
         state.inputs = identity
@@ -692,27 +754,31 @@ def screen(series, full):
     history = st.container() if page == "spread" else None
     sample = select_period(full)
     bounds = None if sample is None else full.index.slice_locs(sample.index[0], sample.index[-1])
-    changed = bounds != state.get("bounds")
-    if changed:
+    if bounds != state.get("bounds"):
         if "bounds" in state:
             state.pop("side", None)
-        state.pop("frequency", None)
         state.bounds = bounds
-    tests = (None, None)
-    if sample is not None:
-        if not is_pca:
-            select_frequency(sample)
-        tests = selected_tests(sample)
+        clear_results()
+    tests = selected_tests(sample) if sample is not None else (None, None)
     evidence, reason = diagnostics.stationarity_gate(tests, state.splits, bounds)
-    if is_pca and sample is not None and not time_ready(sample):
-        reason = ((reason or "") + " Check the frequency or gaps on Sources, or choose a regular period.").strip()
-    if changed or (reason and (not is_pca or "selection" in state)):
+    if state.splits is None:
+        reason = "Level break analysis unavailable · " + state.detector_error
+    elif sample is not None and not time_ready(sample):
+        reason = "Check frequency and gaps on Sources or select a regular period on Spread."
+    if reason and "selection" in state:
         clear_results()
     if history is not None:
         with history:
             show_full(full, state.periods, sample)
+        analysis_dates(sample)
+        st.caption("The same estimated weights apply throughout the projected history. Choosing dates and "
+                   "estimating weights affects test inference. Eligibility establishes neither cointegration "
+                   "nor future profitability.")
+        if confirmed["external"]:
+            st.caption("Ordinary ADF reference distributions on estimated residuals do not give a formal "
+                       "Engle–Granger test.")
         if sample is not None:
-            show_sample(series, sample, tests, evidence, reason)
+            show_sample(sample, tests, evidence, reason)
     return sample, reason
 
 
@@ -721,32 +787,80 @@ DIRECTIONAL = "Directional bond selection"
 CONDOR = "Residual after three factors"
 
 
-def pca_chart(figure, alt, height=290):
-    st.echarts_chart(figure, height=height, theme=None, alt=alt)
+def pca_chart(figure, alt, height=290, *, key=None):
+    st.echarts_chart(figure, height=height, theme=None, alt=alt, key=key)
+
+
+def factor_name(name):
+    return "Factor " + name[2:] if name and name.startswith("PC") and name[2:].isdigit() else name
+
+
+def chart_period(frame):
+    frequency = state.panel["frequency"] or "Frequency unknown"
+    return f"{frequency} · {period(frame)}"
+
+
+def dated_chart(values, label, key=None, *, right=None, height=310):
+    """Leave a break in the displayed line wherever observation periods are missing."""
+    dates = values.index
+    frequency = state.panel["frequency"]
+    if frequency and len(dates) > 1:
+        if frequency == "Daily":
+            days = dates.to_numpy(dtype="datetime64[D]")
+            gaps = np.busday_count(days[:-1] + np.timedelta64(1, "D"), days[1:]) > 0
+        else:
+            gaps = np.diff(dates.to_period(data.PERIOD[frequency]).asi8) > 1
+        if gaps.any():
+            blank = dates[:-1][gaps] + pd.Timedelta(days=1)
+            values = values.reindex(dates.union(blank))
+    figure = diagnostics.timeline(values, label, right)
+    pca_chart(figure, " and ".join(values.columns) + " by observation date", height, key=key)
 
 
 def history_chart(series, unit, height=235):
-    st.caption(f"{series.name} · {series.index[-1]:%Y-%m-%d} · {series.iloc[-1]:+.6g} {unit}"
-               if pd.notna(series.iloc[-1]) else f"{series.name} · Latest value unavailable")
-    pca_chart(diagnostics.timeline(series, unit), f"{series.name} by date in {unit}", height)
+    st.markdown(f"**{series.name}**")
+    dated_chart(series.to_frame(), f"Value ({unit})", height=height)
+    last = f"{series.iloc[-1]:+.6g} {unit}" if pd.notna(series.iloc[-1]) else "unavailable"
+    st.caption(f"{chart_period(series)} · Latest {last}")
 
 
-def profile_chart(panel, values, label, bars=False):
-    axis = "Instrument"
+def profile_chart(panel, values, label, key, *, bars=True):
+    axis, meta = "Instrument", panel["meta"]
     if panel["market"] == "Yield curve":
         axis = "Maturity"
+        values = values.set_axis([f"{t:g}Y" if t >= 1 else f"{12*t:g}M" for t in meta.Maturity])
     elif panel["market"] == "Swap forwards":
-        axis = "Forward interval (years)"
-        values = values.set_axis([f"{a:g}–{b:g}" for a, b in zip(panel["meta"].Start, panel["meta"].End)])
+        length = meta.End - meta.Start
+        if np.allclose(length, length.iloc[0]):
+            axis = f"Start of {length.iloc[0]:g}Y forward (years)"
+            values = values.set_axis([f"{a:g}" for a in meta.Start])
+        else:
+            axis = "Forward start × length"
+            values = values.set_axis([f"{a:g}Y × {d:g}Y" for a, d in zip(meta.Start, length)])
     elif panel["market"] == "Sovereign CDS":
         axis = "Issuer"
-    pca_chart(diagnostics.profile(values, axis, label, bars), f"{label} by {axis.lower()}")
+    figure = diagnostics.profile(values, axis, label, bars)
+    pca_chart(figure, f"{label} by {axis.lower()}", key=key)
 
 
-def relationship(fit, x, y):
-    st.caption(f"{period(fit['x'])} · Slope {fit['slope']:+.6g} · Intercept {fit['intercept']:.6g} · "
-               f"Correlation {fit['corr']:+.4f} · R² {fit['r2']:.3%} · Red marks the last pair")
-    pca_chart(diagnostics.scatter(fit["x"], fit["y"], x, y, fit), f"{y} regressed on {x}")
+def relationship(fit, x, y, key, *, height=290, limits=None, stability=False):
+    figure = diagnostics.scatter(fit["x"], fit["y"], x, y, fit, limits)
+    pca_chart(figure, f"{y} regressed on {x} with the latest pair marked", height, key=key)
+    stats = (f"Slope {fit['slope']:+.4g}" if stability else f"y = {fit['slope']:.4g}x {fit['intercept']:+.4g}")
+    stats += f" · R² {fit['r2']:.4g}"
+    if not limits:
+        stats += f" · Correlation {fit['corr']:+.3f}  \n{chart_period(fit['x'])}"
+    st.caption(stats)
+
+
+# Reuse exploratory calculations when the analyst changes the display.
+cache_result = st.cache_data(show_spinner=False, scope="session", max_entries=4)
+bucket_estimates = cache_result(diagnostics.buckets)
+pair_regression = cache_result(pca.regress)
+rolling_correlation = cache_result(pca.rolling)
+scenario_moves = cache_result(pca.scenario)
+scenario_shock = cache_result(pca.external_shock)
+scenario_hedge = cache_result(pca.hedge)
 
 
 def rolling_chart(y, x, key):
@@ -754,14 +868,20 @@ def rolling_chart(y, x, key):
     if count < 3:
         st.info("Rolling correlation requires three matched observations.")
         return
-    window = st.number_input("Rolling window (matched observations)", 3, count, min(count, 26), key=key)
-    history_chart(pca.rolling(y, x, window).rename(f"{y.name} vs {x.name}"), "correlation")
+    window = st.number_input("Rolling window (matched observations)", 3, count, min(count, 26),
+                             key=key, persist_state="session")
+    values = rolling_correlation(y, x, window).iloc[window - 1:]
+    if values.isna().all():
+        st.info("Too little variation to estimate rolling correlations.")
+        return
+    history_chart(values.rename(f"{y.name} vs {x.name}"), "correlation")
 
 
 def pair_inputs(names, key):
     with st.container(horizontal=True):
-        x = st.selectbox("Horizontal axis", names, key=key + "_x")
-        y = st.selectbox("Vertical axis", [i for i in names if i != x], key=key + "_y")
+        x = st.selectbox("Horizontal axis", names, key=key + "_x", format_func=factor_name, persist_state="session")
+        y = st.selectbox("Vertical axis", [i for i in names if i != x], key=key + "_y",
+                         format_func=factor_name, persist_state="session")
     return x, y
 
 
@@ -770,82 +890,136 @@ def regression_start(series, key, **options):
                          max_value=series.index[-1].date(), key=key, persist_state="session", **options)
 
 
+@st.cache_data(show_spinner=False, scope="session", max_entries=1)
+def external_comparison(scores, aligned):
+    """Match external observations independently without changing the PCA dates."""
+    rows, fits = [], {}
+    for name, x in aligned.items():
+        matches = x.dropna()
+        row = {"Series": name, "N": len(matches), "First match": matches.index.min(), "Last match": matches.index.max()}
+        for pc, score in scores.items():
+            try:
+                fit = fits[name, pc] = pca.regress(score, x)
+                row[pc] = fit["corr"]
+            except ValueError:
+                row[pc] = np.nan
+        rows.append(row)
+    return pd.DataFrame(rows).set_index("Series"), fits
+
+
 def explore_external(panel, b):
+    factors = b["factors"]
+    if not factors:
+        st.info("Comparisons require an identifiable factor.")
+        return
     selected = external_series(panel, "explore", many=True)
     if not selected:
         st.info("Choose one or more explanatory columns for exact-date comparisons.")
         return
     quotes, _, _ = selected
-    start = regression_start(b["scores"], "explore_start")
-    scores = b["scores"][b["factors"]]
+    scores = b["scores"][factors]
     aligned = quotes.reindex(b["levels"].index)
     if b["changes"]:
         aligned = aligned.diff().iloc[1:]
-        st.caption("Changes use quotes at both factor interval endpoints.")
-    rows = []
-    for name, x in aligned.items():
-        matches = x.dropna()
-        row = {"Series": name, "N": len(matches), "Last match": matches.index.max()}
-        for factor, y in scores.items():
-            try:
-                row[factor] = pca.regress(y, x)["corr"]
-            except ValueError:
-                row[factor] = np.nan
-        rows.append(row)
-    st.dataframe(pd.DataFrame(rows), hide_index=True, placeholder="—",
-                 alt="Full-window pairwise correlations and matched counts by external quote")
-    st.caption("Full PCA window · Dashes indicate insufficient overlap or variation. "
-               "Trending levels and searches across relationships can produce misleading correlations.")
+        st.caption("Changes require quotes at both factor interval endpoints.")
+    table, fits = external_comparison(scores, aligned)
+    st.subheader("Correlations")
+    main = table[factors[:3]].rename(columns=factor_name)
+    config = {c: st.column_config.NumberColumn(format="%+.2f") for c in main}
+    st.dataframe(main, placeholder="—", column_config=config, alt="Signed correlations with factors")
+    st.caption(f"{chart_period(scores)} · Exact matches by variable. Dashes mean too little overlap or variation.")
+    for name, last in table["Last match"].items():
+        if pd.notna(last) and last < scores.index[-1]:
+            st.warning(f"Stale comparison · {name} last matched on {last:%Y-%m-%d}.")
+    with st.expander("Matching dates, counts and further factors"):
+        details = table.drop(columns=factors[:3]).rename(columns=factor_name)
+        st.dataframe(details, placeholder="—", alt="Exact matched dates, sample sizes and remaining correlations")
+        st.caption("Trending levels and searches across relationships can produce misleading correlations.")
     with st.container(horizontal=True):
-        factor = st.selectbox("Factor", b["factors"], key="explore_factor")
-        name = st.selectbox("Explanatory series", list(quotes), key="explore_series")
-    fit = pca.regress(scores[factor], aligned[name], start)
-    if fit["x"].index[-1] < scores.index[-1]:
-        st.warning(f"Stale comparison · Last exact match {fit['x'].index[-1]:%Y-%m-%d}.")
+        name = st.selectbox("Explanatory series", list(quotes), key="explore_series", persist_state="session")
+        pc = st.selectbox("Factor", factors, format_func=factor_name, key="explore_factor", persist_state="session")
+        start = regression_start(scores, "explore_start")
+    fit = fits.get((name, pc))
+    if start:
+        fit = pair_regression(scores[pc], aligned[name], start)
+    if not fit:
+        st.info("At least three matched observations with variation in both series are needed.")
+        return
     unit, external_unit = panel["unit"], quotes.attrs["units"][name]
-    y, x = fit["y"].rename(factor), fit["x"].rename(name)
-    history_chart(y, unit)
-    history_chart(x, external_unit)
-    relationship(fit, f"{name} ({external_unit})", f"{factor} ({unit})")
-    history_chart(fit["residual"], unit)
-    rolling_chart(y, x, "explore_roll")
+    y, x = fit["y"].rename(factor_name(pc)), fit["x"].rename(name)
+    dated_chart(pd.concat([x, y], axis=1), external_unit, "explore_chart", right=unit)
+    st.caption(f"{chart_period(y)} · Matched observations for the selected regression.")
+    relationship(fit, f"{name} ({external_unit})", f"{factor_name(pc)} ({unit})", "explore_fit")
+    with st.expander("Residuals and rolling correlation", key="explore_details", on_change="rerun") as details:
+        if details.open:
+            history_chart(fit["residual"], unit)
+            rolling_chart(y, x, "explore_roll")
+
+
+def show_structure(panel, b):
+    factors, v, unit = b["factors"], b["loadings"], panel["unit"]
+    st.subheader("Fraction of total variance")
+    shares = b["shares"].set_axis([str(i+1) for i in range(len(b["values"]))])
+    figure = diagnostics.profile(shares.to_frame("Share"), "Component number", "Variance share")
+    figure["yAxis"].update(min=0, max=1)
+    pca_chart(figure, "Variance shares of components in descending eigenvalue order", 245, key="pc_variance")
+    st.caption(chart_period(b["x"]))
+    if b["rank"] < len(shares):
+        st.warning(f"Only {b['rank']} of {len(shares)} directions have measurable variance.")
+    with st.expander("Eigenvalues and cumulative shares"):
+        table = pd.DataFrame({f"Eigenvalue ({unit}²)": b["values"], "Share": b["shares"],
+                              "Cumulative": b["shares"].cumsum()}).rename(index=factor_name)
+        st.dataframe(table, column_config={c: st.column_config.NumberColumn(format="%.7g") for c in table},
+                     alt="Eigenvalues with individual and cumulative variance fractions")
+    if factors:
+        st.subheader("Factor sensitivities")
+        shown = factors[:3]
+        if len(factors) > 3:
+            extra = st.selectbox("Additional factor", factors[3:], index=None, key="pc_extra",
+                                 format_func=factor_name, persist_state="session", width=250)
+            if extra:
+                shown.append(extra)
+        profile_chart(panel, v[shown].rename(columns=factor_name), "Sensitivity", "pc_loadings_chart")
+        st.caption(f"{chart_period(b['x'])} · Quote response per unit increase in the factor.")
+    factor_details(panel, b)
 
 
 def factor_details(panel, b):
     factors, v, unit = b["factors"], b["loadings"], panel["unit"]
-    options = ["Numerical checks"]
+    options = ["Quote pairs"]
     if factors:
-        options += ["One SD moves", "External relationships"]
+        options.append("One SD moves")
         if panel["market"] == "Volatility surface":
             options.append("Loading surface")
         if len(factors) > 1:
             options.append("Loading pairs")
-    if len(b["x"].columns) > 1:
-        options.append("Quote pairs")
-    detail = st.selectbox("Factor details", options, index=None, key="pc_detail", persist_state="session")
-    if detail == "Numerical checks":
-        values = b["values"]
-        st.dataframe(pd.DataFrame({"Eigenvalue": values, "Share": b["shares"],
-                                  "Cumulative": b["shares"].cumsum()}), alt="Eigenvalues and variance fractions")
-        st.caption(f"Sample covariance ({unit}²) · Largest absolute loading positive, ties broken by label.")
-        st.dataframe(b["cov"], alt="Sample covariance of the PCA inputs")
-        st.caption("Maximum numerical errors · " + " · ".join(f"{k} {v:.3g}" for k, v in b["checks"].items()))
-    elif detail == "One SD moves":
-        st.dataframe(v[factors].mul(np.sqrt(b["values"][factors])), alt=f"One SD factor shocks in {unit}")
-    elif detail == "External relationships":
-        explore_external(panel, b)
+    detail = st.selectbox("Inspect", options, index=None, key="pc_detail", persist_state="session")
+    if detail == "One SD moves":
+        moves = v[factors].mul(np.sqrt(b["values"][factors])).rename(columns=factor_name)
+        st.caption(f"Quote moves ({unit}) for a one-standard-deviation increase in each factor.")
+        st.dataframe(moves, alt=f"One SD factor shocks in {unit}")
     elif detail == "Loading surface":
-        pc = st.selectbox("Loading", factors)
+        pc = st.selectbox("Loading", factors, format_func=factor_name, key="pc_surface", persist_state="session")
         grid = pca.surface(v[pc], panel["meta"].Expiry, panel["meta"].Underlying)
         st.caption("Expiry by underlying tenor (years) · Missing coordinates are blank.")
-        st.dataframe(grid.rename(columns=lambda t: f"{t:g}Y"), placeholder="", alt=f"{pc} loading surface")
+        st.dataframe(grid.rename(columns=lambda t: f"{t:g}Y"), placeholder="", alt=f"{factor_name(pc)} loading surface")
     elif detail == "Loading pairs":
         x, y = pair_inputs(factors, "pc_loadings")
-        pca_chart(diagnostics.scatter(v[x], v[y], f"{x} loading", f"{y} loading"), "Instrument sensitivities")
+        chart = diagnostics.scatter(v[x], v[y], f"{factor_name(x)} loading", f"{factor_name(y)} loading")
+        pca_chart(chart, "Instrument sensitivities to two selected factors", key="pc_loading_pair")
+        st.caption(f"{chart_period(b['x'])} · Each point represents one instrument.")
     elif detail == "Quote pairs":
         x, y = pair_inputs(list(b["x"]), "pc_quotes")
-        fit = pca.regress(b["x"][y], b["x"][x])
-        relationship(fit, f"{x} ({unit})", f"{y} ({unit})")
+        try:
+            fit = pair_regression(b["x"][y], b["x"][x])
+            relationship(fit, f"{x} ({unit})", f"{y} ({unit})", "pc_quote_pair")
+        except ValueError as exc:
+            st.info(str(exc))
+    with st.expander("Numerical checks"):
+        st.caption(f"Effective rank {b['rank']} of {len(v)} · Sample covariance ({unit}²) · "
+                   "Largest absolute loading positive, ties broken by label.")
+        st.dataframe(b["cov"], alt="Sample covariance of the PCA inputs")
+        st.caption("Maximum numerical errors · " + " · ".join(f"{k} {v:.3g}" for k, v in b["checks"].items()))
 
 
 def view_input(panel, b):
@@ -855,49 +1029,62 @@ def view_input(panel, b):
     if b["rank"] > 3 and all(f in options for f in ("PC1", "PC2", "PC3")):
         options.append(CONDOR)
     return st.selectbox("View", [*options, EXISTING], index=None, key="pc_view", persist_state="session",
-                        placeholder="Choose a factor or portfolio", on_change=reset_view)
+                        placeholder="Choose a factor or portfolio", format_func=factor_name, on_change=reset_view)
 
 
 def show_factors(panel, b):
     factors, unit = b["factors"], panel["unit"]
-    st.caption(f"Effective rank {b['rank']} of {len(b['values'])} · Share of total variance beside each factor")
-    shown = factors[:3]
-    if len(factors) > 3:
-        extra = st.selectbox("Additional factor", factors[3:], index=None, key="pc_extra")
-        if extra:
-            shown.append(extra)
-    for name in shown:
-        history_chart(b["scores"][name].rename(f"{name} · {b['shares'][name]:.2%}"), unit, 186)
-    if shown:
-        profile_chart(panel, b["loadings"][shown], "Loading per factor unit")
-        if panel["market"] == "Yield curve":
-            st.caption("Similar signs can suggest a level shift. One sign change can suggest slope, "
-                       "and two can suggest curvature.")
-    view = view_input(panel, b)
-    if view:
-        target = "hedge" if view == EXISTING else "maturities"
-        st.button(pca_title(target), key="pc_continue", on_click=state.update, kwargs={"page": target})
-    if not b["changes"] and factors and time_ready(b["levels"]):
-        st.subheader("Factor monitoring")
-        clock = PERIODS[panel["frequency"]]
-        with st.container(horizontal=True):
-            horizon = st.number_input(f"Horizon ({clock})", 1, value=1, key="pc_horizon", persist_state="session")
-            threshold = st.number_input("Inspect if |expected change / SD| ≥", 0., value=None, key="pc_threshold",
-                                        persist_state="session", placeholder="Optional")
-        table = pca.monitor(b, horizon, threshold)
-        reasons = table.pop("Reason")
-        st.dataframe(table, placeholder="—", alt="Current factor scores and individual OU forecasts")
-        for pc, error in reasons[reasons != ""].items():
-            st.caption(f"{pc} · {error}")
-        st.caption(f"Half-life in {clock} · Z measures distance from the historical mean (zero). "
-                   "The OU equilibrium is fitted freely. These forecasts are exploratory, not unit-root tests.")
-    elif b["changes"]:
-        st.caption("Level OU monitoring requires a levels PCA.")
-    factor_details(panel, b)
+    if factors:
+        solo = st.selectbox("Inspect one factor", factors, index=None, key="pc_solo", persist_state="session",
+                            format_func=factor_name, placeholder="Leading factors", width=250)
+        shown = [solo] if solo else factors[:3]
+        right = f"Score ({unit})" if panel["market"] == "Yield curve" and len(shown) == 3 else None
+        values = b["scores"][shown].rename(columns=factor_name)
+        dated_chart(values, f"Score ({unit})", "pc_histories_chart", right=right, height=375 if solo else 320)
+        st.caption(f"{chart_period(values)} · Raw factor scores. Circles mark the last observation.")
+        if b["changes"]:
+            st.caption("Level OU monitoring requires a levels PCA.")
+        elif time_ready(b["levels"]):
+            monitor_factors(panel, b)
+        else:
+            st.caption("OU monitoring requires a frequency and a regular time step. Check sampling on Sources.")
+    view_input(panel, b)
+
+
+def monitor_factors(panel, b):
+    clock, unit = PERIODS[panel["frequency"]], panel["unit"]
+    st.subheader("Factor monitoring")
+    with st.container(horizontal=True):
+        horizon = st.number_input(f"Horizon ({clock})", 1, value=1, key="pc_horizon", persist_state="session")
+        threshold = st.number_input("Inspect if |expected change / SD| ≥", 0., value=None, key="pc_threshold",
+                                    persist_state="session", placeholder="Optional")
+    if state.get("pc_monitor", ())[:2] != (horizon, threshold):
+        state.pc_monitor = (horizon, threshold, pca.monitor(b, horizon, threshold))
+    table = state.pc_monitor[2].rename(index=factor_name)
+    columns = ["Current", "Z", "OU mean", "Half-life", "Change / SD"]
+    if threshold is not None:
+        columns.append("Inspect")
+    primary = table.reindex(columns=columns)
+    labels = [f"Current ({unit})", "Distance (SD)", f"OU mean ({unit})", f"Half-life ({clock})", "Change / SD"]
+    config = {col: st.column_config.NumberColumn(label, format="%.4g") for col, label in zip(columns, labels)}
+    st.dataframe(primary, placeholder="—", column_config=config, alt="Factor scores and exploratory OU estimates")
+    for pc, error in table.Reason[table.Reason != ""].items():
+        st.caption(f"{pc} · {error}")
+    st.caption("Distance uses the historical mean. Change / SD divides the expected change by its conditional SD.")
+    with st.expander("OU forecast details"):
+        detail = table.reindex(columns=["SD", "Expected change", "Conditional SD"])
+        st.caption(f"All values in {unit}. Each equilibrium is fitted freely for monitoring only.")
+        st.dataframe(detail, placeholder="—", alt="Sample SD, expected change and conditional risk by factor")
+
+
+def required_legs(view):
+    if not view or view == EXISTING:
+        return 0
+    return 4 if view == CONDOR else 1 if view == DIRECTIONAL else int(view[2:])
 
 
 def leg_input(panel, view):
-    n = 0 if view == EXISTING else 4 if view == CONDOR else 1 if view == DIRECTIONAL else int(view[2:])
+    n = required_legs(view)
     names = list(panel["levels"])
     selected = st.multiselect("Instruments" + (f" · select {n}" if n else ""), names, max_selections=n or None,
                               key="pc_legs", persist_state="session", on_change=reset_legs)
@@ -907,39 +1094,50 @@ def leg_input(panel, view):
 
 
 def show_residuals(panel, b):
-    view = view_input(panel, b)
+    view = state.get("pc_view")
     if view == EXISTING:
-        st.caption("Enter the signed position on Hedge Ratios & Exposure.")
+        st.info("Choose the instruments and enter signed weights on Hedge Ratios.")
+    elif not view:
+        st.info("Choose a view on Factor Histories to select instruments.")
+    if not view or view == EXISTING:
+        choices = [k for k in range(b["rank"] + 1) if k not in b["tied_splits"]]
+        k = st.selectbox("Retained factors for inspection", choices, index=int(1 in choices), key="pc_retain",
+                         persist_state="session")
     else:
-        if not view:
-            choices = [k for k in range(b["rank"] + 1) if k not in b["tied_splits"]]
-            k = st.selectbox("Retained factors for inspection", choices, index=int(1 in choices), key="pc_retain")
-        elif view == DIRECTIONAL:
-            k = 1
-            st.caption("Compare maturities after PC1. The selected bond retains directional risk.")
-        else:
-            k = 3 if view == CONDOR else int(view[2:]) - 1
-        fitted, residual = pca.reconstruct(b, k)
-        x, unit = b["x"], panel["unit"]
-        if k == 0:
-            st.caption("PC1 view · Deviations from each quote's sample mean.")
-        date = st.selectbox("Display date", list(x.index[::-1]), format_func=lambda d: f"{d:%Y-%m-%d}",
-                            key="pc_display_date")
-        st.caption(f"Observed less projection on {k} factors · Research cutoff {x.index[-1]:%Y-%m-%d}")
-        profile_chart(panel, pd.DataFrame({"Observed": x.loc[date], "Reconstructed": fitted.loc[date]}),
-                      f"{panel['mode']} ({unit})")
-        profile_chart(panel, residual.loc[date].to_frame("Residual"), f"Residual ({unit})", True)
-        if b["changes"]:
-            previous = b["levels"].index[x.index.get_loc(date)]
-            st.caption(f"Residuals measure unusual moves from {previous:%Y-%m-%d} to {date:%Y-%m-%d}.")
-        elif panel["market"] == "Yield curve":
-            st.caption("For comparable fixed-coupon bonds, positive yield residuals suggest relative cheapness "
-                       "and negative ones relative richness, conditional on the retained factors.")
-        name = st.selectbox("Residual history", list(x), key="pc_residual_history")
-        history_chart(residual[name], unit)
-        st.text(diagnostics.summary(residual[name]))
-    if view and leg_input(panel, view):
-        st.button("Hedge Ratios & Exposure", key="pc_hedge", on_click=state.update, kwargs={"page": "hedge"})
+        k = 1 if view == DIRECTIONAL else required_legs(view) - 1
+    if state.get("pc_projection", (None,))[0] != k:
+        state.pc_projection = (k, *pca.reconstruct(b, k))
+    _, fitted, residual = state.pc_projection
+    x, unit = b["x"], panel["unit"]
+    date = st.selectbox("Display date", list(x.index[::-1]), format_func=lambda d: f"{d:%Y-%m-%d}",
+                        key="pc_display_date", persist_state="session", width=220)
+    st.subheader(f"Residuals after {k} factor{'s' if k != 1 else ''}")
+    profile_chart(panel, residual.loc[date].to_frame("Residual"), f"Residual ({unit})", "pc_residuals")
+    interval = f"{date:%Y-%m-%d}"
+    if b["changes"]:
+        previous = b["levels"].index[x.index.get_loc(date)]
+        interval = f"Unusual moves from {previous:%Y-%m-%d} to {date:%Y-%m-%d}"
+    st.caption(f"{panel['frequency'] or 'Frequency unknown'} · {interval} · Observed minus reconstructed "
+               f"· As of {panel['asof']:%Y-%m-%d}")
+    if k == 0:
+        st.caption("With no retained factors, each residual measures deviation from the sample mean.")
+    if view == DIRECTIONAL:
+        st.caption("The selected bond retains directional risk.")
+    if not b["changes"] and panel["market"] == "Yield curve":
+        st.caption("For comparable fixed-coupon bonds, positive residuals suggest relative cheapness "
+                   "and negative ones relative richness, conditional on the retained factors.")
+    with st.expander("Observed and reconstructed quotes", key="pc_curves", on_change="rerun") as curves:
+        if curves.open:
+            values = pd.DataFrame({"Observed": x.loc[date], "Reconstructed": fitted.loc[date]})
+            profile_chart(panel, values, f"{panel['mode']} ({unit})", "pc_curve", bars=False)
+            st.caption(f"{interval} · Retained factors {k}")
+    with st.expander("Individual residual history", key="pc_history", on_change="rerun") as history:
+        if history.open:
+            name = st.selectbox("Residual history", list(x), key="pc_residual_history", persist_state="session")
+            history_chart(residual[name], unit)
+            st.text(diagnostics.summary(residual[name]))
+    if view and view != EXISTING:
+        return leg_input(panel, view)
 
 
 def describe_position(series, panel):
@@ -974,7 +1172,8 @@ def manual_weights(panel, b, legs):
 
 def candidate_weights(panel, b, view, legs):
     if view == EXISTING:
-        return manual_weights(panel, b, legs), None, None
+        weights = manual_weights(panel, b, legs)
+        return state.get("draft") or make_draft(panel, b, view, legs, weights)
     n = len(legs)
     if panel["ordered"] and n in (2, 3):
         anchor = legs[1]
@@ -984,7 +1183,7 @@ def candidate_weights(panel, b, view, legs):
     else:
         anchor = st.selectbox("Anchor", legs, index=None, key="pc_anchor", persist_state="session", on_change=revoke)
         if anchor is None:
-            return None, None, None
+            return None
         sign = None
     with st.container(horizontal=True):
         size = st.number_input(f"{anchor} · {'Anchor scale' if sign else 'Signed coefficient'}", value=1.,
@@ -994,6 +1193,8 @@ def candidate_weights(panel, b, view, legs):
         coefficient = (sign or 1) * size
         restricted = n > 1 and n < len(b["center"]) and st.checkbox(
             "Refit PCA on selected legs", key="pc_restrict", persist_state="session", on_change=revoke)
+    if "draft" in state:
+        return state.draft
     basis = pca.fit(b["levels"][legs], b["changes"]) if restricted else b
     target = view if view.startswith("PC") else None
     w = pca.hedge(basis, legs, anchor, coefficient, target)
@@ -1001,89 +1202,178 @@ def candidate_weights(panel, b, view, legs):
     w = pca.weights(b, w)
     if restricted and target and abs(w @ b["loadings"][target]) <= np.sqrt(np.finfo(float).eps) * abs(w).sum():
         raise ValueError("This restricted hedge has negligible exposure to the intended broad factor.")
-    st.caption(f"{'Restricted' if restricted else 'Broad'} PCA · {anchor} {coefficient:+.7g} · "
-               f"{n-1} leading factors hedged · Reference signs leave trade direction open.")
-    if n in (2, 3) and (w[legs].drop(anchor) * coefficient >= 0).any():
-        st.warning("At least one other coefficient does not have the opposite sign to the anchor.")
     benchmark = pca.benchmark(legs, anchor, coefficient) if n > 1 else None
-    return w, benchmark, local
+    return make_draft(panel, b, view, legs, w, anchor, benchmark, local)
 
 
-def show_position(panel, b, position, weights, benchmark):
-    w = weights[weights.ne(0)]
-    center = b["center"][w.index]
-    formula = " ".join(f"{weight:+.7g} × ({name} − {center[name]:.7g})" for name, weight in w.items())
-    st.text("P = " + formula)
-    st.caption(f"Fixed level weights · {period(position)} · Gross {abs(w).sum():.6g} · "
-               f"Largest |weight| {abs(w).max():.6g} · This is a retrospective projection of quotes.")
+def make_draft(panel, b, view, legs, w, anchor=None, benchmark=None, local=None):
+    if w is None:
+        return None
+    fits = {}
+    risk = pca.exposures(b, w, fits=fits)
+    position = describe_position(pca.project(panel["levels"], b["center"], w), panel)
+    # The covariance fixes the basis up to sign and rotations in tied eigenspaces.
+    key = (panel["identity"], tuple(b["center"]), b["cov"].to_numpy().tobytes(), view,
+           tuple(legs), anchor, local is not None, tuple(w))
+    state.draft = dict(view=view, legs=legs, weights=w, position=position, anchor=anchor, benchmark=benchmark,
+                       local=local, risk=risk, fits=fits, key=key, identity=key, series=position,
+                       pending=False, external=None)
+    return state.draft
+
+
+def basis_label(draft):
+    if draft["view"] == EXISTING:
+        return "Supplied weights"
+    return "Restricted PCA" if draft["local"] is not None else "Broad PCA"
+
+
+def show_position(panel, b, draft):
+    weights, legs, anchor = draft["weights"], draft["legs"], draft["anchor"]
+    w = weights[legs]
+    st.caption(f"{basis_label(draft)} · Gross {abs(w).sum():.6g} · Largest |weight| {abs(w).max():.6g}")
+    if anchor is not None:
+        st.caption(f"Anchor {anchor} {w[anchor]:+.7g} · {len(legs)-1} leading factors hedged. "
+                   "Reference signs leave trade direction open.")
+        if len(legs) in (2, 3) and (w.drop(anchor) * w[anchor] >= 0).any():
+            st.warning("At least one other coefficient does not have the opposite sign to the anchor.")
+    st.dataframe(w.rename(f"Signed weight ({panel['unit']} per quote unit)").to_frame(),
+                 alt="Selected instruments in panel order with signed reference coefficients")
+    formula = " ".join(f"{weight:+.7g} × {name}" for name, weight in w.items())
+    st.text(f"P = {formula} {-(weights @ b['center']):+.7g}")
     with st.expander("Quote coefficients and level origins"):
         table = pd.DataFrame({"Centre": b["center"], "Isolated +1 move": weights})
-        if benchmark is not None:
-            table["Parallel neutral"] = pca.weights(b, benchmark)
-        st.dataframe(table, column_config={key: st.column_config.NumberColumn(format="%.15g") for key in table},
+        if draft["benchmark"] is not None:
+            table["Parallel neutral"] = pca.weights(b, draft["benchmark"])
+        st.dataframe(table, column_config={key: st.column_config.NumberColumn(format="%.17g") for key in table},
                      alt="Fixed centre and effect of each isolated one-unit quote rise")
-    history_chart(position, panel["unit"])
+    history_chart(draft["position"], panel["unit"])
+    st.caption(f"{period(draft['position'])} · {panel['frequency']} · Fixed weights applied retrospectively.")
     if panel["market"] in ("FX", "Commodities", "Volatility surface"):
         st.caption("Quote exposure only. Contract sizes, vega and currency P&L require instrument terms.")
 
 
-def show_exposure(panel, b, position, weights, benchmark, local):
-    risk = pca.exposures(b, weights)
-    st.subheader("Internal position P · Broad factors")
+@cache_result
+def matched_fits(b, position, recent=False):
+    fits = {}
+    table = pca.regressions(b, position, recent, fits=fits)
+    return table, fits
+
+
+def regression_table(table, alt):
+    rates = {c: st.column_config.NumberColumn(format="%.5g") for c in table if table[c].dtype.kind == "f"}
+    for factor, reason in table["Reason"].items():
+        if reason:
+            st.caption(f"{factor_name(factor)} · {reason}")
+    st.dataframe(table.drop(columns="Reason").rename(index=factor_name), column_config=rates,
+                 placeholder="—", alt=alt)
+
+
+def exposure_row(pc, unit, changes, comparisons):
+    y = [fits[pc]["y"] for _, fits in comparisons.values() if pc in fits]
+    if not y:
+        return
+    low, high = min(series.min() for series in y), max(series.max() for series in y)
+    pad = (high - low) * .06
+    grid = st.grid(len(comparisons), min_column_width=315)
+    for symbol, (title, fits) in comparisons.items():
+        with grid.cell():
+            st.markdown(f"**{title} · {factor_name(pc)}**")
+            if pc in fits:
+                ylabel = f"{'Δ' if changes else ''}{symbol} ({unit})"
+                relationship(fits[pc], f"{factor_name(pc)} ({unit})", ylabel, f"pc_exposure_{symbol}_{pc}",
+                             height=195, limits=(low - pad, high + pad))
+            else:
+                st.caption("Insufficient variation or overlap for this comparison.")
+
+
+def show_exposure(panel, b, draft):
+    unit, factors = panel["unit"], b["factors"]
+    risk, local, benchmark = draft["risk"].copy(), draft["local"], draft["benchmark"]
+    title = "Existing portfolio" if draft["view"] == EXISTING else "PCA position"
+    comparisons = {"P": (title, draft["fits"])}
+    if draft["external"]:
+        st.subheader("Internal basket P")
     if benchmark is not None:
         try:
-            conventional = pca.exposures(b, benchmark)
-            risk["Parallel R²"] = conventional["R²"]
+            if "conventional" not in draft:
+                fits = {}
+                draft["conventional"] = pca.exposures(b, benchmark, fits=fits), fits
+            table, fits = draft["conventional"]
+            risk["Conventional R²"] = table["R²"]
+            comparisons["C"] = ("Conventional", fits)
         except ValueError as exc:
-            st.caption(f"Parallel comparison unavailable · {exc}")
-        st.caption("Parallel R² uses the same legs and anchor, splitting the offset equally. "
-                   "This sets the sum of weights to zero. PCA neutrality sets factor exposures to zero.")
+            st.info(f"Conventional comparison unavailable. {exc}")
+    for pc in factors[:3]:
+        exposure_row(pc, unit, b["changes"], comparisons)
+    st.caption(f"{chart_period(b['x'])} · Broad PCA · {panel['mode']} · Circles mark the last matched points.")
+    if benchmark is not None:
+        st.caption("The conventional position uses the same legs and anchor. Its offset is split equally, "
+                   "so a parallel move leaves it unchanged.")
+        if len(benchmark) == 3 and (local is not None or len(draft["weights"]) == 3):
+            st.caption("On three instruments, eliminating two independent factors mechanically leaves only "
+                       "the third local factor if variance remains.")
+    if len(factors) > 3:
+        pc = st.selectbox("Further factor", factors[3:], index=None, key="pc_scatter", format_func=factor_name,
+                          persist_state="session", width=250)
+        if pc:
+            exposure_row(pc, unit, b["changes"], comparisons)
     if local is not None:
         risk["Local exposure"] = local["Exposure"]
         risk["Local R²"] = local["R²"]
-        st.caption("Local columns use the restricted refit. All other columns use the original broad basis.")
-    if benchmark is not None and len(benchmark) == 3 and (local is not None or len(weights) == 3):
-        st.caption("Eliminating two independent factors in three quotes mechanically leaves only local PC3 "
-                   "when variance remains. Use a broader panel to measure other risks.")
-    st.caption(f"{panel['mode']} · {period(b['x'])} · Fixed sensitivities and separate regressions with intercept. "
-               f"1 SD moves in {panel['unit']}. R² measures historical variance explained.")
-    rates = {c: st.column_config.NumberColumn(format="percent") for c in risk if "R²" in c or c == "Share"}
-    st.dataframe(risk.drop(columns="Reason") if not risk.Reason.any() else risk, column_config=rates,
-                 placeholder="—", alt="Exposures and full calibration regressions by factor")
-    st.subheader("Recent exposure · Last six calendar months")
-    recent = pca.regressions(b, position, recent=True)
-    st.dataframe(recent, placeholder="—", alt="Recent regressions on the unchanged broad scores")
-    st.caption("The basis, centre and weights stay fixed. Recent R² values need not sum to one.")
-    if b["factors"]:
-        pc = st.selectbox("Scatter against", b["factors"], key="pc_scatter", persist_state="session")
-        y = position.reindex(b["levels"].index)
-        if b["changes"]:
-            y = y.diff()
-        try:
-            fit = pca.regress(y, b["scores"][pc])
-            relationship(fit, f"{pc} ({panel['unit']})", f"{'ΔP' if b['changes'] else 'P'} ({panel['unit']})")
-        except ValueError as exc:
-            st.info(str(exc))
+        st.caption("Local results use the restricted refit. Dashes mark missing local factors. "
+                   "The remaining columns use broad factors.")
+    st.markdown("**Signed exposures and variance shares**")
+    regression_table(risk.rename(columns={"1 SD": f"1 SD ({unit})"}), "Signed sensitivities and variance fractions")
+    if draft["external"]:
+        st.subheader("Final residual e")
+        st.caption("Regressions on exact matched dates include the effect of the external hedge.")
+        table, _ = matched_fits(b, draft["series"])
+        regression_table(table, "Final residual regressions on broad factors")
 
 
-def block_comparison(panel, b, weights):
-    years = st.radio("Block length (years)", [1, 5], horizontal=True)
-    table, profiles = pca.stability(b, weights, years)
-    st.caption("Original weights on sign-aligned loadings. Alignment is the cosine with the full-window loading. "
-               "Nearby eigenvalues can rotate. Compare adjacent factors' joint SD with the original joint SD.")
-    st.dataframe(table.drop(columns=["Start", "End"]), placeholder="—",
-                 alt="Block dates, loading alignment and fixed-position risk")
-    if profiles and b["factors"]:
-        pc = st.selectbox("Compare loading", b["factors"])
-        shapes = {"Full window": b["loadings"][pc]}
-        shapes.update({k: profile[pc] for k, profile in profiles.items() if pc in profile})
-        profile_chart(panel, pd.DataFrame(shapes), f"{pc} loading")
+def block_comparison(panel, b, draft, pc):
+    years = st.segmented_control("Block length (years)", [1, 5], default=1, required=True,
+                                 key="pc_years", persist_state="session")
+    blocks = draft.setdefault("blocks", {})
+    if years not in blocks:
+        blocks[years] = pca.stability(b, draft["weights"], years)
+    table, profiles = blocks[years]
+    chronological = table.sort_values("Start", kind="stable")
+    for (_, note), rows in chronological.groupby(["Block", "Note"], sort=False):
+        if note:
+            st.caption(f"{rows.iloc[0]['Block']} · {note}")
+    ordered = chronological.drop_duplicates("Block")
+    rows = {}
+    for row in ordered.itertuples():
+        label = f"{row.Start:%b %Y}–{row.End:%b %Y}" + (" *" if row.Partial else "")
+        frame = profiles.get(row.Block)
+        if frame is None or pc not in frame:
+            rows[label] = pd.Series(np.nan, index=b["levels"].columns)
+            st.caption(f"{row.Block} · {factor_name(pc)} unavailable.")
+        else:
+            rows[label] = frame[pc]
+    values = pd.DataFrame(rows).T
+    if values.notna().any().any():
+        figure = diagnostics.profile(values, "Period", f"{factor_name(pc)} sensitivity")
+        figure["color"] = [f"rgb({v},{v},{v})" for v in np.linspace(40, 208, len(values.columns), dtype=int)]
+        pca_chart(figure, f"Sign-aligned {factor_name(pc)} sensitivities by instrument and calendar block",
+                  key="pc_blocks_chart")
+        partial = " · * Partial block" if ordered.Partial.any() else ""
+        st.caption(f"{chart_period(b['x'])}{partial} · Aligned to the original loadings. "
+                   "Nearby eigenvalues can rotate. Compare adjacent factors’ joint risk.")
+        with st.expander("Detailed loadings and joint risk"):
+            st.dataframe(values, placeholder="—", alt="Aligned loading of every instrument by block")
+            st.caption(f"Original basket weights · One-SD moves and joint risk in {panel['unit']}. "
+                       "Alignment measures the cosine with the full-window loading.")
+            st.dataframe(chronological.drop(columns=["Start", "End", "Note"]), hide_index=True,
+                         placeholder="—", alt="Original position exposures and combined risk on each refit")
 
 
 def show_scenario(panel, b, weights):
     st.caption("Conditional quote moves with no assigned probability. Yield changes give neither futures prices "
                "nor contract sizes.")
-    kind = st.radio("Assumption", ["One factor", "Leading factors", "External shock"], horizontal=True)
+    kind = st.radio("Assumption", ["One factor", "Leading factors", "External shock"], horizontal=True,
+                    key="pc_assumption", persist_state="session")
     unit = panel["unit"]
     hedge = None
     if kind == "External shock":
@@ -1093,32 +1383,38 @@ def show_scenario(panel, b, weights):
             return
         index = selected[0]
         start = regression_start(b["scores"], "explore_shock_start")
-        shock = st.number_input(f"Change in {index.name} ({index.attrs['unit']})", value=None)
+        shock = st.number_input(f"Change in {index.name} ({index.attrs['unit']})", value=None,
+                                key=f"explore_shock_{index.name}_{index.attrs['unit']}", persist_state="session")
         if shock is None:
             return
-        moves, slopes = pca.external_shock(b, index, shock, start)
+        moves, slopes = scenario_shock(b, index, shock, start)
         st.caption("Each identifiable factor change is its fitted slope times the shock. Both endpoints must match.")
         st.dataframe(slopes.rename("Change slope"), alt="Matched change sensitivities")
     else:
         single = kind == "One factor"
         if single:
-            factors = [st.selectbox("Moving factor", b["factors"])]
+            factors = [st.selectbox("Moving factor", b["factors"], format_func=factor_name,
+                                    key="pc_moving", persist_state="session")]
         else:
-            k = st.number_input("Leading factor count", 1, int(b["rank"]), value=1)
+            k = st.number_input("Leading factor count", 1, int(b["rank"]), value=1,
+                                key="pc_count", persist_state="session")
             factors = list(b["scores"])[:k]
         instruments = list(b["levels"])
-        known = st.multiselect("Known quote moves", instruments, max_selections=len(factors))
+        known = st.multiselect("Known quote moves", instruments, max_selections=len(factors),
+                               key=f"pc_known_{len(factors)}", persist_state="session")
         if len(known) != len(factors):
             st.caption(f"Supply exactly {len(factors)} known moves.")
             return
-        changes = {name: st.number_input(f"Move in {name} ({unit})", value=None) for name in known}
+        changes = {name: st.number_input(f"Move in {name} ({unit})", value=None,
+                                         key=f"pc_move_{name}", persist_state="session") for name in known}
         if None in changes.values():
             return
-        moves = pca.scenario(b, changes, factors)
+        moves = scenario_moves(b, changes, factors)
         if not single and len(known) < len(instruments):
-            other = st.selectbox("Hedge another quote", [i for i in instruments if i not in known], index=None)
+            other = st.selectbox("Hedge another quote", [i for i in instruments if i not in known], index=None,
+                                 key="pc_other", persist_state="session")
             if other:
-                hedge = pca.hedge(b, known + [other], other)
+                hedge = scenario_hedge(b, known + [other], other)
     st.text(f"Implied change in P · {weights @ moves:+.7g} {unit}")
     table = moves.to_frame(f"Move ({unit})")
     if hedge is not None:
@@ -1126,128 +1422,134 @@ def show_scenario(panel, b, weights):
     st.dataframe(table, alt="Factor-implied moves across the panel")
 
 
-def hedge_details(panel, b, weights):
-    options = ["Changing sensitivities"]
-    if len(b["factors"]) >= 2:
-        options.append("Rolling factor correlations")
-    if b["factors"]:
-        options.append("Scenarios")
-    detail = st.selectbox("Additional checks", options, index=None, key="pc_checks", persist_state="session")
-    try:
-        if detail == "Rolling factor correlations":
-            x, y = pair_inputs(b["factors"], "pc_rolling")
-            rolling_chart(b["scores"][y], b["scores"][x], "pc_roll_window")
-        elif detail == "Changing sensitivities":
-            block_comparison(panel, b, weights)
-        elif detail == "Scenarios":
-            show_scenario(panel, b, weights)
-    except ValueError as exc:
-        st.info(str(exc))
+def stability_row(b, series, symbol, unit, pc, table, fits):
+    recent, recent_fits = matched_fits(b, series, recent=True)
+    label = "Change" if b["changes"] else "Level"
+    grid = st.grid(2, min_column_width=315)
+    for name, title, data_table, regressions in (("full", "Full PCA window", table, fits),
+                                                 ("recent", "Last six calendar months", recent, recent_fits)):
+        with grid.cell():
+            st.markdown(f"**{title} · {factor_name(pc)}**")
+            if pc in regressions:
+                relationship(regressions[pc], f"{factor_name(pc)} ({unit})", f"{label} of {symbol} ({unit})",
+                             f"pc_stability_{symbol}_{name}", height=245, stability=True)
+            else:
+                st.info(data_table.at[pc, "Reason"])
+    with st.expander(f"Recent regressions · {symbol}"):
+        regression_table(recent, f"Recent regressions of {symbol} on fixed broad factors")
 
 
-def hedge_external(panel, b, position):
+def hedge_details(panel, b, draft):
+    factors, unit = b["factors"], panel["unit"]
+    if not factors:
+        st.info("Individual factor comparisons require an identifiable factor.")
+        return
+    pc = st.selectbox("Compare exposure to", factors, format_func=factor_name,
+                      key="pc_stability_factor", persist_state="session", width=280)
+    if draft["external"]:
+        st.subheader("Internal basket P")
+    stability_row(b, draft["position"], "P", unit, pc, draft["risk"], draft["fits"])
+    if draft["external"]:
+        st.subheader("Final residual e")
+        table, fits = matched_fits(b, draft["series"])
+        stability_row(b, draft["series"], "e", unit, pc, table, fits)
+    st.caption("Fixed basis, centre and weights. Circles mark the latest pairs. Recent R² values need not sum to one.")
+    with st.expander("Changing sensitivities", key="pc_blocks", on_change="rerun") as blocks:
+        if blocks.open:
+            block_comparison(panel, b, draft, pc)
+    if len(factors) >= 2:
+        with st.expander("Rolling factor correlations", key="pc_roll", on_change="rerun") as rolling:
+            if rolling.open:
+                x, y = pair_inputs(factors, "pc_rolling")
+                rolling_chart(b["scores"][y].rename(factor_name(y)), b["scores"][x].rename(factor_name(x)),
+                              "pc_roll_window")
+    with st.expander("Scenarios", key="pc_scenarios", on_change="rerun") as scenarios:
+        if scenarios.open:
+            if draft["external"]:
+                st.caption("Scenarios apply to the internal basket P only. The external hedge is excluded.")
+            try:
+                show_scenario(panel, b, draft["weights"])
+            except ValueError as exc:
+                st.info(str(exc))
+
+
+def hedge_external(panel, draft):
     selected = external_series(panel, "pc_external")
     if not selected:
         raise ValueError("Choose an external series with a quote at the position cutoff.")
     index, later, identity = selected
-    start = regression_start(position, "pc_external_start", on_change=revoke)
-    result = pca.external_hedge(position, index, start)
-    a, beta = result["intercept"], result["slope"]
-    residual = result["series"]
-    st.caption(f"P on {index.name} · {period(result['x'])} · R² {result['r2']:.3%} · "
-               f"Slope in {panel['unit']} per {index.attrs['unit']} · Fixed across all common dates.")
-    formula = f"e = P − ({a:.8g} {beta:+.8g} × {index.name})"
-    st.text(formula)
-    history_chart(residual, panel["unit"])
-    st.caption("Residual e · Matched regressions on broad factors. External hedging can restore exposure.")
-    st.dataframe(pca.regressions(b, residual), placeholder="—", alt="External residual exposures")
-    external = dict(identity=(identity, start, a, beta), digests=index.attrs["digests"], later=later,
-                    intercept=a, slope=beta, formula=formula)
-    return residual, external
-
-
-def confirm_position(panel, b, position, w, view, legs, restricted):
-    external = None
-    use_hedge = st.checkbox("Hedge against external series", key="pc_external_on", persist_state="session",
-                            on_change=revoke)
-    if use_hedge:
-        try:
-            residual, external = hedge_external(panel, b, position)
-        except ValueError as exc:
-            if "confirmed" in state:
-                revoke()
-                st.rerun()
-            st.info(str(exc))
-            return
-        if not st.checkbox("Use this residual", key="pc_residual", persist_state="session", on_change=revoke):
-            st.caption("Select the residual to confirm it, or turn off the external hedge to use P.")
-            return
-        position = residual
-    # Covariance fixes the basis up to sign and rotations in tied eigenspaces.
-    identity = (panel["identity"], tuple(b["center"]), b["cov"].to_numpy().tobytes(), view, tuple(legs),
-                restricted, state.get("pc_anchor"), tuple(w), external and external["identity"])
-    confirmed = state.get("confirmed")
-    if confirmed and confirmed["identity"] != identity:
-        revoke()
-        st.rerun()
-    if confirmed:
-        confirmed["external"] = external  # Later rows may have changed without changing the construction.
-    if st.button("Use this spread", key="pc_confirm", type="primary"):
-        if not confirmed:
-            label = " · ".join(f"{name} {w[name]:+.5g}" for name in legs)
-            summary = (f"{view} · {'Restricted' if restricted else 'Broad'} {panel['mode'].lower()} PCA · "
-                       f"{period(b['levels'])} · {panel['unit']} · {label}")
-            if external:
-                summary += " · " + external["formula"]
-            state.confirmed = dict(series=describe_position(position, panel), identity=identity, summary=summary,
-                                   external=external, weights=w.copy())
-        state.page = "spread"
-        st.rerun()
-    if panel["market"] == "Yield curve" and not use_hedge:
-        bond_section(describe_position(position, panel), w, b["loadings"], panel["currency"],
-                     confirmed=bool(confirmed))
+    start = regression_start(draft["position"], "pc_external_start")
+    key = identity, start
+    hedge = draft.get("hedge")
+    if not hedge or hedge["key"] != key:
+        if hedge:
+            clear_confirmation()
+            state.pop("pc_residual", None)
+        result = pca.external_hedge(draft["position"], index, start)
+        a, beta = result["intercept"], result["slope"]
+        formula = f"e = P − ({a:.8g} {beta:+.8g} × {index.name})"
+        hedge = draft["hedge"] = dict(key=key, identity=(identity, start, a, beta),
+            intercept=a, slope=beta, formula=formula, r2=result["r2"], period=period(result["x"]),
+            series=describe_position(result["series"], panel))
+    hedge.update(digests=index.attrs["digests"], later=later)
+    st.text(hedge["formula"])
+    st.caption(f"P on {index.name} · {hedge['period']} · R² {hedge['r2']:.3%} · "
+               f"Slope in {panel['unit']} per {index.attrs['unit']}. Coefficients fixed across all common dates.")
+    history_chart(hedge["series"], panel["unit"])
+    if st.checkbox("Use this residual", key="pc_residual", persist_state="session", on_change=clear_confirmation):
+        draft.update(series=hedge["series"], identity=(draft["key"], hedge["identity"]),
+                     external=hedge, pending=False)
+    else:
+        st.info("Select the residual to continue, or turn off the external hedge to use the basket.")
 
 
 def show_hedge(panel, b):
-    view = view_input(panel, b)
-    if not view:
-        return
+    view = state.pc_view
     if panel["market"] == "Swap forwards":
         st.caption("For a spanning swap supply valuation weights under Existing portfolio.")
-    legs = leg_input(panel, view)
-    if not legs:
+    if view == EXISTING:
+        legs = leg_input(panel, view)
+        if not legs:
+            return
+    else:
+        legs = [name for name in panel["levels"] if name in state.pc_legs]
+    draft = candidate_weights(panel, b, view, legs)
+    if draft is None:
         return
-    w, benchmark, local = candidate_weights(panel, b, view, legs)
-    if w is None:
+    show_position(panel, b, draft)
+    if st.checkbox("Hedge against external series", key="pc_external_on", persist_state="session", on_change=revoke):
+        draft.update(series=None, external=None, pending=True)
+        try:
+            hedge_external(panel, draft)
+        except ValueError as exc:
+            if draft.pop("hedge", None):
+                clear_confirmation()
+                state.pop("pc_residual", None)
+            st.warning(str(exc))
+
+
+def confirm_position(panel, draft):
+    if draft.get("pending"):
         return
-    position = pca.project(panel["levels"], b["center"], w)
-    show_position(panel, b, position, w, benchmark)
-    show_exposure(panel, b, position, w, benchmark, local)
-    hedge_details(panel, b, w)
-    confirm_position(panel, b, position, w, view, legs, local is not None)
+    st.subheader("Proposed spread" if "confirmed" not in state else "Confirmed spread")
+    weights = draft["weights"]
+    legs = " · ".join(f"{name} {weights[name]:+.8g}" for name in draft["legs"])
+    st.text(f"{basis_label(draft)} · {legs}")
+    if draft["external"]:
+        st.text(draft["external"]["formula"])
+    st.caption(f"{draft['series'].name} · {panel['unit']} · {panel['frequency']} · {period(draft['series'])}")
+    if "confirmed" in state:
+        forward("spread", "View spread")
+    elif st.button("Use this spread", key="pc_confirm", type="primary"):
+        state.confirmed = {key: draft[key] for key in ("identity", "series", "external", "weights")}
+        state.page = "spread"
+        st.rerun()
 
 
-def show_individual(series):
-    if len(series) == 1:
-        show_history(series[0])
-        return
-    tabs = st.tabs(["X", "Y"], key="leg", default=state.get("selected_leg", "X"), on_change="rerun")
-    state.selected_leg = state.leg
-    for tab, values in zip(tabs, series):
-        if tab.open:
-            with tab:
-                show_history(values)
-
-
-def show_correlation(series, x, y):
-    x, y = x.loc[series.index], y.loc[series.index]
-    r = x.corr(y) if x.nunique() > 1 and y.nunique() > 1 else None
-    correlation = "—" if pd.isna(r) else f"{r:.4f}"
-    st.text(f"Pearson correlation of X and Y levels on common dates · {correlation}")
-    if series.attrs["unit"] == "bp":
-        x, y = x * data.FACTORS[x.attrs["unit"]], y * data.FACTORS[y.attrs["unit"]]
-    st.echarts_chart(diagnostics.aligned_legs(x, y, series.attrs["unit"]), height=300, theme=None,
-                     alt="Both legs on the selected common dates in spread units")
+def show_individual(panel):
+    levels = panel["levels"]
+    name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
+    show_history(describe_position(levels[name].copy(), panel))
 
 
 MEAN_LABELS = {"linear": "Linear mean", "cubic": "Cubic with linear tails", "threshold": "Threshold",
@@ -1399,13 +1701,10 @@ def show_selection(series, result):
 
 
 def require_fit():
-    if "selection" not in state:
-        st.info(FIT_REQUIRED)
-        st.stop()
     result = state.selection
     winner = result["winner"]
     if result["warning"]:
-        st.warning("Page 05 · " + result["warning"])
+        st.warning("Specification & Estimation · " + result["warning"])
     benchmark = winner is None
     discrete = winner is not None and not models.is_ou(winner)
     if discrete:
@@ -1487,13 +1786,13 @@ def trade_inputs(series):
     return carry, cost
 
 
-def show_diagnostics(series, paired):
+def show_diagnostics(series):
     empirical = page == "diagnostics"
     if empirical:
         st.number_input("Number of buckets", 1, 1000, 10, key="buckets", width=200, persist_state="session")
     fit, annual = (None, None) if empirical else show_estimate(series)
     try:
-        table = diagnostics.buckets(series, state.get("buckets", 10))
+        table = bucket_estimates(series, state.get("buckets", 10))
     except ValueError as exc:
         st.warning(str(exc))
         return
@@ -1508,7 +1807,7 @@ def show_diagnostics(series, paired):
             values.columns = ["Lower bound", "Upper bound", "Midpoint", "Observations", "Mean change", "Std. dev."]
             st.dataframe(values, hide_index=True, placeholder="—",
                          alt="Subsequent changes by starting interval, including empty buckets")
-    for figure, caption in diagnostics.estimates(series, table, paired, fit=fit, steps=steps, annual=annual):
+    for figure, caption in diagnostics.estimates(series, table, fit=fit, steps=steps, annual=annual):
         plots.echarts_chart(figure, height=335, theme=None, alt=figure["yAxis"]["name"] + " by starting level")
         plots.caption(caption)
     if not empirical and "selection" in state:
@@ -1539,7 +1838,7 @@ def carry_horizon(series, paths, maturity):
         grid = "bridge" not in paths or state.get("passage_grid", False)
         stats, mean, slow = pca.carry_horizons(paths, grid)
         method = "Observation dates" if grid else "Approximate continuous monitoring"
-        st.caption(f"08 · {method} · Reference {paths['reference']:.7g} bp · H = {state.passage_steps} {unit} · "
+        st.caption(f"{method} · Reference {paths['reference']:.7g} bp · H = {state.passage_steps} {unit} · "
                    f"{len(stats['times']):,} paths · Seed {state.passage_seed}")
         if mean is None:
             st.caption(f"Restricted mean {stats['mean']:.5g} {unit} · {1-stats['fraction']:.2%} censored at H.")
@@ -1550,7 +1849,7 @@ def carry_horizon(series, paths, maturity):
         else:
             st.caption("90th percentile · Beyond H")
     else:
-        st.caption("For simulated horizons, confirm this spread and run 08 through the quote date.")
+        st.caption("For simulated horizons, confirm this spread and run First Passage Times through the quote date.")
     settings: dict = dict(on_change=drop_keys, args=("bond_cash",), persist_state="session")
     names = {f"{label} · {n:.5g} {unit}": n for label, n in choices.items()}
     choice = st.selectbox("Carry horizon", [*names, "Manual"], key="bond_horizon", **settings) if names else "Manual"
@@ -1604,81 +1903,76 @@ def show_bond_carry(series, positions, side, scale, confirmed):
         change = 0.
     elif "params" in fit and fit["mean"] != "linear" and steps > 1:
         if "forecast" not in state or steps > len(state.forecast["path"][0]):
-            st.caption("Nonlinear convergence requires a simulated forecast covering this horizon on 07.")
+            st.caption("Simulate forecasts through this horizon on Conditional Distributions for nonlinear convergence.")
             return
         change = state.forecast["path"][0][steps-1] - sample.iloc[-1]
     else:
         change = models.forecast_moments(sample, fit, steps)[0][-1] - sample.iloc[-1]
     cost = state.get("cost")
-    costs = f"Round-trip cost {2*cost*scale:,.2f}" if cost is not None else "Enter a one-way cost on 07"
+    costs = f"Round-trip cost {2*cost*scale:,.2f}" if cost is not None else "Enter a one-way cost on Conditional Distributions"
     st.caption(f"Ideal spread at this horizon · {currency} · Expected gross convergence "
                f"{side*scale*change:+,.2f} · {costs}. "
-               "Carry is separate from the annual input on 07 and 09.")
+               "Keep horizon carry separate from the annual carry assumption.")
 
 
 def bond_section(series, weights, vectors, currency, *, confirmed=False):
-    with st.expander("Bond Selection & Carry", state.get("bond_open", False),
-                     key="open_bonds", on_change="rerun") as panel:
-        state.bond_open = panel.open
-        if not panel.open:
+    side = direction_input()
+    if not currency:
+        st.info("Supply one valuation currency on Sources.")
+        return
+    weights = weights[weights.ne(0)]
+    legs, start = weights.index, series.index[-1]
+    st.caption(f"Select one {currency} issue per curve point as of {start:%Y-%m-%d}. Use YYYY-MM-DD. "
+               "Spread = observed yield less fitted issue yield in bp, independent of PCA residuals. "
+               "For fixed coupons, positive means relatively cheap and negative means rich.")
+    blank = pd.DataFrame(dict(Curve=legs, ID="", Quote="", Currency="", Maturity="", Spread=np.nan, Use=False))
+    reset: dict = dict(on_change=drop_keys, args=("bond_cash",))
+    quotes = bond_grid("bond_issues", (tuple(legs), start, currency), blank, num_rows="dynamic",
+                       column_config={"Curve": st.column_config.SelectboxColumn(options=list(legs)),
+                                      "Spread": st.column_config.NumberColumn("Issue spread (bp)")},
+                       alt="Dated bond candidates with observed minus fitted yield", **reset)
+    if quotes.empty or quotes.equals(blank):
+        return
+    try:
+        issues = pca.bond_issues(quotes, legs, start, currency)
+        st.caption(f"BPV = {currency} loss per 1 bp yield rise per stated Face at entry. Lot is optional. "
+                   "The mapped constant-maturity loadings approximate actual issue sensitivities.")
+        blank = issues[["ID"]].assign(Face=np.nan, BPV=np.nan, Lot=np.nan)
+        terms = bond_grid("bond_terms", tuple(issues.itertuples(name=None)), blank, disabled=["ID"],
+                          alt="BPV face units, BPV and optional lot increments", **reset)
+        if not terms["ID"].equals(issues["ID"]):
+            raise ValueError("Match each BPV to its selected issue.")
+        bases = {"Money per synthetic bp": None, **{f"Absolute face of {row.ID}": leg
+                                                    for leg, row in issues.iterrows()}}
+        with st.container(horizontal=True):
+            basis = st.selectbox("Sizing basis", list(bases), key="bond_scale_basis",
+                                 persist_state="session", **reset)
+            amount = st.number_input(f"{basis} ({currency})", value=None, format="%.8g",
+                                     key=f"bond_scale_{basis}", persist_state="session", **reset)
+        if side is None or amount is None:
+            st.caption("Choose a spread direction and positive size for signed amounts.")
             return
-        side = direction_input()
-        if not currency:
-            st.info("Supply one valuation currency on Sources.")
-            return
-        weights = weights[weights.ne(0)]
-        legs, start = weights.index, series.index[-1]
-        st.caption(f"Select one {currency} issue per curve point as of {start:%Y-%m-%d}. Use YYYY-MM-DD. "
-                   "Spread = observed yield less fitted issue yield in bp, independent of PCA residuals. "
-                   "For fixed coupons, positive means relatively cheap and negative means rich.")
-        blank = pd.DataFrame(dict(Curve=legs, ID="", Quote="", Currency="", Maturity="", Spread=np.nan, Use=False))
-        reset: dict = dict(on_change=drop_keys, args=("bond_cash",))
-        quotes = bond_grid("bond_issues", (tuple(legs), start, currency), blank, num_rows="dynamic",
-                           column_config={"Curve": st.column_config.SelectboxColumn(options=list(legs)),
-                                          "Spread": st.column_config.NumberColumn("Issue spread (bp)")},
-                           alt="Dated bond candidates with observed minus fitted yield", **reset)
-        if quotes.empty or quotes.equals(blank):
-            return
-        try:
-            issues = pca.bond_issues(quotes, legs, start, currency)
-            st.caption(f"BPV = {currency} loss per 1 bp yield rise per stated Face at entry. Lot is optional. "
-                       "The mapped constant-maturity loadings approximate actual issue sensitivities.")
-            blank = issues[["ID"]].assign(Face=np.nan, BPV=np.nan, Lot=np.nan)
-            terms = bond_grid("bond_terms", tuple(issues.itertuples(name=None)), blank, disabled=["ID"],
-                              alt="BPV face units, BPV and optional lot increments", **reset)
-            if not terms["ID"].equals(issues["ID"]):
-                raise ValueError("Match each BPV to its selected issue.")
-            bases = {"Money per synthetic bp": None, **{f"Absolute face of {row.ID}": leg
-                                                        for leg, row in issues.iterrows()}}
-            with st.container(horizontal=True):
-                basis = st.selectbox("Sizing basis", list(bases), key="bond_scale_basis",
-                                     persist_state="session", **reset)
-                amount = st.number_input(f"{basis} ({currency})", value=None, format="%.8g",
-                                         key=f"bond_scale_{basis}", persist_state="session", **reset)
-            if side is None or amount is None:
-                st.caption("Choose a spread direction and positive size for signed amounts.")
-                return
-            anchor = bases[basis]
-            terms = issues.join(terms[["Face", "BPV", "Lot"]])
-            scale, bonds = pca.bond_size(weights, terms, side, amount, anchor)
-            leg = anchor if anchor is not None else legs[0]
-            ratio = bonds["Ideal"] / abs(bonds.loc[leg, "Ideal"])
-            st.caption(f"B = {scale:,.8g} {currency} per synthetic bp · Positive face means buy. "
-                       f"Ratios use the absolute ideal face of {issues.loc[leg, 'ID']}.")
-            st.dataframe(bonds[["ID", "Ideal", "Traded", "Exposure"]].assign(Ratio=ratio),
-                         column_config={"Exposure": "Yield weight"},
-                         alt="Signed theoretical and traded face amounts, yield exposures and theoretical ratios")
-            if bonds["Lot"].notna().any():
-                loadings = vectors.loc[legs].T
-                ideal, actual = loadings @ (side * weights), loadings @ bonds["Exposure"]
-                st.dataframe(pd.DataFrame(dict(Ideal=ideal, Traded=actual, Difference=actual-ideal)),
-                             alt="Factor exposures before and after rounding to the nearest lot")
-                if (np.sign(bonds["Ideal"]) != np.sign(bonds["Traded"])).any():
-                    st.warning("Rounding removed a leg or changed its sign.")
-                st.caption("Rounding can leave residual factor risk. Forecasts describe the ideal spread.")
-            show_bond_carry(series, bonds, side, scale, confirmed)
-        except (ValueError, OverflowError) as exc:
-            st.info(str(exc))
+        anchor = bases[basis]
+        terms = issues.join(terms[["Face", "BPV", "Lot"]])
+        scale, bonds = pca.bond_size(weights, terms, side, amount, anchor)
+        leg = anchor if anchor is not None else legs[0]
+        ratio = bonds["Ideal"] / abs(bonds.loc[leg, "Ideal"])
+        st.caption(f"B = {scale:,.8g} {currency} per synthetic bp · Positive face means buy. "
+                   f"Ratios use the absolute ideal face of {issues.loc[leg, 'ID']}.")
+        st.dataframe(bonds[["ID", "Ideal", "Traded", "Exposure"]].assign(Ratio=ratio),
+                     column_config={"Exposure": "Yield weight"},
+                     alt="Signed theoretical and traded face amounts, yield exposures and theoretical ratios")
+        if bonds["Lot"].notna().any():
+            loadings = vectors.loc[legs].T
+            ideal, actual = loadings @ (side * weights), loadings @ bonds["Exposure"]
+            st.dataframe(pd.DataFrame(dict(Ideal=ideal, Traded=actual, Difference=actual-ideal)),
+                         alt="Factor exposures before and after rounding to the nearest lot")
+            if (np.sign(bonds["Ideal"]) != np.sign(bonds["Traded"])).any():
+                st.warning("Rounding removed a leg or changed its sign.")
+            st.caption("Rounding can leave residual factor risk. Forecasts describe the ideal spread.")
+        show_bond_carry(series, bonds, side, scale, confirmed)
+    except (ValueError, OverflowError) as exc:
+        st.info(str(exc))
 
 
 def show_precision(series):
@@ -1762,7 +2056,7 @@ def forecast_path(series, fit):
         sd = np.sqrt(variance)
     level = np.r_[series.iloc[-1], mean]
     width = np.r_[0., 2 * sd]
-    frame = pd.DataFrame({"Mean": level, "−2 SD": level - width, "+2 SD": level + width})
+    frame = pd.DataFrame({"Mean": level, "−2 SD": level-width, "+2 SD": level + width})
     panel = state.panel
     st.subheader("Conditional path")
     if series.index[-1] == panel["levels"].index[-1] and not panel["later"].empty:
@@ -1771,15 +2065,15 @@ def forecast_path(series, fit):
         except ValueError as exc:
             st.caption(f"Observed path unavailable · {exc}")
             observed = pd.Series(dtype=float)
-        if not observed.empty and st.checkbox("Overlay later observations", key="pc_overlay"):
+        if not observed.empty and st.checkbox("Overlay later observations", key="pc_overlay", persist_state="session"):
             frame["Observed"] = observed
             frame.loc[0, "Observed"] = level[0]
             st.caption("Entry weights and model frozen. Gaps mark periods without matched quotes. "
                        "Daily steps use weekdays unless weekend observations are present.")
-    figure = diagnostics.conditional_path(frame, observation_unit(series), series.attrs["unit"])
-    pca_chart(figure, "Conditional mean and two standard deviation bands from the selected sample end", 335)
-    st.caption("Bands show conditional dispersion at each horizon. A move to equilibrium, the expected "
-               "change by a date and a strategy with exits are different quantities.")
+    figure = diagnostics.conditional_path(series, frame, observation_unit(series))
+    st.echarts_chart(figure, height=355, theme=None, key="conditional_path",
+                     alt="Observed history, entry, conditional mean and two standard deviation bands")
+    st.caption(f"{period(series)} · {frequency} · Entry is step zero. Bands show conditional dispersion.")
 
 
 def show_distributions(series):
@@ -1857,18 +2151,17 @@ def show_distributions(series):
             try:
                 state.ou_draws = models.terminal_draws(values, count, seed)
             except ValueError as exc:
-                details.warning(str(exc))
+                output.warning(str(exc))
         samples = state.get("ou_draws")
 
     ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], side, carry, cost) if side else {}
     with output:
-        if is_pca:
-            forecast_path(series, fit)
+        forecast_path(series, fit)
         st.subheader("Unconditional and conditional densities")
         if curves:
             try:
                 figure = diagnostics.densities(curves, x, unit)
-                st.echarts_chart(figure, height=405, theme=None,
+                st.echarts_chart(figure, height=405, theme=None, key="densities",
                                  alt="Conditional densities by horizon, current level and available stationary law")
             except ValueError as exc:
                 st.warning(str(exc))
@@ -2085,7 +2378,7 @@ def show_passage(series):
         target = barrier_input(series, "Level 1 (optional)", "passage_target")
         stop = barrier_input(series, "Level 2 (optional)", "passage_stop")
     st.caption(f"Halfway to the reference · {x + .5 * (reference - x):.7g} {unit}. "
-               "Page 09 keeps the order of the two inputs.")
+               "Execution Strategies keeps the order of the two inputs.")
     run = st.button("Run Monte Carlo", key="run_passage", type="primary")
     profit = side and target is not None and side * (target - x) > 0
     loss = side and stop is not None and side * (stop - x) < 0
@@ -2137,12 +2430,12 @@ def show_passage(series):
             kind = "Probability mass" if grid else "Density"
             view = st.segmented_control("First passage distribution", [kind, "Cumulative probability"],
                                         default=kind, required=True, key="passage_view", persist_state="session")
-            selected = st.selectbox("Show barrier", ["All levels", *names], key="passage_level",
+            selected = st.selectbox("Show barrier", [*names, "All levels"], key="passage_level",
                                     format_func=lambda b: names.get(b, b), persist_state="session")
         curves = {names[b]: stats for b, stats in results.items() if selected in ("All levels", b)}
         figure = diagnostics.passage_chart(curves, horizon, clock, view == "Cumulative probability")
         if figure is not None:
-            st.echarts_chart(figure, height=365, theme=None,
+            st.echarts_chart(figure, height=365, theme=None, key="passage_plot",
                              alt=f"{view} of first passage times in {clock} for the selected levels")
         if x in results:
             st.caption(f"{names[x]} is reached at entry. All its probability mass is at time zero.")
@@ -2181,9 +2474,6 @@ def show_passage(series):
             st.info("Exit order requires levels on opposite sides of the current level.")
     with details:
         passage_details(series, paths, results, names, horizon, count, order, side, method)
-    if (is_pca and state.panel["market"] == "Yield curve" and not state.confirmed["external"]
-            and series.index[-1] == state.panel["levels"].index[-1]):
-        st.button("Bond Selection & Carry", on_click=state.update, kwargs={"page": "hedge", "open_bonds": True})
 
 
 def time_ready(values):
@@ -2200,121 +2490,122 @@ def files_changed(digests):
 
 
 def load_pca():
-    if on_sources:
-        panel = pca_sources()
-        if panel is None or panel["identity"] != state.get("panel", {}).get("identity"):
-            reset_panel()
-            if panel is not None:
-                try:
-                    state.basis = pca.fit(panel["window"], panel["mode"] == "Changes")
-                except ValueError as exc:
-                    st.warning(str(exc))
-                    return None
-        if panel is not None:
-            state.panel = panel
-            st.button("Inspect factors", on_click=state.update, kwargs={"page": "factors"})
-    elif "panel" in state and files_changed(state.panel["digests"]):
+    panel = pca_sources()
+    old = state.get("panel")
+    if panel is None or old is None or panel["identity"] != old["identity"]:
+        reset_panel()
+        if panel is None:
+            return
+        state.basis = pca.fit(panel["window"], panel["mode"] == "Changes")
+    elif panel["equal_time"] != old["equal_time"]:
+        clear_results()
+        state.pop("pc_monitor", None)
+    state.panel = panel
+
+
+def refresh_inputs():
+    # Changed files must be read by the page which owns the parsing choices.
+    if page == "sources":
+        return
+    if "panel" in state and files_changed(state.panel["digests"]):
         state.page = "sources"
         st.rerun()
-    if "confirmed" in state:
-        confirmed = state.confirmed
-        external = confirmed["external"]
-        if external and page != "hedge" and files_changed(external["digests"]):
-            state.page = "hedge"
-            st.rerun()
-        inputs.append(("PCA", confirmed["identity"]))
-        if page == "spread" or page in RESEARCH:
-            st.caption(confirmed["summary"])
-        return confirmed["series"]
-    return None
+    hedge = state.get("draft", {}).get("hedge")
+    if hedge and page != "hedge" and files_changed(hedge["digests"]):
+        state.page = "hedge"
+        st.rerun()
 
 
-def construction_notes(sample):
-    if sample is not None and sample.index[-1] < state.panel["levels"].index[-1]:
-        st.warning("Retrospective analysis using later weights. For an earlier decision, change As of "
-                   "on Sources and confirm the recalculated position.")
-    if page == "spread":
-        st.caption("Choosing dates and estimating weights on these data affects test inference. "
-                   "Eligibility establishes neither cointegration nor future profitability.")
-        if state.confirmed["external"]:
-            st.caption("Ordinary ADF reference distributions on estimated residuals do not give a formal "
-                       "Engle–Granger test.")
-    elif page == "precision":
-        st.caption("Conditional on the fixed position and selected sample. PCA and leg selection uncertainty "
-                   "are excluded.")
+def show_research(sample):
+    analysis_dates(sample)
+    if observation_unit(sample) == "observations":
+        st.caption("Weekend observations present · Annualization assumes 252 observations per year.")
+    if page in FIT_PAGES:
+        require_fit()
+    if page == "precision":
+        st.caption("Precision holds the position fixed. It excludes PCA and leg selection uncertainty.")
+    views = {"diagnostics": show_diagnostics, "estimation": show_diagnostics, "precision": show_precision,
+             "distributions": show_distributions, "passage": show_passage, "execution": show_execution}
+    views[page](sample)
 
 
-def show_panel(panel):
-    if not panel:
-        st.info("Select a common panel on Sources.")
+def render_page(sample):
+    if page == "sources":
+        load_pca()
         return
-    levels = panel["levels"]
+    panel = state.panel
     if page == "individual":
-        name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
-        show_history(describe_position(levels[name].copy(), panel))
-    elif page == "spread":
-        st.info("Choose a position on Hedge Ratios & Exposure and confirm it with Use this spread.")
-    else:
-        basis = state.basis
-        st.caption(f"{panel['market']} · {panel['mode']} · {panel['unit']} · {panel['frequency'] or 'Frequency unknown'} "
-                   f"· PCA window {period(panel['window'])}")
-        if basis["changes"]:
-            st.caption(f"{len(basis['x']):,} changes between successive observations, dated by the second quote.")
-        if basis["tied"]:
-            st.warning("Tied factors · " + ", ".join(basis["tied"]) + ". Only their joint space is identified.")
+        show_individual(panel)
+    elif page in RESEARCH:
+        show_research(sample)
+    elif page == "bonds":
+        draft = state.draft
+        bond_section(draft["position"], draft["weights"], state.basis["loadings"], panel["currency"],
+                     confirmed="confirmed" in state)
+    elif page != "spread":
+        b = state.basis
+        if b["changes"]:
+            st.caption(f"{len(b['x']):,} changes between successive observations, dated by the second quote.")
+        if b["tied"]:
+            st.warning("Tied factors · " + ", ".join(b["tied"]) + ". Only their joint space is identified.")
         if not data.regular(panel["window"].index, panel["frequency"]):
             st.caption("Irregular intervals · " + ("Each interval counts as one step." if panel["equal_time"]
                        else "For time calculations, check the frequency and gaps on Sources."))
-        try:
-            {"factors": show_factors, "maturities": show_residuals, "hedge": show_hedge}[page](panel, basis)
-        except ValueError as exc:
-            st.warning(str(exc))
+        if page in ("exposure", "stability"):
+            if state.draft.get("pending"):
+                st.warning("Complete the external hedge on Hedge Ratios. Only the internal basket is shown.")
+            if page == "exposure":
+                show_exposure(panel, b, state.draft)
+            else:
+                hedge_details(panel, b, state.draft)
+                confirm_position(panel, state.draft)
+        else:
+            views = {"structure": show_structure, "factors": show_factors, "external": explore_external,
+                     "maturities": show_residuals, "hedge": show_hedge}
+            views[page](panel, b)
+
+
+def next_page():
+    if page == "factors":
+        if state.get("pc_view"):
+            forward("hedge" if state.pc_view == EXISTING else "maturities")
+    elif page == "passage":
+        if ("passage_result" in state and not locked("bonds", reason)
+                and state.passage_result["entry_date"] == state.panel["levels"].index[-1]):
+            forward("bonds")
+        else:
+            forward("execution")
+    else:
+        sequence = {"sources": "structure", "individual": "structure", "structure": "factors",
+                    "external": "factors", "maturities": "hedge", "hedge": "exposure", "exposure": "stability",
+                    "spread": "diagnostics", "diagnostics": "estimation", "estimation": "precision",
+                    "precision": "distributions", "distributions": "passage", "bonds": "execution"}
+        if page in sequence:
+            forward(sequence[page])
 
 
 st.set_page_config(page_title="Relative Value · PCA & Mean Reversion", layout="wide")
 page = state.setdefault("page", "sources")
-on_sources = page == "sources"
-is_pca = state.get("construction") == "PCA"
+refresh_inputs()
 with st.container(width=1050):
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.title(PAGES[page][3:] if page in PAGES else pca_title(page))
-        if on_sources:
-            st.button("Refresh files", icon=":material/refresh:")
-    if on_sources:
-        st.radio("Construction", ["Direct", "PCA"], horizontal=True, key="construction",
-                 persist_state="session", on_change=reset_panel)
-    inputs = []
-    if is_pca:
-        full = load_pca()
-        series = [full]
+    header()
+    context = st.container()
+    sample, reason = screen() if "confirmed" in state else (None, None)
+    why = locked(page, reason)
+    if page in FIT_PAGES:
+        with context:
+            context_line()
+        sidebar(reason)  # A provisional model can pause rendering for an explicit choice.
+    if why:
+        st.info(why)
     else:
         try:
-            series, full = load_series()
-        except (OSError, ValueError) as exc:
-            st.error(str(exc))
-            stop()
-
-    if full is None:
-        if not is_pca:
-            reset_source()
-        sample, reason = None, "Select a valid spread."
-    else:
-        sample, reason = screen(series, full)
-        if is_pca and (page == "spread" or page in RESEARCH):
-            construction_notes(sample)
-    if page in RESEARCH and reason:
-        state.page = "sources" if full is None else "spread"
-        st.rerun()
-    sidebar(sample, locked=reason is not None)
-
-    if is_pca and (page in PCA_PAGES or page == "individual" or (page == "spread" and full is None)):
-        show_panel(state.get("panel"))
-    elif page == "individual":
-        show_individual(series)
-    elif page in ("diagnostics", "estimation"):
-        show_diagnostics(sample, not is_pca and len(series) == 2)
-    elif page in FIT_PAGES:
-        require_fit()
-        views = {"precision": show_precision, "distributions": show_distributions,
-                 "passage": show_passage, "execution": show_execution}
-        views[page](sample)
+            render_page(sample)
+        except (ValueError, ArithmeticError) as exc:
+            st.warning(str(exc))
+        else:
+            next_page()
+    if page not in FIT_PAGES:
+        with context:
+            context_line()
+        sidebar(reason)
