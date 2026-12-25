@@ -432,6 +432,60 @@ def _lines(values, x_label, y_label, dashed=()):
     return figure
 
 
+def timeline(series, unit):
+    """Fixed scale by date with the last matched point marked."""
+    figure = _lines(series.to_frame(), "", f"{series.name} ({unit})")
+    figure["grid"]["top"] = 20
+    figure.pop("legend")
+    figure["xAxis"].update(name="Date", nameLocation="middle", nameGap=32)
+    line = figure["series"][0]
+    line["markLine"] = zero_line()
+    figure["yAxis"]["scale"] = False
+    if pd.notna(series.iloc[-1]):
+        point = [series.index[-1].timestamp()*1000, float(series.iloc[-1])]
+        line["markPoint"] = dict(symbol="circle", symbolSize=8, data=[dict(coord=point)])
+    figure["tooltip"] = dict(trigger="axis")
+    return figure
+
+
+def profile(values, axis, label, bars=False):
+    """Cross-sections in the panel's economic order, including unordered assets."""
+    figure = _lines(values, axis, label)
+    figure["xAxis"].update(type="category", axisLabel=dict(hideOverlap=True))
+    figure["yAxis"]["scale"] = not bars and values.shape[1] > 1
+    figure["tooltip"] = dict(trigger="axis")
+    figure["color"][2] = "#c03250"
+    for line in figure["series"]:
+        line.update(type="bar" if bars else "line", showSymbol=True, symbolSize=7)
+    if bars:
+        figure["series"][0]["markLine"] = zero_line()
+    return figure
+
+
+def scatter(x, y, xlabel, ylabel, fit=None):
+    """Label instrument pairs or mark the latest observation and fitted relationship."""
+    figure = _axes(dict(type="value", scale=True, name=xlabel, nameLocation="middle", nameGap=33),
+                   ylabel, scale=True)
+    points: dict = dict(type="scatter", symbolSize=7, color="#2563eb",
+                  data=[dict(value=[a, b], name=str(i)) for i, a, b in zip(x.index, x, y)])
+    figure.update(series=[points], tooltip=dict(trigger="item"))
+    if fit is None:
+        points.update(label=dict(show=True, formatter="{b}", position="top"), labelLayout=dict(hideOverlap=True))
+    else:
+        ends = [[a, fit["intercept"] + fit["slope"] * a] for a in (x.min(), x.max())]
+        figure["series"].append(dict(type="line", data=ends, showSymbol=False, color="#008497"))
+        points["data"][-1].update(itemStyle=dict(color="#c03250"), symbolSize=12)
+    return figure
+
+
+def conditional_path(frame, clock, unit):
+    figure = _lines(frame, f"Time from entry ({clock})", f"Level ({unit})", dashed=["−2 SD", "+2 SD"])
+    figure["tooltip"] = dict(trigger="axis")
+    if "Observed" in frame:
+        figure["series"][-1].update(showSymbol=True, symbolSize=4, color="#c03250")
+    return figure
+
+
 def aligned_legs(x, y, unit):
     values = pd.DataFrame({f"X · {x.name}": x, f"Y · {y.name}": y})
     return _lines(values, "", f"Aligned levels ({unit})")

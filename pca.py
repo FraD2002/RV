@@ -1,0 +1,484 @@
+"""Covariance PCA, fixed quote portfolios and Chapter 3 sensitivity analysis."""
+
+import numpy as np
+import pandas as pd
+
+import data
+import models
+
+
+def bond_issues(quotes, legs, date, currency):
+    """Match one explicitly selected issue per active curve point, in weight order."""
+    rows = quotes.copy()
+    rows["ID"] = rows["ID"].fillna("").str.strip()
+    rows["Currency"] = rows["Currency"].fillna("").str.strip().str.upper()
+    for col in ("Quote", "Maturity"):
+        rows[col] = pd.to_datetime(rows[col], format="%Y-%m-%d", errors="coerce")
+    if not currency or not rows["Currency"].eq(currency).all():
+        raise ValueError(f"Quote every issue in {currency}. Currency conversion is unavailable.")
+    if not rows["Quote"].eq(date).all() or not rows["Maturity"].gt(date).all():
+        raise ValueError(f"Each quote must be dated {date:%Y-%m-%d} and mature after that date.")
+    if rows["ID"].eq("").any() or rows["ID"].duplicated().any() or not rows["Curve"].isin(legs).all():
+        raise ValueError("Provide unique issue IDs and map each issue to an active curve point.")
+    if not np.isfinite(rows["Spread"].to_numpy(float)).all():
+        raise ValueError("Enter each observed yield less its fitted issue yield in bp.")
+    chosen = rows.loc[rows["Use"].eq(True)].set_index("Curve")
+    if len(chosen) != len(legs) or not legs.isin(chosen.index).all():
+        raise ValueError("Select exactly one issue per active curve point.")
+    return chosen.loc[legs]
+
+
+def _bpv_rate(bpv, face):
+    if not np.isfinite([bpv, face]).all() or (bpv <= 0).any() or (face <= 0).any():
+        raise ValueError("BPV and its face unit must be positive for each issue.")
+    return bpv / face
+
+
+def quote_weights(nominal, bpv, face, scale):
+    """Convert signed purchases to yield coefficients, without imposing a trade side."""
+    nominal, bpv, face = np.asarray([nominal, bpv, face], dtype=float)
+    if nominal.ndim != 1 or not nominal.size or not np.isfinite(nominal).all():
+        raise ValueError("Enter a signed face amount for each issue.")
+    if scale is None or not np.isfinite(scale) or scale <= 0:
+        raise ValueError("Enter a positive amount per synthetic bp.")
+    return -nominal * _bpv_rate(bpv, face) / scale
+
+
+def bond_size(weights, terms, side, amount, anchor=None):
+    """Use actual BPVs at entry and retain the exposure after rounding to lots."""
+    if side not in (-1, 1) or amount is None or not np.isfinite(amount) or amount <= 0:
+        raise ValueError("Choose a spread direction and a positive size.")
+    if not weights.index.equals(terms.index) or (weights == 0).any() or not np.isfinite(weights).all():
+        raise ValueError("Map the issue terms to the active weights.")
+    lots = terms["Lot"]
+    if (lots <= 0).any() or np.isinf(lots).any():
+        raise ValueError("Use positive lot sizes or leave them blank.")
+    rate = _bpv_rate(terms["BPV"], terms["Face"])
+    unit = -side * weights / rate
+    scale = amount if anchor is None else amount / abs(unit.loc[anchor])
+    ideal = scale * unit
+    traded = (ideal / lots).round().mul(lots).where(lots.notna(), ideal)
+    if not np.isfinite([ideal, traded]).all():
+        raise ValueError("Issue sizing is outside numerical precision.")
+    return scale, terms.assign(Ideal=ideal, Traded=traded, Exposure=-traded * rate / scale)
+
+
+def carry_horizons(paths, grid):
+    """Use page 08's reference, retaining censored times as infinity in the inverse CDF."""
+    mode = "grid" if grid or "bridge" not in paths else "bridge"
+    stats = paths[mode][paths["reference"]]
+    slow = np.quantile(stats["times"], .9, method="inverted_cdf")
+    return stats, stats["mean"] if stats["fraction"] == 1 else None, slow
+
+
+def carry_date(start, steps, frequency, confirmed=None):
+    """Map whole observation intervals to a date, with an explicit daily calendar."""
+    if steps < 0 or steps != int(steps):
+        raise ValueError("Use a nonnegative whole observation count.")
+    if not steps:
+        return start
+    if frequency == "Daily":
+        if confirmed is None or (pd.Timestamp(confirmed) - start).days < steps:
+            raise ValueError("Confirm the horizon date using the applicable trading calendar.")
+        return pd.Timestamp(confirmed)
+    if frequency == "Weekly":
+        return start + pd.DateOffset(weeks=steps)
+    return start + pd.DateOffset(months=steps * {"Monthly": 1, "Quarterly": 3, "Annual": 12}[frequency])
+
+
+def bond_carry(positions, end, quotes):
+    """Unchanged-curve dirty-price carry plus signed net funding for each traded position."""
+    if (positions["Maturity"] <= end).any():
+        raise ValueError("Carry is unavailable for horizons reaching an issue's redemption date.")
+    if positions["Quote"].eq(end).all():
+        return positions["Traded"] * 0.
+    keys = ["ID", "Currency", "Quote", "Face", "Traded"]
+    if (quotes is None or not quotes[keys].equals(positions[keys]) or not quotes["Horizon"].eq(end).all()
+            or not positions["Quote"].lt(end).all()):
+        raise ValueError("Match each carry quote to the dates, currency, issue, face unit and signed amount.")
+    if not np.isfinite(quotes[["Entry", "Roll", "Flows", "Funding"]].to_numpy(float)).all():
+        raise ValueError("Enter both dirty prices, interim flows and signed funding. Enter zeros explicitly.")
+    if ((positions["Traded"] == 0) & (quotes["Funding"] != 0)).any():
+        raise ValueError("Funding must be zero for any leg rounded to zero.")
+    income = quotes["Roll"] - quotes["Entry"] + quotes["Flows"]
+    return positions["Traded"] / positions["Face"] * income + quotes["Funding"]
+
+
+_EPS = np.finfo(float).eps
+
+
+def _constant(x, scale):
+    """Range indistinguishable from roundoff at the scale of the observations."""
+    return x.max() - x.min() <= 8 * _EPS * scale
+
+
+def fit(levels, changes=False):
+    """Fit a single labelled covariance basis on the supplied calibration window."""
+    if levels.shape[1] < 2 or not levels.columns.is_unique:
+        raise ValueError("Select at least two distinct quotes.")
+    if not levels.index.is_unique or not levels.index.is_monotonic_increasing:
+        raise ValueError("Calibration dates must be unique and increasing.")
+    levels = levels.astype(float)
+    x = levels.diff().iloc[1:] if changes else levels
+    t, n = x.shape
+    if t < 2 or not np.isfinite(x.to_numpy()).all():
+        raise ValueError("PCA requires at least two complete, finite observations.")
+    flat = x.columns[_constant(x, levels.abs().max())]
+    if len(flat):
+        raise ValueError("No measurable variation in " + ", ".join(map(str, flat)) + ".")
+
+    z = (x - x.mean()).to_numpy()
+    c = z.T @ z / (t - 1)
+    if not np.isfinite(c).all() or c.trace() <= 0:
+        raise ValueError("The sample covariance must be finite with positive total variance.")
+    try:
+        values, v = np.linalg.eigh(c)
+    except np.linalg.LinAlgError as error:
+        raise ValueError("The covariance decomposition did not converge.") from error
+    values, v = values[::-1], v[:, ::-1]
+    tol = n * _EPS * values[0]
+    if values[-1] < -32 * tol:
+        raise ValueError("The sample covariance has a materially negative eigenvalue.")
+    values = np.maximum(0, values)
+    rank = min(t - 1, np.count_nonzero(values > tol))
+    pcs = pd.Index([f"PC{j + 1}" for j in range(n)], name="Factor")
+    splits = np.flatnonzero(np.diff(values[:rank]) >= -tol) + 1
+    tied = pcs[:rank].isin(pcs[np.r_[splits - 1, splits]])
+
+    # Largest absolute coefficient positive, breaking roundoff ties by stable ID.
+    for column in v.T:
+        candidates = np.flatnonzero(abs(column) >= abs(column).max() - n * _EPS)
+        column *= np.sign(column[min(candidates, key=lambda i: str(x.columns[i]))])
+    scores = z @ v
+    checks = {
+        "Eigenvectors": abs(c @ v - v * values).max() / values[0],
+        "Orthogonality": abs(v.T @ v - np.eye(n)).max(),
+        "Trace": abs(c.trace() - values.sum()) / c.trace(),
+        "Reconstruction": abs(scores @ v.T - z).max() / abs(z).max(),
+    }
+    if not np.isfinite(list(checks.values())).all() or max(checks.values()) > 64 * n * _EPS:
+        raise ValueError("Covariance decomposition or reconstruction failed numerical checks.")
+    values = pd.Series(values, index=pcs)
+    return dict(levels=levels, changes=changes, x=x, center=levels.mean(),
+                cov=pd.DataFrame(c, index=x.columns, columns=x.columns),
+                values=values, shares=values / values.sum(),
+                loadings=pd.DataFrame(v, index=x.columns, columns=pcs),
+                scores=pd.DataFrame(scores, index=x.index, columns=pcs),
+                rank=rank, factors=list(pcs[:rank][~tied]), tied=list(pcs[:rank][tied]),
+                tied_splits=tuple(splits), checks=checks)
+
+
+def reconstruct(b, k):
+    """Project onto the first k columns, returning fitted and observed minus fitted."""
+    if not 0 <= k <= len(b["values"]):
+        raise ValueError("Use a factor count between zero and the number of quotes.")
+    if k in b["tied_splits"]:
+        raise ValueError("Retain or omit the entire tied factor group.")
+    fitted = b["scores"].iloc[:, :k] @ b["loadings"].iloc[:, :k].T + b["x"].mean()
+    return fitted, b["x"] - fitted
+
+
+def monitor(b, horizon, threshold=None):
+    """Screen level factors independently of any trade model."""
+    if b["changes"]:
+        raise ValueError("OU monitoring requires a level PCA.")
+    if not np.isfinite(horizon) or horizon <= 0:
+        raise ValueError("The horizon must be finite and positive.")
+    if threshold is not None and (not np.isfinite(threshold) or threshold < 0):
+        raise ValueError("Use a finite nonnegative threshold.")
+    rows = {}
+    for factor in b["factors"]:
+        y = b["scores"][factor]
+        last, sd = y.iloc[-1], y.std()
+        row = rows[factor] = {"Current": last, "SD": sd, "Z": (last - y.mean()) / sd, "Reason": ""}
+        try:
+            ou = models.fit_ou(y)
+            forecast, _ = models.conditional_distributions(ou, last, horizon)
+        except ValueError as error:
+            row["Reason"] = str(error)
+            continue
+        change, scale = forecast["change"][0], forecast["sd"][0]
+        row.update({"OU mean": ou["mu"], "Half-life": ou["half_life"],
+                    "Expected change": change, "Conditional SD": scale, "Change / SD": change / scale})
+        if threshold is not None:
+            row["Inspect"] = abs(change / scale) >= threshold
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("Factor")
+
+
+def _solve(matrix, rhs):
+    """Solve quote sensitivities, allowing neither a regularizer nor a pseudoinverse."""
+    a, d = np.asarray(matrix, float), np.asarray(rhs, float)
+    if a.shape != (d.size, d.size) or not d.size or not np.isfinite(a).all() or not np.isfinite(d).all():
+        raise ValueError("Supply one finite value for each independent constraint.")
+    singular = np.linalg.svd(a, compute_uv=False)
+    if singular[-1] <= np.sqrt(_EPS) * max(1, singular[0]):
+        raise ValueError("The loadings are singular or unstable. Change the legs, factors or anchor.")
+    solution = np.linalg.solve(a, d)
+    scale = abs(a) @ abs(solution) + abs(d)
+    if not np.isfinite(solution).all() or abs(a @ solution - d).max() > 32 * d.size * _EPS * scale.max():
+        raise ValueError("The sensitivity equations could not be solved accurately.")
+    return solution
+
+
+def weights(b, supplied):
+    """Pad signed quote coefficients in the original universe order."""
+    w = pd.Series(supplied, dtype=float)
+    columns = b["levels"].columns
+    if not w.index.is_unique or not w.index.isin(columns).all():
+        raise ValueError("Use distinct quotes from the PCA universe.")
+    if not np.isfinite(w).all() or not w.any():
+        raise ValueError("Use finite weights and at least one nonzero coefficient.")
+    return w.reindex(columns, fill_value=0.)
+
+
+def _other_legs(legs, anchor, coefficient):
+    if len(set(legs)) != len(legs) or anchor not in legs:
+        raise ValueError("Choose distinct legs and one of them as the anchor.")
+    if not np.isfinite(coefficient) or coefficient == 0:
+        raise ValueError("Use a finite nonzero anchor coefficient.")
+    return [leg for leg in legs if leg != anchor]
+
+
+def hedge(b, legs, anchor, coefficient=1., target=None):
+    """Neutralize the first len(legs) - 1 factors at a fixed anchor coefficient."""
+    others = _other_legs(legs, anchor, coefficient)
+    v = b["loadings"]
+    if not set(legs).issubset(v.index):
+        raise ValueError("All legs must belong to this PCA universe.")
+    constrained = v.columns[:len(others)]
+    if len(others) >= b["rank"]:
+        raise ValueError("Choose fewer legs. The hedge would eliminate all measurable variation.")
+    if len(others) in b["tied_splits"]:
+        raise ValueError("Hedge the whole tied factor group or leave it out.")
+    w = weights(b, {anchor: coefficient})
+    if others:
+        w.loc[others] = _solve(v.loc[others, constrained].T, -v.loc[anchor, constrained] * coefficient)
+    if target is not None:
+        if target not in b["factors"]:
+            raise ValueError("Choose a positive-variance factor outside a tied eigenspace.")
+        if abs(w @ v[target]) <= np.sqrt(_EPS) * abs(w).sum():
+            raise ValueError("The position lacks exposure to the selected factor. Change the legs.")
+    return w
+
+
+def benchmark(legs, anchor, coefficient=1.):
+    """Parallel-shift neutral reference at the same anchor scale."""
+    others = _other_legs(legs, anchor, coefficient)
+    if not others:
+        raise ValueError("A parallel-neutral benchmark needs at least two legs.")
+    w = pd.Series(-float(coefficient) / len(others), index=legs)
+    w[anchor] = coefficient
+    return w
+
+
+def project(levels, center, weights):
+    """Use frozen labelled coefficients and a fixed level origin on any history."""
+    if not levels.index.is_unique or not levels.index.is_monotonic_increasing:
+        raise ValueError("Projection dates must be unique and increasing.")
+    if not all(isinstance(s, pd.Series) and s.index.equals(levels.columns) for s in (center, weights)):
+        raise ValueError("Level columns, centre and weights must have the same quote order.")
+    position = (levels - center) @ weights
+    if not np.isfinite(position).all():
+        raise ValueError("Projection requires finite levels, centre and coefficients.")
+    return position.rename("PCA basket")
+
+
+def observed_path(panel, b, confirmed, horizon):
+    """Project new quotes only, preserving empty periods and the entry definition."""
+    levels, later = panel["levels"], panel["later"]
+    entry, frequency = levels.index[-1], panel["frequency"]
+    dates = later.index
+    if frequency == "Daily":
+        steps = (dates - entry).days if (levels.index.day_of_week >= 5).any() else np.busday_count(
+            entry.date(), dates.to_numpy(dtype="datetime64[D]"))
+    else:
+        period = data.PERIOD[frequency]
+        steps = dates.to_period(period).asi8 - entry.to_period(period).ordinal
+    steps = pd.Index(steps)
+    keep = np.asarray((steps > 0) & (steps <= horizon) & ~steps.duplicated(keep=False))
+    y = project(later.loc[keep], b["center"], confirmed["weights"])
+    external = confirmed["external"]
+    if external:
+        index = external["later"].reindex(y.index)
+        y = y - external["intercept"] - external["slope"] * index
+    return y.set_axis(steps[keep]).where(np.isfinite(y.to_numpy())).dropna()
+
+
+def scenario(b, moves, factors):
+    """Infer all quote moves from a square system of observed legs and assumed factors."""
+    moves = pd.Series(moves, dtype=float)
+    if not moves.index.is_unique or not moves.index.isin(b["levels"].columns).all():
+        raise ValueError("Supply moves for distinct quotes in the PCA universe.")
+    if len(set(factors)) != len(factors) or not set(factors).issubset(b["factors"]):
+        raise ValueError("Use distinct, identifiable factors.")
+    v = b["loadings"][list(factors)]
+    return (v @ _solve(v.loc[moves.index], moves)).rename("Implied move")
+
+
+def surface(loading, expiry, tenor):
+    """Restore a labelled expiry-by-underlying grid, leaving unobserved cells blank."""
+    grid = pd.DataFrame({"Expiry": expiry, "Tenor": tenor, "Loading": loading})
+    if grid.isna().any().any() or grid.duplicated(["Expiry", "Tenor"]).any():
+        raise ValueError("Supply one distinct expiry and tenor pair for each loading.")
+    return grid.pivot(index="Expiry", columns="Tenor", values="Loading")
+
+
+def _paired(y, x, start=None):
+    """Match actual observation dates without filling missing values."""
+    if not y.index.is_unique or not x.index.is_unique:
+        raise ValueError("Use distinct observation dates.")
+    pair = pd.concat([y.rename("y"), x.rename("x")], axis=1, join="inner").dropna().sort_index()
+    if start is not None:
+        pair = pair.loc[pd.Timestamp(start):]
+    if not np.isfinite(pair.to_numpy()).all():
+        raise ValueError("Matched observations must be finite.")
+    return pair
+
+
+def regress(y, x, start=None):
+    """Fit y on a constant and x over exact common dates."""
+    pair = _paired(y, x, start)
+    if len(pair) < 3 or _constant(pair, pair.abs().max()).any():
+        raise ValueError("At least three matched observations with variation in both series are needed.")
+    yc, xc = pair.y - pair.y.mean(), pair.x - pair.x.mean()
+    slope = (xc @ yc) / (xc @ xc)
+    intercept = pair.y.mean() - slope * pair.x.mean()
+    corr = np.clip(slope * np.linalg.norm(xc) / np.linalg.norm(yc), -1, 1)
+    if not np.isfinite([slope, intercept, corr]).all():
+        raise ValueError("The fitted relationship is numerically unstable.")
+    return dict(y=pair.y, x=pair.x, n=len(pair), slope=slope, intercept=intercept, corr=corr,
+                r2=corr**2, residual=(yc - slope * xc).rename("Residual"))
+
+
+def rolling(y, x, window):
+    """Rolling correlation over matched observations, with no refitting of scores."""
+    pair = _paired(y, x)
+    if window < 3 or window > len(pair):
+        raise ValueError("Choose a window of at least three matched observations within the sample.")
+    centered = pair - pair.mean()
+    result = centered.y.rolling(window).corr(centered.x)
+    flat = _constant(pair.rolling(window), pair.abs().max()).any(axis=1)
+    return result.mask(flat | ~np.isfinite(result)).clip(-1, 1).rename("Correlation")
+
+
+def external_hedge(position, index, start=None):
+    """Estimate on the chosen dates and apply the same intercept and slope to all matched levels."""
+    pair = _paired(position, index)
+    if pair.empty or pair.index[-1] != position.index[-1]:
+        raise ValueError("The external series must have an observation at the position cutoff.")
+    result = regress(pair.y, pair.x, start)
+    if result["residual"].std() <= 32 * _EPS * result["y"].abs().max():
+        raise ValueError("The external hedge leaves no measurable residual variance.")
+    result["series"] = (pair.y - result["intercept"] - result["slope"] * pair.x).rename("Hedged basket")
+    if not np.isfinite(result["series"]).all():
+        raise ValueError("The estimated hedge does not give finite residuals over the matched history.")
+    return result
+
+
+def external_shock(b, index, shock, start=None):
+    """Regress changes sharing both endpoints. Change PCA scores are already changes."""
+    if not np.isfinite(shock) or not b["factors"]:
+        raise ValueError("A finite shock and identifiable factors are required.")
+    dx = index.reindex(b["levels"].index).diff()
+    scores = b["scores"] if b["changes"] else b["scores"].diff()
+    slopes = pd.Series({pc: regress(scores[pc], dx, start)["slope"] for pc in b["factors"]})
+    return b["loadings"][slopes.index] @ (slopes * shock), slopes
+
+
+def regressions(b, position, recent=False):
+    """Compare fixed scores against a level portfolio or its matched, consecutive changes."""
+    y = position.reindex(b["levels"].index)
+    if b["changes"]:
+        y = y.diff()
+    sample = b["scores"].iloc[:, :b["rank"]].loc[y.dropna().index]
+    full_count = len(sample)
+    if recent:
+        sample = sample.loc[b["x"].index[-1] - pd.DateOffset(months=6):]
+    rows = {}
+    for factor, score in sample.items():
+        row = rows[factor] = {"Start": sample.index.min(), "End": sample.index.max(), "N": len(sample),
+                              "Slope": np.nan, "Correlation": np.nan, "R²": np.nan, "Reason": ""}
+        if recent and full_count == len(sample):
+            row["Reason"] = "The recent and full windows coincide."
+            continue
+        if recent and _constant(score, b["scores"][factor].abs().max()):
+            row["Reason"] = "No measurable factor variation in the recent window."
+            continue
+        try:
+            fit = regress(y, score)
+            row.update({"Slope": fit["slope"], "Correlation": fit["corr"], "R²": fit["r2"]})
+        except ValueError as error:
+            row["Reason"] = str(error)
+    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("Factor")
+
+
+def exposures(b, supplied):
+    """Check each calibration regression against its loading and variance decomposition."""
+    w = weights(b, supplied)
+    variance = w @ b["cov"] @ w
+    scale = b["values"].iloc[0] * (w @ w)
+    tol = _EPS * len(w)
+    if not np.isfinite(variance) or variance <= tol * scale:
+        raise ValueError("The position has no measurable variance. Change the legs or weights.")
+    values = b["values"].iloc[:b["rank"]]
+    beta = b["loadings"][values.index].T @ w
+    risk = beta * np.sqrt(values)
+    shares = risk**2 / variance
+    table = regressions(b, project(b["levels"], b["center"], w))
+    # Small eigenvalues amplify covariance roundoff in regression slopes.
+    error = 64 * tol * scale / variance
+    if (abs(shares.sum() - 1) > error
+            or ((table["Slope"] - beta).abs() * values > 64 * tol * b["values"].iloc[0] * abs(w).sum()).any()
+            or (table["R²"] - shares).abs().max() > error):
+        raise ValueError("Exposure regressions do not agree with the calibration covariance.")
+    return pd.DataFrame({"Exposure": beta, "1 SD": risk, "Share": shares}).join(
+        table.drop(columns=["Start", "End"]))
+
+
+def stability(b, supplied, years):
+    """Refit in trailing calendar blocks and project the original weights on each basis."""
+    if years not in (1, 5):
+        raise ValueError("Use one-year or five-year blocks.")
+    levels = b["levels"]
+    dates = levels.index
+    cadence = dates.to_series().diff().median()
+    w = weights(b, supplied)
+    reference = b["loadings"]
+    base = (w @ reference) * np.sqrt(b["values"])
+    rows, profiles = [], {}
+    end = dates[-1]
+    while end >= dates[0]:
+        lower = end - pd.DateOffset(years=years)
+        block = levels.loc[(dates > lower) & (dates <= end)]
+        end = lower
+        if block.empty:
+            continue
+        first, last = block.index[[0, -1]]
+        name = f"{first.date()} – {last.date()}"
+        info = {"Block": name, "Start": first, "End": last, "N": len(block) - int(b["changes"]),
+                "Partial": dates[0] > lower + cadence}
+        try:
+            local = fit(block, b["changes"])
+        except ValueError as error:
+            rows.append({**info, "Note": str(error)})
+            continue
+        pcs = reference.columns[:min(local["rank"], b["rank"])]
+        v = local["loadings"][pcs]
+        similarities = reference[pcs].T @ v
+        signs = np.where(np.diag(similarities) < 0, -1, 1)
+        aligned = profiles[name] = v * signs
+        beta = w @ aligned
+        risk = beta * np.sqrt(local["values"][pcs])
+        for i, pc in enumerate(pcs):
+            closest = similarities[pc].abs().idxmax()
+            note = "" if closest == pc else f"Closer to {closest}. Check for rotation or a swap."
+            if pc in local["tied"] or pc in b["tied"]:
+                note = "Tied eigenvalues. Individual loadings are not unique."
+            # Combined risk is unchanged by a rotation within a tied pair.
+            pair = pcs[i:i+2]
+            rows.append({**info, "Factor": pc, "Exposure": beta[pc], "1 SD": risk[pc],
+                         "Alignment": abs(similarities.loc[pc, pc]), "Note": note,
+                         "Pair": " + ".join(pair) if len(pair) == 2 else "",
+                         "Joint risk": np.linalg.norm(risk[pair]) if len(pair) == 2 else np.nan,
+                         "Base joint risk": np.linalg.norm(base[pair]) if len(pair) == 2 else np.nan})
+    return pd.DataFrame(rows), profiles

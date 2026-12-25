@@ -1,7 +1,7 @@
-"""Read local CSVs in place and align only the legs used for subtraction."""
+"""Read local CSVs in place, align observations and convert comparable quotes."""
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from hashlib import sha256
 from io import StringIO
@@ -16,6 +16,7 @@ RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
 AS_QUOTED = "as quoted"
 FACTORS = {"bp": 1, "%": 100, "decimal": 10000}
 FREQUENCIES = {"Daily": 252, "Weekly": 52, "Monthly": 12, "Quarterly": 4, "Annual": 1}
+PERIOD = {"Weekly": "W-FRI", "Monthly": "M", "Quarterly": "Q", "Annual": "Y"}
 MISSING = {"", "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "."}
 DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
@@ -41,6 +42,7 @@ class CSVFile:
     labels: dict[int, str]
     date: int
     blanks: int
+    publication: int | None = None
 
 
 class Ambiguous(ValueError):
@@ -96,9 +98,15 @@ def parse_csv(content, name):
         if len(row) != len(first):
             raise ValueError(f"Row {number} has {len(row)} fields, expected {len(first)}.")
     raw = pd.DataFrame.from_dict(records, orient="index")
-    date = next((i for i, label in enumerate(first) if label.lower() in ("date", "observation_date")), None)
+    fields = [re.sub("[^a-z]", "", label.lower()) for label in first]
+    publication = next((i for i, field in enumerate(fields) if field in (
+        "publicationdate", "publication", "published", "publisheddate", "publishedat",
+        "releasedate", "availabilitydate", "availableat", "availabledate")), None)
+    date = next((i for i, field in enumerate(fields) if field in ("date", "observationdate")), None)
     if date is None:
         counts = raw.head(100).apply(lambda col: col.str.fullmatch(DATE.pattern).sum())
+        if publication is not None:
+            counts[publication] = 0
         if not counts.max() or counts.eq(counts.max()).sum() > 1:
             raise ValueError("Identify one date column with a Date header.")
         date = int(counts.idxmax())
@@ -110,14 +118,14 @@ def parse_csv(content, name):
     names = [heading or f"Column {i+1}" for i, heading in enumerate(headings)]
     labels = {}
     for i, label in enumerate(names):
-        if i == date:
+        if i in (date, publication):
             continue
         text = raw[i].str.removesuffix("%").str.strip()
         if any(np.isfinite(_numbers(text, mark)).any() for mark in (".", ",")):
             labels[i] = label if names.count(label) == 1 else f"{label} (column {i+1})"
     if not labels:
         raise ValueError("No numeric series found.")
-    return CSVFile(name, sha256(content).hexdigest(), raw, labels, date, blanks)
+    return CSVFile(name, sha256(content).hexdigest(), raw, labels, date, blanks, publication)
 
 
 def _choose(a, b, field, options, message):
@@ -131,7 +139,7 @@ def _choose(a, b, field, options, message):
     return a if only_a else b
 
 
-def _dates(text, date_format):
+def _dates(text, date_format, asof=None):
     text = text.str.replace(r"[./]", "-", regex=True)
     iso = pd.to_datetime(text.where(text.str.fullmatch(DATE.pattern)), format="ISO8601", errors="coerce")
     if iso.notna().all():
@@ -146,8 +154,11 @@ def _dates(text, date_format):
 
     if date_format:
         return parse(date_format)
-    return _choose(parse("Day first"), parse("Month first"), "date_format", tuple(formats),
-                   "Ambiguous dates. Choose the date format.")
+    day, month = parse("Day first"), parse("Month first")
+    eligible = (day <= asof) | (month <= asof) if asof is not None else slice(None)
+    parsed = _choose(day[eligible], month[eligible], "date_format", tuple(formats),
+                     "Ambiguous dates. Choose the date format.")
+    return day if parsed.equals(day[eligible]) else month
 
 
 def _numbers(text, decimal):
@@ -184,16 +195,19 @@ def _frequency(index):
     return ""
 
 
-def has_gaps(index, frequency):
+def missing_periods(index, frequency):
     """Flag intervening weekdays or empty calendar periods without assuming a holiday calendar."""
     if not frequency:
-        return False
+        return 0
     if frequency == "Daily":
         days = index.to_numpy(dtype="datetime64[D]")
         skipped = np.busday_count(days[:-1] + np.timedelta64(1, "D"), days[1:])
-        return bool((skipped > 0).any())
-    period = {"Weekly": "W", "Monthly": "M", "Quarterly": "Q", "Annual": "Y"}[frequency]
-    return bool((np.diff(index.to_period(period).asi8) > 1).any())
+        return int(skipped.sum())
+    return int(np.maximum(np.diff(index.to_period(PERIOD[frequency]).asi8) - 1, 0).sum())
+
+
+def has_gaps(index, frequency):
+    return missing_periods(index, frequency) > 0
 
 
 def clean(file, pos, unit=None, date_format=None, decimal=None):
@@ -236,8 +250,151 @@ def date_span(series, start, end):
     """Keep both endpoints and the original quotes, without filling gaps."""
     selected = series.loc[pd.Timestamp(start):pd.Timestamp(end)]
     selected.attrs.setdefault("source_frequency", series.attrs["frequency"])
-    selected.attrs["frequency"] = _frequency(selected.index)
+    if not series.attrs.get("declared_frequency"):
+        selected.attrs["frequency"] = _frequency(selected.index)
     return selected
+
+
+def asof_quotes(file, pos, unit, asof, date_format=None, decimal=None):
+    """Partition rows before interpreting numbers or resolving duplicate observations."""
+    if pos not in file.labels:
+        raise ValueError(f"{file.name} · missing column {pos}.")
+    dates = _dates(file.raw[file.date], date_format, asof)
+    published = dates if file.publication is None else _dates(file.raw[file.publication], date_format, asof)
+    known = dates.notna() & published.notna()
+    before = known if asof is None else known & (dates <= asof) & (published <= asof)
+    history = replace(file, raw=file.raw.loc[before])
+    quotes, note = clean(history, pos, unit, date_format, decimal)
+    columns = [file.date, pos] + ([] if file.publication is None else [file.publication])
+    quotes.attrs["digest"] = sha256(history.raw[columns].to_csv(index=False).encode()).hexdigest()
+    quotes.attrs["excluded"] = len(history.raw) + file.blanks + (~known).sum() - len(quotes)
+    later = quotes.iloc[:0]
+    if asof is not None and (after := known & (dates > asof)).any():
+        try:
+            later, _ = clean(replace(file, raw=file.raw.loc[after]), pos, unit, date_format, decimal)
+        except ValueError as exc:
+            later.attrs["warning"] = f"Later observations unavailable · {file.name} · {exc}"
+    return quotes, later, note
+
+
+def source_frequency(index):
+    """Suggest the source schedule while keeping holiday and missing-period checks separate."""
+    frequency = _frequency(index)
+    if frequency or len(index) < 3:
+        return frequency
+    median = index.to_series().diff().dt.days.median()
+    if median == 1:
+        return "Daily"
+    if median == 7 and index.to_period("W-FRI").is_unique:
+        return "Weekly"
+    return ""
+
+
+def regular(index, frequency):
+    if not frequency or len(index) < 2:
+        return False
+    if frequency == "Daily":
+        return not has_gaps(index, frequency)
+    return bool((np.diff(index.to_period(PERIOD[frequency]).asi8) == 1).all())
+
+
+def instrument(label, market):
+    """Suggest metadata from explicit tenors and standard rate series identifiers."""
+    name = label.upper()
+    rate = re.fullmatch(r"(DGS|DFII|ECB)(\d+)(MO|Y)?A?", name)
+    tenors = [float(t) / (12 if u == "M" else 1)
+              for t, u in re.findall(r"(\d+(?:\.\d+)?)\s*([MY])", name)]
+    result = {"Unit": "%" if rate else ""}
+    if market in ("Yield curve", "Sovereign CDS"):
+        years = tenors[-1] if len(tenors) == 1 else np.nan
+        if rate:
+            years = float(rate[2]) / (12 if rate[3] == "MO" else 1)
+        result["Maturity"] = years
+        if market == "Yield curve" and rate:
+            result["Currency"] = "EUR" if rate[1] == "ECB" else "USD"
+            result["Curve"] = rate[1]
+    elif market == "Volatility surface":
+        result["Expiry"], result["Underlying"] = tenors if len(tenors) == 2 else (np.nan, np.nan)
+    elif market == "Swap forwards":
+        result["Start"], result["End"] = np.nan, np.nan
+    elif market in ("FX", "Commodities"):
+        result["Direction"] = "As quoted"
+    return result
+
+
+def coordinates(meta, market):
+    """Validate labels, comparability and a one-to-one mapping to ordered coordinates."""
+    if len(meta) < 2 or not meta.index.is_unique or not all(meta.index):
+        raise ValueError("Select at least two instruments with distinct nonempty labels.")
+    if meta.duplicated(["File", "Column"]).any():
+        raise ValueError("Each source column may appear only once.")
+    missing = meta.index[meta.Unit.fillna("").str.strip().eq("")]
+    if len(missing):
+        raise ValueError("Specify the quote unit for " + ", ".join(missing) + ".")
+    if market == "Sovereign CDS":
+        if meta.Maturity.nunique() != 1 or not np.isfinite(meta.Maturity).all() or meta.Maturity.min() <= 0:
+            raise ValueError("Specify one common positive CDS maturity in years.")
+        return meta
+    axes = {"Yield curve": ["Maturity"], "Swap forwards": ["Start", "End"],
+            "Volatility surface": ["Expiry", "Underlying"]}.get(market)
+    if not axes:
+        return meta
+    invalid = (~np.isfinite(meta[axes]) | (meta[axes] < 0)).any(axis=1) | meta.duplicated(axes, keep=False)
+    if market == "Swap forwards":
+        invalid |= meta.End <= meta.Start
+    if invalid.any():
+        raise ValueError("Check missing, invalid or duplicate coordinates for " + ", ".join(meta.index[invalid]) + ".")
+    meta = meta.sort_values(axes)
+    if market == "Swap forwards" and not np.allclose(meta.Start.iloc[1:], meta.End.iloc[:-1]):
+        raise ValueError("Supply consecutive forward intervals with matching end and start tenors.")
+    return meta
+
+
+def common_quotes(quotes, weekly=False):
+    """Intersect first, then select actual common dates, never synthetic week-end labels."""
+    frame = pd.concat(quotes, axis=1, join="inner").sort_index()
+    if weekly:
+        frame = frame.loc[~pd.DatetimeIndex(frame.index).to_period("W-FRI").duplicated(keep="last")]
+    return frame
+
+
+def transform(levels, later, meta, market, base=None):
+    """Fit quote scales on the eligible history and freeze them for later dates."""
+    meta = meta.copy()
+    if levels.empty:
+        raise ValueError("The selected series have no common dates by the cutoff.")
+    if market in ("Yield curve", "Swap forwards", "Sovereign CDS"):
+        bad = meta.index[~meta.Unit.isin(FACTORS)]
+        if len(bad):
+            raise ValueError("Use %, bp or decimal for " + ", ".join(bad) + ".")
+        scale, unit = meta.Unit.map(FACTORS), "bp"
+    else:
+        scale, unit = pd.Series(1., index=meta.index), meta.Unit.iloc[0]
+        if base is None and meta.Unit.nunique() != 1:
+            raise ValueError("Incompatible quote units · " + ", ".join(meta.index + " (" + meta.Unit + ")"))
+    if "Direction" in meta:
+        inverted = meta.index[meta.Direction.eq("Reciprocal")]
+        required = meta.index if base is not None else inverted
+        bad = levels[required].min() <= 0
+        if bad.any():
+            raise ValueError("Positive quotes required for " + ", ".join(bad.index[bad]) + ".")
+        later = later.loc[later[required].gt(0).all(axis=1)].copy()
+        levels = levels.copy()
+        if base is not None:
+            if base not in levels.index:
+                raise ValueError("Choose a common sampled observation for the base date.")
+            meta["Base"] = levels.loc[base]
+        for frame in (levels, later):
+            frame[inverted] = 1 / frame[inverted]
+        if base is not None:
+            scale, unit = 1 / levels.loc[base], "dimensionless"
+    meta["Scale"] = scale
+    if unit == "bp":
+        def convert(frame):
+            return pd.DataFrame({k: frame[k].map(lambda v: float(Decimal(str(v)) * int(f)))
+                                 for k, f in scale.items()}, index=frame.index, dtype=float)
+        return convert(levels), convert(later), meta, unit
+    return levels.mul(scale), later.mul(scale), meta, unit
 
 
 def spread(x, y):

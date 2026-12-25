@@ -690,17 +690,27 @@ def forecast(series, fit, steps, simulations=10_000, seed=42):
     if simulations < 2:
         raise ValueError("At least two paths are required.")
     n = n.astype(int)
-    samples = np.concatenate([paths[:, n] for paths in path_batches(series, fit, max(n), simulations, seed)])
-    sd = samples.std(axis=0, ddof=1)
-    se = sd / np.sqrt(simulations)
-    if fit["mean"] == "linear":
+    batches = []
+    # Pool nonlinear path moments on the same draws as the terminal distributions.
+    linear = fit["mean"] == "linear"
+    total, levels, m2 = 0, np.zeros(max(n)), np.zeros(max(n))
+    for paths in path_batches(series, fit, max(n), simulations, seed):
+        batches.append(paths[:, n])
+        if not linear:
+            size = len(paths)
+            delta = paths[:, 1:].mean(axis=0) - levels
+            m2 += paths[:, 1:].var(axis=0) * size + delta**2 * total * size / (total + size)
+            total += size
+            levels += delta * (size / total)
+    samples = np.concatenate(batches)
+    se = samples.std(axis=0, ddof=1) / np.sqrt(simulations)
+    if linear:
         levels, variance = forecast_moments(series, fit, max(n))
-        mean, sd = levels[n-1], np.sqrt(variance[n-1])
     else:
-        mean = samples.mean(axis=0)
-        if 1 in n:
-            change, h = _step(fit, *_last_state(series, fit))
-            mean[n == 1], sd[n == 1] = x + change, np.sqrt(h)
+        variance = m2 / (total - 1)
+        change, h = _step(fit, *_last_state(series, fit))
+        levels[0], variance[0] = x + change, h
+    mean, sd = levels[n-1], np.sqrt(variance[n-1])
     if not np.isfinite([mean, sd, se]).all():
         raise ValueError("Forecast moments are outside numerical precision. No paths were discarded.")
     increase, decrease = (samples > x).mean(axis=0), (samples < x).mean(axis=0)
@@ -720,7 +730,7 @@ def forecast(series, fit, steps, simulations=10_000, seed=42):
         stationary["curve"] = kernel_density(stationary.pop("samples"))
     values = dict(mean=mean, change=mean-x, sd=sd, increase=increase, decrease=decrease)
     return dict(values=values, samples=samples, curves=curves, stationary=stationary,
-                se=se, count=simulations, seed=seed)
+                path=(levels, np.sqrt(variance)), se=se, count=simulations, seed=seed)
 
 
 def trade_ratios(values, steps, periods, direction, carry=None, cost=None):
