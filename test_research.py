@@ -333,7 +333,17 @@ class PCADataChecks(unittest.TestCase):
             chart = app.echarts_chart(key="pc_idea_chart")
             self.assertEqual(chart.spec["yAxis"]["name"], "Quote change (percentage points)")
             self.assertEqual(list(plotted(chart).iloc[:, 0]), list(levels))
+            self.assertEqual(len(app.dataframe), 1)
             self.assertEqual(app.button(key="next_maturities").label, "Asset Selection")
+
+            click(app, "sources")
+            app.selectbox(key="pca_market").select("Yield curve").run()
+            click(app, "idea")
+            app.selectbox(key="pc_view").select("PC3").run()
+            app.selectbox(key="pc_direction").select("Increase").run()
+            yields = app.dataframe[1].value
+            self.assertEqual(yields["Bond price"].tolist(), ["—", "—", "↓"])
+            np.testing.assert_array_equal(yields["Yield change"].iloc[:2], [0, 0])
 
     def test_alignment_cutoff_and_units(self):
         x = b"date,x\n2024-01-04,4.18\n2024-01-05,4.2\n2024-01-10,-.01\n2024-01-12,5"
@@ -1922,9 +1932,18 @@ class PCAWorkflowChecks(unittest.TestCase):
         b = state["basis"]
         scores, loadings = b["scores"].copy(), b["loadings"].copy()
         self.assertNotIn("pc_summary", state)
+        headings = ["**Data**", "**Principal Component Analysis**", "**Trade Construction**",
+                    "**Mean Reversion**", "**Trade Implementation**"]
+        pages = [w.key for w in app.sidebar.button]
+        self.assertFalse(app.sidebar.expander)
+        self.assertEqual([h.value for h in app.sidebar.markdown], headings)
         click(app, "idea")
         summary = state["pc_summary"].copy()
-        self.assertEqual([w.key for w in app.sidebar.button][2:10],
+        self.assertFalse(app.sidebar.expander)
+        self.assertEqual([h.value for h in app.sidebar.markdown], headings)
+        self.assertEqual([w.key for w in app.sidebar.button], pages)
+        self.assertEqual([w.key for w in app.sidebar.button if w.proto.type == "primary"], ["idea"])
+        self.assertEqual(pages[2:10],
                          ["structure", "factors", "external", "idea", "maturities", "hedge", "exposure", "stability"])
         self.assertIsNone(app.selectbox(key="pc_view").value)
         self.assertTrue(app.dataframe[0].value.View.eq("No view").all())
@@ -1949,9 +1968,20 @@ class PCAWorkflowChecks(unittest.TestCase):
         np.testing.assert_allclose(bars["Factor 3"], [.83, -1.97, -.28, 1.53], atol=.005)
         np.testing.assert_allclose(bars["Factor 3"], -loadings.PC3 * scores.PC3.std())
         self.assertEqual(app.dataframe[0].value.View.tolist(), ["No view", "No view", "Decrease", "No view"])
+        yields = app.dataframe[1].value
+        self.assertEqual(list(yields), ["Maturity", "Eigenvector", "Yield change", "Bond price"])
+        self.assertEqual(yields.Maturity.tolist(), bars.Maturity.tolist())
+        np.testing.assert_array_equal(yields.Eigenvector, loadings.PC3)
+        np.testing.assert_array_equal(yields["Yield change"], bars["Factor 3"])
+        self.assertEqual(yields["Bond price"].tolist(), ["↓", "↑", "↑", "↓"])
         app.selectbox(key="pc_direction").select("Increase").run()
         np.testing.assert_array_equal(plotted(app.echarts_chart(key="pc_idea_chart"))["Factor 3"], -bars["Factor 3"])
+        reverse = app.dataframe[1].value
+        np.testing.assert_array_equal(reverse.Eigenvector, yields.Eigenvector)
+        np.testing.assert_array_equal(reverse["Yield change"], -yields["Yield change"])
+        self.assertEqual(reverse["Bond price"].tolist(), ["↑", "↓", "↓", "↑"])
         app.selectbox(key="pc_direction").select(None).run()
+        self.assertEqual(len(app.dataframe), 1)
         self.assertFalse(app.main.button or app.echarts_chart)
         self.assertTrue(app.dataframe[0].value.View.eq("No view").all())
         app.selectbox(key="pc_direction").select("Increase").run()
@@ -2226,6 +2256,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         b = app.session_state["basis"]
         chart = app.echarts_chart(key="pc_idea_chart")
         self.assertEqual(chart.spec["yAxis"]["name"], "Contribution to change (bp)")
+        self.assertEqual(len(app.dataframe), 1)
         np.testing.assert_allclose(plotted(chart)["Factor 2"], b["loadings"].PC2 * np.sqrt(b["values"].PC2))
         app.selectbox(key="pc_view").select("Existing portfolio").run()
         self.assertNotIn("pc_direction", [w.key for w in app.selectbox])

@@ -624,19 +624,17 @@ def locked(key, reason):
 
 
 def sidebar(reason):
-    active = PAGES[page][0]
-    with st.sidebar:
-        for group in dict.fromkeys(info[0] for info in PAGES.values()):
-            if group == active:
+    with st.sidebar.container(gap=None):
+        section = None
+        for key, (group, *_) in PAGES.items():
+            if group != section:
+                st.space(8)
                 st.markdown(f"**{group}**")
-            section = st.container() if group == active else st.expander(group, type="compact")
-            with section:
-                for key, (name, *_) in PAGES.items():
-                    if name != group:
-                        continue
-                    why = locked(key, reason)
-                    st.button(title(key), key=key, width="stretch", type="primary" if page == key else "tertiary",
-                              disabled=bool(why), help=why, on_click=state.update, kwargs={"page": key})
+                section = group
+            why = locked(key, reason)
+            st.button(title(key), key=key, width="stretch", size="medium", wrap=False,
+                      type="primary" if page == key else "tertiary", disabled=bool(why), help=why,
+                      on_click=state.update, kwargs={"page": key})
 
 
 def forward(key, label=None):
@@ -1151,6 +1149,20 @@ def view_input(panel, b):
                          kwargs={"keep_direction": True})
 
 
+def implied_yields(panel, loading, move):
+    table = pd.DataFrame({
+        "Maturity": panel["meta"].Maturity.map(tenor),
+        "Eigenvector": loading,
+        "Yield change": move,
+        "Bond price": np.sign(move).map({-1: "↑", 0: "—", 1: "↓"}),
+    })
+    colors = {"↑": "color: #15803d", "↓": "color: #dc2626", "—": ""}
+    formats = {"Eigenvector": "%+.3f", "Yield change": "%+.2f bp"}
+    st.dataframe(table.style.apply(lambda col: col.map(colors), subset=["Bond price"]),
+                 column_config={k: st.column_config.NumberColumn(format=v) for k, v in formats.items()},
+                 hide_index=True, row_height=28, alt="Implied yield changes and bond price direction by maturity")
+
+
 def show_idea(panel, b):
     summary = st.container()
     view_input(panel, b)
@@ -1171,16 +1183,17 @@ def show_idea(panel, b):
     hedge = "No earlier factors to hedge" if not n else "Hedge Factor 1" if n == 1 else f"Hedge Factors 1–{n}"
     st.markdown(f"**{name} · {direction} · {hedge}**")
     sign = FACTOR_DIRECTIONS[direction]
-    move = b["loadings"][view] * (sign * table.at[view, "SD"])
+    loading = b["loadings"][view]
+    move = loading * (sign * table.at[view, "SD"])
     label = "Yield change" if panel["market"] == "Yield curve" else "Quote change"
     caption = f"{name} {'rises' if sign > 0 else 'falls'} by one standard deviation. All other factors are held fixed."
     if b["changes"]:
         label = "Contribution to change"
         caption += " Bars show contributions to one interval’s quote changes relative to the sample mean change."
-    elif panel["market"] == "Yield curve":
-        caption += " A higher yield implies a lower fixed-rate bond price."
     unit = "percentage points" if panel["unit"] == "%" else panel["unit"]
     profile_chart(panel, move.to_frame(name), f"{label} ({unit})", "pc_idea_chart")
+    if panel["market"] == "Yield curve" and not b["changes"]:
+        implied_yields(panel, loading, move)
     st.caption(caption)
 
 
