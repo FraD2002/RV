@@ -439,10 +439,10 @@ def _lines(values, x_label, y_label, dashed=()):
     return figure
 
 
-def _latest(x, y, color=ACCENT):
+def _point(x, y, color=ACCENT, name="Latest"):
     return dict(symbol="circle", symbolSize=10, label=dict(show=False),
                 itemStyle=dict(color=color, borderColor="white", borderWidth=1.5),
-                data=[dict(name="Latest", coord=[x, y])])
+                data=[dict(name=name, coord=[x, y])])
 
 
 def _series_index(name, position):
@@ -451,7 +451,7 @@ def _series_index(name, position):
     return int(number) - 1 if label == "Factor" and number.isdecimal() else position
 
 
-def timeline(values, label, right=None):
+def timeline(values, label, right=None, *, selected=None):
     """Compare raw levels on one time axis. The final series may have a separate scale."""
     styles = [_series_index(c, i) for i, c in enumerate(values.columns)]
     if right:
@@ -469,14 +469,16 @@ def timeline(values, label, right=None):
         figure.pop("legend")
         figure["grid"]["top"] = 16
     figure["series"][0]["markLine"] = zero_line()
+    point = values.iloc[-1] if selected is None else values.loc[selected]
     for i, line in enumerate(figure["series"]):
         line["yAxisIndex"] = int(bool(right) and i == len(values.columns)-1)
         color = INK if right and len(values.columns) == 2 and i == 0 else PALETTE[styles[i] % len(PALETTE)]
         line["itemStyle"] = dict(color=color)
         line["lineStyle"].update(color=color, width=1.7, type=("solid", "dashed", "dotted")[styles[i] % 3])
-        y = values.iloc[-1, i]
+        y = point.iloc[i]
         if pd.notna(y):
-            line["markPoint"] = _latest(values.index[-1].timestamp() * 1000, y, color)
+            x = point.name.timestamp() * 1000
+            line["markPoint"] = _point(x, y, color) if selected is None else _point(x, y, PALETTE[1], "Selected")
     figure.update(tooltip=dict(trigger="axis", confine=True))
     return figure
 
@@ -513,8 +515,9 @@ def profile(values, axis, label, bars=True):
                         itemStyle=dict(borderColor=INK, borderWidth=.4))
         figure["series"][0]["markLine"] = zero_line()
     else:
-        for line, style in zip(figure["series"], ("solid", "dashed")):
-            line.update(showSymbol=True, symbolSize=6, lineStyle=dict(type=style, width=1.6))
+        for line, style, marker in zip(figure["series"], ("solid", "dashed"), ("circle", "emptyDiamond")):
+            line.update(showSymbol=True, symbol=marker, symbolSize=8, lineStyle=dict(type=style, width=2))
+        _limits(figure, values.to_numpy())
     return figure
 
 
@@ -543,7 +546,7 @@ def scatter(x, y, xlabel, ylabel, fit=None, limits=None):
         ends = [[a, fit["intercept"] + fit["slope"] * a] for a in (x.min(), x.max())]
         figure["series"].append(dict(type="line", data=ends, showSymbol=False, color=INK,
                                      lineStyle=dict(width=1.5), silent=True))
-        points["markPoint"] = _latest(x.iloc[-1], y.iloc[-1])
+        points["markPoint"] = _point(x.iloc[-1], y.iloc[-1])
     return figure
 
 

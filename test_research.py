@@ -335,6 +335,8 @@ class PCADataChecks(unittest.TestCase):
             self.assertEqual(list(plotted(chart).iloc[:, 0]), list(levels))
             self.assertEqual(len(app.dataframe), 1)
             self.assertEqual(app.button(key="next_maturities").label, "Asset Selection")
+            click(app, "next_maturities")
+            self.assertFalse(app.dataframe)
 
             click(app, "sources")
             app.selectbox(key="pca_market").select("Yield curve").run()
@@ -1907,7 +1909,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         app.date_input(key="pca_start").set_value(start or self.start).run()
         return app
 
-    def panel(self, start=None):
+    def panel(self, start=None, legs=None):
         app = self.treasury(start)
         click(app, "next_structure")
         self.assertEqual(len(plotted(app.echarts_chart(key="pc_variance"))), 4)
@@ -1922,7 +1924,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "next_maturities")
         self.assertFalse(app.multiselect(key="pc_legs").value)
         self.assertNotIn("side", app.session_state)
-        app.multiselect(key="pc_legs").set_value(self.legs).run()
+        app.multiselect(key="pc_legs").set_value(legs or self.legs).run()
         click(app, "hedge")
         return app
 
@@ -1955,6 +1957,12 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "maturities")
         self.assertTrue(app.echarts_chart(key="pc_residuals"))
         self.assertFalse(app.multiselect or app.main.button)
+        app.selectbox(key="pc_retain").select(4).run()
+        state["pc_history"] = True
+        app.run()
+        self.assertTrue(app.dataframe[0].value["Relative value"].eq("Neutral").all())
+        np.testing.assert_array_equal(app.dataframe[1].value.iloc[0, :2], [0., 0.])
+        self.assertTrue(pd.isna(app.dataframe[1].value.at[0, "Z-score"]))
         click(app, "external")
         click(app, "next_idea")
         self.assertEqual(app.selectbox(key="pc_view").value, "PC3")
@@ -1997,13 +2005,97 @@ class PCAWorkflowChecks(unittest.TestCase):
         pd.testing.assert_frame_equal(b["scores"], scores)
         pd.testing.assert_frame_equal(b["loadings"], loadings)
 
-        for route in ("Directional bond selection", "Residual after three factors"):
+        for route, legs in [("Directional bond selection", ["DGS2"]), ("Residual after three factors", list(b["x"]))]:
             app.selectbox(key="pc_view").select(route).run()
             self.assertNotIn("pc_direction", [w.key for w in app.selectbox])
             self.assertFalse(app.echarts_chart)
             click(app, "next_maturities")
             self.assertFalse(app.multiselect(key="pc_legs").value)
+            app.multiselect(key="pc_legs").set_value(legs).run()
+            click(app, "next_hedge")
+            if len(legs) == 4:
+                app.selectbox(key="pc_anchor").select("DGS5").run()
+            self.assertIsNone(app.selectbox(key="side").value)
+            self.assertFalse(any("Suggested" in m.value for m in app.markdown))
             click(app, "idea")
+
+    def test_two_factor_residuals(self):
+        app = self.panel()
+        click(app, "stability")
+        click(app, "pc_confirm")
+        state = app.session_state
+        b, confirmed = state["basis"], state["confirmed"]
+        click(app, "maturities")
+        self.assertTrue(any("Factor 3 · Decrease · Butterfly · Hedge Factors 1 and 2" in m.value for m in app.markdown))
+        self.assertEqual(app.subheader[0].value, "Two-factor residuals")
+        self.assertEqual(len(app.echarts_chart), 1)
+        table = app.dataframe[0].value
+        self.assertEqual(table.Maturity.tolist(), ["2Y", "5Y", "7Y", "10Y"])
+        self.assertEqual(table["Relative value"].tolist(), ["Rich", "Cheap", "Cheap", "Rich"])
+        np.testing.assert_allclose(table["Residual (bp)"], [-1.41, 3.25, .62, -2.66], atol=.005)
+        chart = app.echarts_chart(key="pc_residuals")
+        self.assertEqual(chart.spec["series"][0]["type"], "bar")
+        np.testing.assert_array_equal(plotted(chart).Residual, table["Residual (bp)"])
+
+        fitted = b["x"].mean() + b["scores"].iloc[:, :2] @ b["loadings"].iloc[:, :2].T
+        residual = b["x"].DGS5 - fitted.DGS5
+        with patch.object(pca, "reconstruct", side_effect=AssertionError):
+            state["pc_curves"] = state["pc_history"] = True
+            app.run()
+            app.selectbox(key="pc_residual_history").select("DGS5").run()
+            for date in (residual.index[-1], residual.index[0]):
+                app.selectbox(key="pc_display_date").select(date).run()
+                curves = plotted(app.echarts_chart(key="pc_curve"))
+                np.testing.assert_allclose(curves.Observed, b["x"].loc[date])
+                np.testing.assert_allclose(curves.Reconstructed, fitted.loc[date])
+                history = app.echarts_chart(key="pc_history_chart")
+                np.testing.assert_allclose(plotted(history).iloc[:, 1], residual)
+                line = history.spec["series"][0]
+                self.assertEqual(line["markLine"]["data"][0]["yAxis"], 0)
+                value, sd = residual.at[date], residual.std(ddof=1)
+                np.testing.assert_allclose(line["markPoint"]["data"][0]["coord"], [date.timestamp() * 1000, value])
+                np.testing.assert_allclose(app.dataframe[1].value.iloc[0], [value, sd, (value - residual.mean()) / sd])
+        self.assertIs(state["basis"], b)
+        self.assertIs(state["confirmed"], confirmed)
+        self.assertEqual((state["pc_view"], state["pc_direction"]), ("PC3", "Decrease"))
+
+    def test_factor_view_and_spread_direction(self):
+        legs = ["DGS2", "DGS5", "DGS10"]
+        app = self.panel(legs=legs)
+        state = app.session_state
+        weights = state["draft"]["weights"].copy()
+        spread = state["draft"]["series"].copy()
+        risk = state["draft"]["risk"]
+        self.assertAlmostEqual(risk.at["PC3", "Exposure"], -1.25147, places=5)
+        self.assertAlmostEqual(state["pc_summary"].at["PC3", "SD"], 2.64170, places=5)
+        self.assertAlmostEqual(-risk.at["PC3", "1 SD"], 3.306, places=3)
+        self.assertIsNone(app.selectbox(key="side").value)
+        self.assertNotIn("Bond position", app.dataframe[0].value)
+        suggestion = next(m for m in app.markdown if "Suggested" in m.value)
+        self.assertIn("Long spread", suggestion.value)
+        self.assertIn("+3.306 bp", suggestion.proto.help)
+        for side, positions in [("Long spread", ["Short", "Long", "Short"]),
+                                ("Short spread", ["Long", "Short", "Long"])]:
+            select(app, "Direction", side)
+            table = app.dataframe[0].value
+            self.assertEqual(table["Bond position"].tolist(), positions)
+            np.testing.assert_array_equal(table["Yield coefficient"], weights[legs])
+            pd.testing.assert_series_equal(state["draft"]["series"], spread)
+            self.assertEqual(any("opposite exposure" in c.value for c in app.caption), side == "Short spread")
+
+        app.checkbox(key="pc_restrict").check().run()
+        self.assertIsNone(app.selectbox(key="side").value)
+        self.assertIn("+3.305 bp", next(m.proto.help for m in app.markdown if "Suggested" in m.value))
+        click(app, "idea")
+        app.selectbox(key="pc_direction").select("Increase").run()
+        click(app, "next_maturities")
+        app.multiselect(key="pc_legs").set_value(legs).run()
+        click(app, "next_hedge")
+        pd.testing.assert_series_equal(state["draft"]["weights"], weights)
+        self.assertTrue(any("Suggested · Short spread" in m.value for m in app.markdown))
+        state["draft"]["risk"].at["PC3", "1 SD"] = 0.
+        app.run()
+        self.assertFalse(any("Suggested" in m.value for m in app.markdown))
 
     def test_curve_comparison_and_factor_tables(self):
         app = dashboard()
@@ -2258,6 +2350,9 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertEqual(chart.spec["yAxis"]["name"], "Contribution to change (bp)")
         self.assertEqual(len(app.dataframe), 1)
         np.testing.assert_allclose(plotted(chart)["Factor 2"], b["loadings"].PC2 * np.sqrt(b["values"].PC2))
+        click(app, "next_maturities")
+        self.assertFalse(app.dataframe)
+        click(app, "idea")
         app.selectbox(key="pc_view").select("Existing portfolio").run()
         self.assertNotIn("pc_direction", [w.key for w in app.selectbox])
         self.assertFalse(app.echarts_chart)
@@ -2265,6 +2360,8 @@ class PCAWorkflowChecks(unittest.TestCase):
         app.multiselect(key="pc_legs").set_value(self.legs[:2]).run()
         for name, value in zip(self.legs, (-1., 2.)):
             app.number_input(key=f"pc_weight_Signed quote weight_{name}").set_value(value).run()
+        self.assertFalse(any("Suggested" in m.value for m in app.markdown))
+        self.assertIsNone(app.selectbox(key="side").value)
         click(app, "exposure")
         self.assertEqual(len(app.echarts_chart), 3)
         click(app, "stability")
@@ -2276,7 +2373,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         y = 2 * levels.DGS5 - levels.DGS2
         expected = y - y.mean()
         np.testing.assert_allclose(state["confirmed"]["series"], expected, atol=1e-12)
-        self.assertNotIn("side", state)
+        self.assertIsNone(state["side"])
         click(app, "sources")
         app.selectbox(key="pca_unit").select("bp").run()
         self.assertNotIn("confirmed", state)
@@ -2286,7 +2383,10 @@ class PCAWorkflowChecks(unittest.TestCase):
         app = self.panel()
         state = app.session_state
         b = state["basis"]
+        select(app, "Direction", "Long spread")
         app.checkbox(key="pc_external_on").check().run()
+        self.assertIsNone(app.selectbox(key="side").value)
+        self.assertFalse(any("Suggested" in m.value for m in app.markdown))
         app.selectbox(key="pc_external_files").select(TREASURY).run()
         app.selectbox(key="pc_external_columns").select("DGS1").run()
         self.assertNotIn("confirmed", state)
@@ -2294,6 +2394,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertNotIn("pc_confirm", [btn.key for btn in app.button])
         click(app, "hedge")
         app.checkbox(key="pc_residual").check().run()
+        self.assertFalse(any("Suggested" in m.value for m in app.markdown))
         self.assertTrue(blocked(app, "bonds"))
         click(app, "exposure")
         self.assertTrue(any("Final residual" in h.value for h in app.subheader))
@@ -2333,8 +2434,11 @@ class PCAWorkflowChecks(unittest.TestCase):
         select_model = self.enterContext(patch.object(models, "select_model", side_effect=WorkflowChecks.ou_selection))
         app = self.panel(date(2021, 1, 1))
         state = app.session_state
+        self.assertIsNone(app.selectbox(key="side").value)
+        select(app, "Direction", "Long spread")
         click(app, "stability")
         click(app, "pc_confirm")
+        self.assertEqual(state["side"], "Long spread")
         confirmed = state["confirmed"]
         history = confirmed["series"]
         selector = app.selectbox(key="analysis_period")
@@ -2351,6 +2455,9 @@ class PCAWorkflowChecks(unittest.TestCase):
         sample = history.loc[str(self.start):]
         pd.testing.assert_series_equal(tests.call_args_list[-2].args[0], sample)
         self.assertEqual(sample.attrs["frequency"], "Weekly")
+        click(app, "hedge")
+        self.assertIsNone(app.selectbox(key="side").value)
+        select(app, "Direction", "Long spread")
         click(app, "diagnostics")
         self.assertEqual(len(app.echarts_chart), 2)
         click(app, "estimation")
@@ -2358,7 +2465,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         pd.testing.assert_series_equal(select_model.call_args.args[0], sample)
         click(app, "precision")
         click(app, "distributions")
-        self.assertIsNone(app.selectbox(key="side").value)
+        self.assertEqual(app.selectbox(key="side").value, "Long spread")
         self.assertNotIn("Observed", plotted(app.echarts_chart(key="conditional_path")).set_index("index"))
         app.checkbox(key="pc_overlay").check().run()
         path = plotted(app.echarts_chart(key="conditional_path")).set_index("index")
@@ -2372,9 +2479,10 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "run_passage")
         click(app, "next_bonds")
         self.assertEqual(app.title[0].value, "Bond Selection & Carry")
-        self.assertIsNone(app.selectbox(key="side").value)
+        self.assertEqual(app.selectbox(key="side").value, "Long spread")
         click(app, "execution")
-        select(app, "Direction", "Long spread")
+        self.assertEqual(app.selectbox(key="side").value, "Long spread")
+        app.number_input(key="carry").set_value(.5).run()
         select(app, "Stop type", "No stop")
         select(app, "Size rule", "One unit")
         click(app, "evaluate")
@@ -2418,8 +2526,18 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertEqual(app.button(key="next_spread").label, "View spread")
         self.assertIn("execution_result", state)
         click(app, "hedge")
+        self.assertEqual(state["carry"], .5)
+        select(app, "Direction", "Short spread")
+        self.assertNotIn("execution_result", state)
+        self.assertNotIn("carry", state)
+        self.assertIs(state["confirmed"], confirmed)
+        self.assertIs(state["fit"], fit)
+        click(app, "distributions")
+        self.assertEqual(app.selectbox(key="side").value, "Short spread")
+        click(app, "hedge")
         app.checkbox(key="pc_restrict").check().run()
-        for key in ("confirmed", "tests", "fit", "selection", "side", "passage_result", "execution_result"):
+        self.assertIsNone(app.selectbox(key="side").value)
+        for key in ("confirmed", "tests", "fit", "selection", "passage_result", "execution_result"):
             self.assertNotIn(key, state)
 
 

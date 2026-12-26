@@ -403,6 +403,7 @@ def drop_keys(*prefixes):
 
 def clear_confirmation():
     state.pop("confirmed", None)
+    state.pop("side", None)
     schedule = state.get("pca_schedule")
     if schedule and schedule[1] == "confirmed spread" and page != "sources":
         state.panel["equal_time"] = False
@@ -510,8 +511,6 @@ def clear_forecast():
 
 def clear_derived():
     drop_keys("bond_cash")
-    if "confirmed" not in state:
-        state.pop("side", None)
     for key in ("fit", "simulation", "simulations", "parameter", "refit_seed",
                 "forecast", "forward_count", "forward_seed", "ou_draws", "detail_horizon", "use_stationary",
                 "passage_result", "passage_target", "passage_stop", "passage_view", "passage_count",
@@ -585,7 +584,9 @@ def context_line():
     if page == "sources" or "panel" not in state:
         return
     panel = state.panel
-    if "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
+    if page == "maturities" and (view := complete_view()):
+        st.markdown(f"**{trade_context(view, panel)}**")
+    elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
         st.caption(f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}")
     else:
@@ -752,7 +753,7 @@ def analysis_dates(sample):
 def screen():
     confirmed = state.confirmed
     full = confirmed["series"]
-    read_only = page in ("factors", "idea")
+    read_only = page in ("factors", "idea", "maturities")
     identity = (confirmed["identity"], breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
     if identity != state.get("inputs"):
         if read_only:
@@ -824,7 +825,7 @@ def chart_period(frame):
     return f"{frequency} · {period(frame)}"
 
 
-def dated_chart(values, label, key=None, *, right=None, height=310, limits=None):
+def dated_chart(values, label, key=None, *, right=None, height=310, limits=None, selected=None):
     """Leave a break in the displayed line wherever observation periods are missing."""
     dates = values.index
     frequency = state.panel["frequency"]
@@ -837,7 +838,7 @@ def dated_chart(values, label, key=None, *, right=None, height=310, limits=None)
         if gaps.any():
             blank = dates[:-1][gaps] + pd.Timedelta(days=1)
             values = values.reindex(dates.union(blank))
-    figure = diagnostics.timeline(values, label, right)
+    figure = diagnostics.timeline(values, label, right, selected=selected)
     if limits:
         figure["yAxis"].update(min=limits[0], max=limits[1])
     pca_chart(figure, " and ".join(values.columns) + " by observation date", height, key=key)
@@ -866,6 +867,10 @@ def profile_chart(panel, values, label, key, *, bars=True):
     elif panel["market"] == "Sovereign CDS":
         axis = "Issuer"
     figure = diagnostics.profile(values, axis, label, bars)
+    if key == "pc_residuals":
+        line = figure["series"][0]
+        line.update(barWidth="40%", itemStyle=dict(color="#b1b4b8", borderColor=diagnostics.INK, borderWidth=1))
+        line["markLine"]["lineStyle"].update(color=diagnostics.INK, width=1.5)
     pca_chart(figure, f"{label} by {axis.lower()}", key=key)
 
 
@@ -1179,9 +1184,7 @@ def show_idea(panel, b):
         return
 
     name, direction = factor_name(view), state.pc_direction
-    n = required_legs(view) - 1
-    hedge = "No earlier factors to hedge" if not n else "Hedge Factor 1" if n == 1 else f"Hedge Factors 1–{n}"
-    st.markdown(f"**{name} · {direction} · {hedge}**")
+    st.markdown(f"**{trade_context(view)}**")
     sign = FACTOR_DIRECTIONS[direction]
     loading = b["loadings"][view]
     move = loading * (sign * table.at[view, "SD"])
@@ -1203,6 +1206,21 @@ def required_legs(view):
     return 4 if view == CONDOR else 1 if view == DIRECTIONAL else int(view[2:])
 
 
+def trade_context(view, panel=None):
+    if not view.startswith("PC"):
+        return view
+    legs = required_legs(view)
+    parts = [factor_name(view), state.pc_direction]
+    if panel:
+        names = {1: "Single instrument"}
+        if panel["ordered"]:
+            names = {1: "Outright", 2: "Spread", 3: "Butterfly", 4: "Condor"}
+        parts.append(names.get(legs, f"{legs}-instrument basket"))
+    hedges = {1: "No earlier factors to hedge", 2: "Hedge Factor 1", 3: "Hedge Factors 1 and 2"}
+    parts.append(hedges.get(legs, f"Hedge Factors 1–{legs - 1}"))
+    return " · ".join(parts)
+
+
 def leg_input(panel, view):
     n = required_legs(view)
     names = list(panel["levels"])
@@ -1211,6 +1229,35 @@ def leg_input(panel, view):
     if not selected or (n and len(selected) != n):
         return []
     return [name for name in names if name in selected]
+
+
+def relative_value_table(panel, current):
+    labels = np.sign(current).map({-1: "Rich", 0: "Neutral", 1: "Cheap"})
+    table = pd.DataFrame({"Maturity": panel["meta"].Maturity.map(tenor),
+                          "Residual (bp)": current, "Relative value": labels})
+    colors = {"Rich": "background-color: #faebdd; color: #733b14",
+              "Cheap": "background-color: #e2effa; color: #18476e", "Neutral": ""}
+    st.dataframe(table.style.apply(lambda col: col.map(colors), subset=["Relative value"]),
+                 column_config={"Residual (bp)": st.column_config.NumberColumn(format="%+.2f"),
+                                "Relative value": st.column_config.TextColumn(help="Relative to the reconstructed curve.")},
+                 hide_index=True, row_height=28, alt="Yield residuals and value relative to the reconstructed curve")
+
+
+def residual_history(residual, date, unit, tolerance):
+    name = st.selectbox("Residual history", list(residual), key="pc_residual_history", persist_state="session")
+    series = residual[name]
+    if series.abs().max() <= tolerance[name]:
+        series = pd.Series(0., index=series.index, name=name)
+    value, sd = series.at[date], series.std(ddof=1)
+    z = (value - series.mean()) / sd if np.isfinite(sd) and sd > tolerance[name] else np.nan
+    label = f"Residual ({unit})"
+    dated_chart(series.to_frame(), label, "pc_history_chart", height=245, selected=date)
+    st.caption(f"Selected observation · {date:%Y-%m-%d}")
+    summary = pd.DataFrame([[value, sd, z]], columns=[label, f"Historical SD ({unit})", "Z-score"])
+    formats = ("%+.2f", "%.2f", "%+.2f") if unit == "bp" else ("%+.4g", "%.4g", "%+.2f")
+    st.dataframe(summary, hide_index=True, row_height=28, placeholder="—",
+                 column_config={c: st.column_config.NumberColumn(format=f) for c, f in zip(summary, formats)},
+                 alt=f"{name} residual at the selected date and full-sample dispersion")
 
 
 def show_residuals(panel, b):
@@ -1229,34 +1276,45 @@ def show_residuals(panel, b):
         state.pc_projection = (k, *pca.reconstruct(b, k))
     _, fitted, residual = state.pc_projection
     x, unit = b["x"], panel["unit"]
-    date = sampled_date("Display date", x.index[::-1], "pc_display_date")
-    st.subheader(f"Residuals after {k} factor{'s' if k != 1 else ''}")
-    profile_chart(panel, residual.loc[date].to_frame("Residual"), f"Residual ({unit})", "pc_residuals")
+    if unit == "%":
+        unit = "percentage points"
+    count = ("Zero", "One", "Two", "Three")[k] if k <= 3 else k
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.subheader(f"{count}-factor residuals")
+        date = sampled_date("Display date", x.index[::-1], "pc_display_date")
     interval = f"{date:%Y-%m-%d}"
     if b["changes"]:
         previous = b["levels"].index[x.index.get_loc(date)]
-        interval = f"Unusual moves from {previous:%Y-%m-%d} to {date:%Y-%m-%d}"
-    st.caption(f"{panel['frequency'] or 'Frequency unknown'} · {interval} · Observed minus reconstructed "
-               f"· End date (as of) {panel['asof']:%Y-%m-%d}")
+        interval = f"{previous:%Y-%m-%d} to {date:%Y-%m-%d}"
+        st.caption(f"Quote changes · {interval}")
     if k == 0:
-        st.caption("With no retained factors, each residual measures deviation from the sample mean.")
+        st.caption("Residuals measure deviations from the sample mean.")
     if view == DIRECTIONAL:
         st.caption("The selected bond retains directional risk.")
-    if not b["changes"] and panel["market"] == "Yield curve":
-        st.caption("For comparable fixed-coupon bonds, positive residuals suggest relative cheapness "
-                   "and negative ones relative richness, conditional on the retained factors.")
+
+    # Ignore roundoff from subtracting reconstructed quotes at the original quote scale.
+    tolerance = 32 * np.finfo(float).eps * x.abs().max()
+    current = residual.loc[date]
+    current = current.mask(current.abs() <= tolerance, 0.)
+    profile_chart(panel, current.to_frame("Residual"), f"Residual ({unit})", "pc_residuals")
+    if panel["market"] == "Yield curve" and not b["changes"]:
+        relative_value_table(panel, current)
+    if view and view != EXISTING:
+        leg_input(panel, view)
+
     with st.expander("Observed and reconstructed quotes", key="pc_curves", on_change="rerun") as curves:
         if curves.open:
             values = pd.DataFrame({"Observed": x.loc[date], "Reconstructed": fitted.loc[date]})
-            profile_chart(panel, values, f"{panel['mode']} ({unit})", "pc_curve", bars=False)
-            st.caption(f"{interval} · Retained factors {k}")
+            label = "Yield" if panel["market"] == "Yield curve" else "Quote"
+            if b["changes"]:
+                label += " change"
+            quote_unit = unit if b["changes"] else panel["unit"]
+            profile_chart(panel, values, f"{label} ({quote_unit})", "pc_curve", bars=False)
+            basis = "the retained factors" if k else "the sample mean"
+            st.caption(f"{interval} · Reconstruction uses {basis}. Residuals are observed minus reconstructed values.")
     with st.expander("Individual residual history", key="pc_history", on_change="rerun") as history:
         if history.open:
-            name = st.selectbox("Residual history", list(x), key="pc_residual_history", persist_state="session")
-            history_chart(residual[name], unit)
-            st.text(diagnostics.summary(residual[name]))
-    if view and view != EXISTING:
-        return leg_input(panel, view)
+            residual_history(residual, date, unit, tolerance)
 
 
 def describe_position(series, panel):
@@ -1346,17 +1404,47 @@ def basis_label(draft):
     return "Restricted PCA" if draft["local"] is not None else "Broad PCA"
 
 
+def hedge_direction(draft):
+    view, risk = draft["view"], draft["risk"]["1 SD"]
+    sign = FACTOR_DIRECTIONS.get(state.get("pc_direction"))
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        side = direction_input()
+        if not sign or view not in risk or draft["external"] or draft["pending"]:
+            return side
+        # The signed one-SD exposures always refer to the broad PCA, even for a restricted hedge.
+        move = sign * risk[view]
+        if not np.isfinite(move) or abs(move) <= np.sqrt(np.finfo(float).eps) * risk.abs().max():
+            return side
+        suggestion = "Long spread" if move > 0 else "Short spread"
+        unit = diagnostics.change_unit(draft["position"])
+        st.badge(f"Suggested · {suggestion}", color="green",
+                 help=f"The {factor_name(view)} scenario moves the reference spread by {move:+.4g} {unit}. "
+                      "This checks exposure to your view and does not forecast profit.")
+    if side and side * move < 0:
+        st.caption(f":orange[This position takes the opposite exposure to your {factor_name(view)} view.]")
+    return side
+
+
 def show_position(panel, b, draft):
     weights, legs, anchor = draft["weights"], draft["legs"], draft["anchor"]
     w = weights[legs]
     st.caption(f"{basis_label(draft)} · Gross {abs(w).sum():.6g} · Largest |weight| {abs(w).max():.6g}")
     if anchor is not None:
-        st.caption(f"Anchor {anchor} {w[anchor]:+.7g} · {len(legs)-1} leading factors hedged. "
-                   "Reference signs leave trade direction open.")
+        st.caption(f"Anchor {anchor} {w[anchor]:+.7g} · {len(legs)-1} leading factors hedged.")
         if len(legs) in (2, 3) and (w.drop(anchor) * w[anchor] >= 0).any():
             st.warning("At least one other coefficient does not have the opposite sign to the anchor.")
-    st.dataframe(w.rename(f"Signed weight ({panel['unit']} per quote unit)").to_frame(),
-                 alt="Selected instruments in panel order with signed reference coefficients")
+    reference = st.container()
+    side = hedge_direction(draft)
+    if panel["market"] == "Yield curve":
+        table = pd.DataFrame({"Maturity": panel["meta"].loc[legs, "Maturity"].map(tenor), "Yield coefficient": w})
+        if side:
+            table["Bond position"] = (-side * np.sign(w)).map({1: "Long", -1: "Short", 0: "—"})
+        reference.dataframe(table, hide_index=True, row_height=28,
+                            column_config={"Yield coefficient": st.column_config.NumberColumn(format="%+.5f")},
+                            alt="Reference yield coefficients and bond positions for the selected direction")
+    else:
+        reference.dataframe(w.rename(f"Signed weight ({panel['unit']} per quote unit)").to_frame(),
+                            alt="Selected instruments in panel order with signed reference coefficients")
     formula = " ".join(f"{weight:+.7g} × {name}" for name, weight in w.items())
     st.text(f"P = {formula} {-(weights @ b['center']):+.7g}")
     with st.expander("Quote coefficients and level origins"):
@@ -1628,7 +1716,7 @@ def show_hedge(panel, b):
     draft = candidate_weights(panel, b, view, legs)
     if draft is None:
         return
-    show_position(panel, b, draft)
+    position = st.container()
     if st.checkbox("Hedge against external series", key="pc_external_on", persist_state="session", on_change=revoke):
         draft.update(series=None, external=None, pending=True)
         try:
@@ -1638,6 +1726,8 @@ def show_hedge(panel, b):
                 clear_confirmation()
                 state.pop("pc_residual", None)
             st.warning(str(exc))
+    with position:
+        show_position(panel, b, draft)
 
 
 def confirm_position(panel, draft):
@@ -1898,7 +1988,8 @@ def position(series):
 def direction_input():
     sides = {"Long spread": 1, "Short spread": -1}
     if page != "precision":
-        st.selectbox("Direction", list(sides), index=None, placeholder="No position",
+        placeholder = "Select direction" if page == "hedge" else "No position"
+        st.selectbox("Direction", list(sides), index=None, placeholder=placeholder,
                      key="side", width=265, persist_state="session", on_change=change_direction)
     return sides.get(state.get("side"))
 
