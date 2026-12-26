@@ -26,8 +26,10 @@ PAGES = {
         "See how much variation each component explains and how each maturity responds to it. "
         "Decide which movements have an economic interpretation."),
     "factors": ("Principal Component Analysis", "Factor Histories",
-        "Compare the current value of each factor with its history. Choose the movement you want "
-        "to investigate."),
+        "Compare each score with its full history. In Changes mode, Latest change is the latest centred "
+        "factor movement. Half-life is the time for the expected gap to the fitted equilibrium to halve. "
+        "A finite estimate alone cannot establish mean reversion. Factors are uncorrelated over the full "
+        "PCA sample but can move together over shorter periods. Choose your view below."),
     "external": ("Principal Component Analysis", "External Variables",
         "Check whether a factor has moved with another market or an economic variable. This "
         "comparison leaves the position unchanged."),
@@ -520,8 +522,8 @@ def clear_results():
         state.pop(key, None)
 
 
-def observation_unit(series):
-    frequency = series.attrs["frequency"]
+def observation_unit(series, frequency=None):
+    frequency = frequency or series.attrs["frequency"]
     if frequency == "Daily" and series.index.day_of_week.max() >= 5:
         return "observations"
     return PERIODS[frequency]
@@ -749,6 +751,8 @@ def screen():
     full = confirmed["series"]
     identity = (confirmed["identity"], breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
     if identity != state.get("inputs"):
+        if page == "factors":
+            return None, "Review the confirmed position on Spread."
         reset_source()
         state.inputs = identity
         state.tests = {}
@@ -761,12 +765,16 @@ def screen():
     history = st.container() if page == "spread" else None
     sample = select_period(full)
     bounds = None if sample is None else full.index.slice_locs(sample.index[0], sample.index[-1])
-    if bounds != state.get("bounds"):
-        if "bounds" in state:
-            state.pop("side", None)
-        state.bounds = bounds
-        clear_results()
-    tests = selected_tests(sample) if sample is not None else (None, None)
+    if page == "factors":
+        # Check navigation against the current clock using only existing spread results.
+        tests = state.tests.get((bounds, False), (None, None))
+    else:
+        if bounds != state.get("bounds"):
+            if "bounds" in state:
+                state.pop("side", None)
+            state.bounds = bounds
+            clear_results()
+        tests = selected_tests(sample) if sample is not None else (None, None)
     evidence, reason = diagnostics.stationarity_gate(tests, state.splits, bounds)
     if state.splits is None:
         reason = state.detector_error
@@ -774,7 +782,7 @@ def screen():
             reason = "AR mBIC unavailable · " + reason
     elif sample is not None and not time_ready(sample):
         reason = "Check frequency and gaps on Sources or select a regular period on Spread."
-    if reason and "selection" in state:
+    if reason and "selection" in state and page != "factors":
         clear_results()
     if history is not None:
         with history:
@@ -811,7 +819,7 @@ def chart_period(frame):
     return f"{frequency} · {period(frame)}"
 
 
-def dated_chart(values, label, key=None, *, right=None, height=310):
+def dated_chart(values, label, key=None, *, right=None, height=310, limits=None):
     """Leave a break in the displayed line wherever observation periods are missing."""
     dates = values.index
     frequency = state.panel["frequency"]
@@ -825,6 +833,8 @@ def dated_chart(values, label, key=None, *, right=None, height=310):
             blank = dates[:-1][gaps] + pd.Timedelta(days=1)
             values = values.reindex(dates.union(blank))
     figure = diagnostics.timeline(values, label, right)
+    if limits:
+        figure["yAxis"].update(min=limits[0], max=limits[1])
     pca_chart(figure, " and ".join(values.columns) + " by observation date", height, key=key)
 
 
@@ -888,10 +898,10 @@ def rolling_chart(y, x, key):
     history_chart(values.rename(f"{y.name} vs {x.name}"), "correlation")
 
 
-def pair_inputs(names, key):
+def pair_inputs(names, key, labels=("Horizontal axis", "Vertical axis")):
     with st.container(horizontal=True):
-        x = st.selectbox("Horizontal axis", names, key=key + "_x", format_func=factor_name, persist_state="session")
-        y = st.selectbox("Vertical axis", [i for i in names if i != x], key=key + "_y",
+        x = st.selectbox(labels[0], names, key=key + "_x", format_func=factor_name, persist_state="session")
+        y = st.selectbox(labels[1], [i for i in names if i != x], key=key + "_y",
                          format_func=factor_name, persist_state="session")
     return x, y
 
@@ -1043,48 +1053,71 @@ def view_input(panel, b):
 
 
 def show_factors(panel, b):
-    factors, unit = b["factors"], panel["unit"]
-    if factors:
-        solo = st.selectbox("Inspect one factor", factors, index=None, key="pc_solo", persist_state="session",
-                            format_func=factor_name, placeholder="Leading factors", width=250)
-        shown = [solo] if solo else factors[:3]
-        right = f"Score ({unit})" if panel["market"] == "Yield curve" and len(shown) == 3 else None
-        values = b["scores"][shown].rename(columns=factor_name)
-        dated_chart(values, f"Score ({unit})", "pc_histories_chart", right=right, height=375 if solo else 320)
-        st.caption(f"{chart_period(values)} · Raw factor scores. Circles mark the last observation.")
-        if b["changes"]:
-            st.caption("Level OU monitoring requires a levels PCA.")
-        elif time_ready(b["levels"]):
-            monitor_factors(panel, b)
-        else:
-            st.caption("OU monitoring requires a frequency and a regular time step. Check sampling on Sources.")
+    if b["factors"]:
+        factor_history_chart(panel, b)
+        monitor_factors(panel, b)
+        if len(b["factors"]) > 1:
+            factor_correlations(b["scores"][b["factors"]])
     view_input(panel, b)
 
 
+@st.fragment
+def factor_history_chart(panel, b):
+    factors, unit = b["factors"], panel["unit"]
+    solo = st.selectbox("Inspect one factor", factors, index=None, key="pc_solo", persist_state="session",
+                        format_func=factor_name, placeholder="Leading factors", width=250)
+    shown = [solo] if solo else factors[:3]
+    right = f"Score ({unit})" if panel["market"] == "Yield curve" and len(shown) == 3 else None
+    values = b["scores"][shown].rename(columns=factor_name)
+    dated_chart(values, f"Score ({unit})", "pc_histories_chart", right=right, height=375 if solo else 320)
+    st.caption(f"{chart_period(values)} · Raw factor scores. Circles mark the last observation.")
+
+
 def monitor_factors(panel, b):
-    clock, unit = PERIODS[panel["frequency"]], panel["unit"]
-    st.subheader("Factor monitoring")
-    with st.container(horizontal=True):
-        horizon = st.number_input(f"Horizon ({clock})", 1, value=1, key="pc_horizon", persist_state="session")
-        threshold = st.number_input("Inspect if |expected change / SD| ≥", 0., value=None, key="pc_threshold",
-                                    persist_state="session", placeholder="Optional")
-    if state.get("pc_monitor", ())[:2] != (horizon, threshold):
-        state.pc_monitor = (horizon, threshold, pca.monitor(b, horizon, threshold))
-    table = state.pc_monitor[2].rename(index=factor_name)
-    columns = ["Current", "Z", "OU mean", "Half-life", "Change / SD"]
-    if threshold is not None:
-        columns.append("Inspect")
-    primary = table.reindex(columns=columns)
-    labels = [f"Current ({unit})", "Distance (SD)", f"OU mean ({unit})", f"Half-life ({clock})", "Change / SD"]
-    config = {col: st.column_config.NumberColumn(label, format="%.4g") for col, label in zip(columns, labels)}
-    st.dataframe(primary, placeholder="—", column_config=config, alt="Factor scores and exploratory OU estimates")
-    for pc, error in table.Reason[table.Reason != ""].items():
-        st.caption(f"{pc} · {error}")
-    st.caption("Distance uses the historical mean. Change / SD divides the expected change by its conditional SD.")
-    with st.expander("OU forecast details"):
-        detail = table.reindex(columns=["SD", "Expected change", "Conditional SD"])
-        st.caption(f"All values in {unit}. Each equilibrium is fitted freely for monitoring only.")
-        st.dataframe(detail, placeholder="—", alt="Sample SD, expected change and conditional risk by factor")
+    st.subheader("Summary statistics")
+    unit, levels = panel["unit"], b["levels"]
+    if "pc_summary" not in state:
+        state.pc_summary = pca.monitor(b, estimate_ou=time_ready(levels))
+    table = state.pc_summary.rename(index=factor_name)
+    current = "Latest change" if b["changes"] else "Current"
+    labels = {"Current": f"{current} ({unit})", "SD": f"Std. dev. ({unit})", "Z": "Z-score"}
+    if "OU mean" in table:
+        freq = panel["frequency"]
+        clock = observation_unit(levels, freq) if data.regular(levels.index, freq) else "observations"
+        labels.update({"OU mean": f"OU mean ({unit})", "Half-life": f"Half-life ({clock})"})
+    config = {name: st.column_config.NumberColumn(format="%.2f" if key == "Z" else "%.4g")
+              for key, name in labels.items()}
+    st.dataframe(table[list(labels)].rename(columns=labels), placeholder="—", row_height=28,
+                 column_config=config, alt="Summary statistics for all identifiable factors")
+    if "OU mean" in table:
+        st.caption("Z-scores use the historical mean of zero. The OU model estimates its own equilibrium and half-life.")
+        for pc, error in table.Reason[table.Reason != ""].items():
+            st.caption(f"{pc} · {error}")
+    elif not b["changes"]:
+        st.caption("OU estimates require a known frequency. For irregular intervals, select equal observation time on Sources.")
+
+
+@st.fragment
+def factor_correlations(scores):
+    st.subheader("Correlation between factors")
+    months = st.number_input("Window (months)", 1, value=6, width=180, key="pc_roll_months", persist_state="session")
+    dates, matrix = pca.recent_correlations(scores, months)
+    st.caption(period(scores.loc[dates]))
+    if len(dates) == len(scores):
+        st.info("This window includes the entire history. Choose a shorter window to examine a subperiod.")
+        return
+    if matrix is None:
+        st.info("At least three observations are needed in the selected window.")
+    else:
+        correlation_matrix(matrix.rename(index=factor_name, columns=factor_name), "Recent factor correlations")
+    with st.expander("Rolling correlation", key="pc_roll", on_change="rerun") as rolling:
+        if rolling.open:
+            x, y = pair_inputs(list(scores), "pc_rolling", ("First factor", "Second factor"))
+            series = pca.rolling_factors(scores[[x, y]], months)
+            if series.notna().any():
+                dated_chart(series.to_frame(), "Correlation", "pc_rolling_chart", limits=(-1, 1), height=245)
+            else:
+                st.info("No complete window has three observations and variation in both factors.")
 
 
 def required_legs(view):
@@ -1465,12 +1498,6 @@ def hedge_details(panel, b, draft):
     with st.expander("Changing sensitivities", key="pc_blocks", on_change="rerun") as blocks:
         if blocks.open:
             block_comparison(panel, b, draft, pc)
-    if len(factors) >= 2:
-        with st.expander("Rolling factor correlations", key="pc_roll", on_change="rerun") as rolling:
-            if rolling.open:
-                x, y = pair_inputs(factors, "pc_rolling")
-                rolling_chart(b["scores"][y].rename(factor_name(y)), b["scores"][x].rename(factor_name(x)),
-                              "pc_roll_window")
     with st.expander("Scenarios", key="pc_scenarios", on_change="rerun") as scenarios:
         if scenarios.open:
             if draft["external"]:
@@ -1572,6 +1599,11 @@ def correlation_color(r):
     return f"background-color: hsl({hue}, 75%, {100 - 14 * abs(r):.1f}%); color: {diagnostics.INK}"
 
 
+def correlation_matrix(matrix, alt):
+    st.dataframe(matrix.style.apply(lambda col: col.map(correlation_color)), row_height=28, placeholder="—",
+                 column_config={c: st.column_config.NumberColumn(format="%.2f") for c in matrix}, alt=alt)
+
+
 def show_individual(panel):
     levels = panel["levels"]
     if panel["market"] == "Yield curve":
@@ -1585,10 +1617,7 @@ def show_individual(panel):
     show_history(describe_position(levels[name].copy(), panel))
     with st.expander("Correlation matrix", key="pc_correlations", on_change="rerun") as correlations:
         if correlations.open:
-            matrix = state.basis["x"].corr(method="pearson")
-            st.dataframe(matrix.style.apply(lambda col: col.map(correlation_color)), row_height=28,
-                         column_config={c: st.column_config.NumberColumn(format="%.2f") for c in matrix},
-                         alt="Pearson correlations between PCA input series")
+            correlation_matrix(state.basis["x"].corr(method="pearson"), "Pearson correlations between PCA input series")
     compare_series(panel)
 
 
@@ -2542,7 +2571,7 @@ def load_pca():
             raise ValueError(f"{exc} Check the selected quotes, their units and the date range.") from exc
     elif panel["equal_time"] != old["equal_time"]:
         clear_results()
-        state.pop("pc_monitor", None)
+        state.pop("pc_summary", None)
     state.panel = panel
 
 

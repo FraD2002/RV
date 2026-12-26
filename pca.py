@@ -109,7 +109,8 @@ _EPS = np.finfo(float).eps
 
 def _constant(x, scale):
     """Range indistinguishable from roundoff at the scale of the observations."""
-    return x.max() - x.min() <= 8 * _EPS * scale
+    span = np.ptp(x, axis=0) if isinstance(x, np.ndarray) else x.max() - x.min()
+    return span <= 8 * _EPS * scale
 
 
 def fit(levels, changes=False):
@@ -178,31 +179,25 @@ def reconstruct(b, k):
     return fitted, b["x"] - fitted
 
 
-def monitor(b, horizon, threshold=None):
-    """Screen level factors independently of any trade model."""
-    if b["changes"]:
-        raise ValueError("OU monitoring requires a level PCA.")
-    if not np.isfinite(horizon) or horizon <= 0:
-        raise ValueError("The horizon must be finite and positive.")
-    if threshold is not None and (not np.isfinite(threshold) or threshold < 0):
-        raise ValueError("Use a finite nonnegative threshold.")
-    rows = {}
-    for factor in b["factors"]:
-        y = b["scores"][factor]
-        last, sd = y.iloc[-1], y.std()
-        row = rows[factor] = {"Current": last, "SD": sd, "Z": (last - y.mean()) / sd, "Reason": ""}
+def monitor(b, *, estimate_ou=True):
+    """Describe each identifiable score over the full sample, then fit eligible levels."""
+    scores = b["scores"][b["factors"]]
+    current, sd = scores.iloc[-1], scores.std(ddof=1)
+    z = (current - scores.mean()) / sd.where(np.isfinite(sd) & (sd > 0))
+    table = pd.DataFrame({"Current": current, "SD": sd, "Z": z}).rename_axis("Factor")
+    if b["changes"] or not estimate_ou:
+        return table
+
+    table["OU mean"] = table["Half-life"] = np.nan
+    table["Reason"] = ""
+    for factor, series in scores.items():
         try:
-            ou = models.fit_ou(y)
-            forecast, _ = models.conditional_distributions(ou, last, horizon)
-        except ValueError as error:
-            row["Reason"] = str(error)
-            continue
-        change, scale = forecast["change"][0], forecast["sd"][0]
-        row.update({"OU mean": ou["mu"], "Half-life": ou["half_life"],
-                    "Expected change": change, "Conditional SD": scale, "Change / SD": change / scale})
-        if threshold is not None:
-            row["Inspect"] = abs(change / scale) >= threshold
-    return pd.DataFrame.from_dict(rows, orient="index").rename_axis("Factor")
+            fit = models.fit_ou(series)
+        except (ValueError, ArithmeticError) as error:
+            table.at[factor, "Reason"] = str(error)
+        else:
+            table.loc[factor, ["OU mean", "Half-life"]] = fit["mu"], fit["half_life"]
+    return table
 
 
 def _solve(matrix, rhs):
@@ -348,6 +343,42 @@ def regress(y, x, start=None):
         raise ValueError("The fitted relationship is numerically unstable.")
     return dict(y=pair.y, x=pair.x, n=len(pair), slope=slope, intercept=intercept, corr=corr,
                 r2=corr**2, residual=(yc - slope * xc).rename("Residual"))
+
+
+def _score_corr(values, scale):
+    """Centre within the window and mask ranges negligible at the full score scale."""
+    flat = _constant(values, scale)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        corr = np.corrcoef(values, rowvar=False)
+    corr[flat, :] = corr[:, flat] = np.nan
+    return corr
+
+
+def recent_correlations(scores, months):
+    """Return the included score dates and the latest genuine subperiod matrix."""
+    first, last = scores.index[[0, -1]]
+    if months > (last.year - first.year) * 12 + last.month - first.month:
+        return scores.index, None
+    start = last - pd.DateOffset(months=months)
+    recent = scores.loc[scores.index > start]
+    if len(recent) < 3 or len(recent) == len(scores):
+        return recent.index, None
+    matrix = _score_corr(recent.to_numpy(), scores.abs().max().to_numpy())
+    return recent.index, pd.DataFrame(matrix, index=scores.columns, columns=scores.columns)
+
+
+def rolling_factors(pair, months):
+    """Use (date minus calendar months, date] on the two fixed score histories."""
+    dates = pair.index
+    starts = dates.searchsorted(dates - pd.DateOffset(months=months), side="right")
+    first = starts.searchsorted(1)  # Earlier windows start before the score history.
+    values, scale = pair.to_numpy(), pair.abs().max().to_numpy()
+    result = np.full(len(pair), np.nan)
+    for end in range(first, len(pair)):
+        window = values[starts[end]:end + 1]
+        if len(window) >= 3:
+            result[end] = _score_corr(window, scale)[0, 1]
+    return pd.Series(result[first:], index=dates[first:], name="Correlation")
 
 
 def rolling(y, x, window):
