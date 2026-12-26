@@ -40,8 +40,7 @@ PAGES = {
         "Compare observed yields with the curve reconstructed from the retained factors. Choose "
         "the maturities that best express your view."),
     "hedge": ("Trade Construction", "Hedge Ratios",
-        "Set the relative weights of the instruments. Inspect the history of the position those "
-        "weights produce."),
+        "Check the reference weights and their factor sensitivities. Choose a direction for the spread."),
     "exposure": ("Trade Construction", "Factor Exposure",
         "Check which factors explain the position. Compare its exposure with the conventional "
         "hedge on the same instruments."),
@@ -586,6 +585,14 @@ def context_line():
     panel = state.panel
     if page == "maturities" and (view := complete_view()):
         st.markdown(f"**{trade_context(view, panel)}**")
+    elif page == "hedge":
+        view = state.pc_view
+        legs = [name for name in panel["levels"] if name in state.get("pc_legs", [])]
+        names = "–".join(leg_labels(panel, legs))
+        if view.startswith("PC"):
+            st.caption(f"{factor_name(view)} · {state.pc_direction} · {names} {trade_shape(panel, len(legs))}")
+        else:
+            st.caption(f"{view} · {names}" if names else view)
     elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
         st.caption(f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}")
@@ -1206,16 +1213,20 @@ def required_legs(view):
     return 4 if view == CONDOR else 1 if view == DIRECTIONAL else int(view[2:])
 
 
+def trade_shape(panel, n):
+    names = {1: "Single instrument"}
+    if panel["ordered"]:
+        names = {1: "Outright", 2: "Spread", 3: "Butterfly", 4: "Condor"}
+    return names.get(n, f"{n}-instrument basket")
+
+
 def trade_context(view, panel=None):
     if not view.startswith("PC"):
         return view
     legs = required_legs(view)
     parts = [factor_name(view), state.pc_direction]
     if panel:
-        names = {1: "Single instrument"}
-        if panel["ordered"]:
-            names = {1: "Outright", 2: "Spread", 3: "Butterfly", 4: "Condor"}
-        parts.append(names.get(legs, f"{legs}-instrument basket"))
+        parts.append(trade_shape(panel, legs))
     hedges = {1: "No earlier factors to hedge", 2: "Hedge Factor 1", 3: "Hedge Factors 1 and 2"}
     parts.append(hedges.get(legs, f"Hedge Factors 1–{legs - 1}"))
     return " · ".join(parts)
@@ -1347,7 +1358,7 @@ def manual_weights(panel, b, legs):
     return pca.weights(b, pd.Series(signed, index=legs))
 
 
-def candidate_weights(panel, b, view, legs):
+def candidate_weights(panel, b, view, legs, settings):
     if view == EXISTING:
         weights = manual_weights(panel, b, legs)
         return state.get("draft") or make_draft(panel, b, view, legs, weights)
@@ -1362,14 +1373,14 @@ def candidate_weights(panel, b, view, legs):
         if anchor is None:
             return None
         sign = None
-    with st.container(horizontal=True):
-        size = st.number_input(f"{anchor} · {'Anchor scale' if sign else 'Signed coefficient'}", value=1.,
-                               format="%.12g", key="pc_size", persist_state="session", on_change=revoke)
-        if sign and size <= 0:
-            raise ValueError("Use a positive scale for the reference position.")
-        coefficient = (sign or 1) * size
-        restricted = n > 1 and n < len(b["center"]) and st.checkbox(
-            "Refit PCA on selected legs", key="pc_restrict", persist_state="session", on_change=revoke)
+    restricted = 1 < n < len(b["center"]) and settings.checkbox(
+        "Refit PCA on selected legs", key="pc_restrict", persist_state="session", on_change=revoke)
+    control = settings if sign else st
+    size = control.number_input(f"{anchor} · {'Anchor scale' if sign else 'Signed coefficient'}", value=1.,
+                                format="%.12g", key="pc_size", persist_state="session", on_change=revoke)
+    if sign and size <= 0:
+        raise ValueError("Use a positive scale for the reference position.")
+    coefficient = (sign or 1) * size
     if "draft" in state:
         return state.draft
     basis = pca.fit(b["levels"][legs], b["changes"]) if restricted else b
@@ -1407,7 +1418,8 @@ def basis_label(draft):
 def hedge_direction(draft):
     view, risk = draft["view"], draft["risk"]["1 SD"]
     sign = FACTOR_DIRECTIONS.get(state.get("pc_direction"))
-    with st.container(horizontal=True, vertical_alignment="bottom"):
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.markdown("**Direction**", width="content")
         side = direction_input()
         if not sign or view not in risk or draft["external"] or draft["pending"]:
             return side
@@ -1425,36 +1437,71 @@ def hedge_direction(draft):
     return side
 
 
+def leg_labels(panel, legs):
+    if panel["market"] == "Yield curve":
+        return panel["meta"].loc[legs, "Maturity"].map(tenor).tolist()
+    return legs
+
+
+def factor_sensitivities(b, draft, w, axis, labels):
+    view = draft["view"]
+    n = 3 if view == CONDOR else required_legs(view)
+    if not n:
+        return
+    st.subheader("Factor sensitivities", help=(
+        "Change in the reference spread for a one-unit increase in each factor, holding the others fixed."))
+    if draft["local"] is not None:
+        st.caption("Weights hedge the restricted PCA factors. Sensitivities below use the original PCA factors.")
+    factors = b["loadings"].columns[:n]
+    table = b["loadings"].loc[w.index, factors].mul(w, axis=0).reset_index(drop=True)
+    table.loc[len(w)] = draft["risk"].loc[factors, "Exposure"]
+    table = table.rename(columns=factor_name)
+    table.insert(0, axis, [*labels, "Total"])
+    styled = table.style.format(lambda x: f"{x:+.3f}" if round(x, 3) else "0.000", subset=table.columns[1:])
+    st.dataframe(styled, hide_index=True, row_height=28,
+                 alt="Instrument contributions and total reference spread sensitivity to the original factors")
+
+
+def spread_definition(panel, labels, w):
+    yields = panel["market"] == "Yield curve"
+    symbol = "y" if yields else "q"
+    escapes = str.maketrans({c: "\\" + c for c in "#$%&_{}"} | {
+        "\\": r"\textbackslash{}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"})
+    terms = []
+    for label, weight in zip(labels, w):
+        if not weight:
+            continue
+        sign = "-" if weight < 0 else "+" if terms else ""
+        size = np.format_float_positional(abs(weight), precision=5, fractional=abs(weight) >= 1e-5, trim="-")
+        coefficient = "" if size == "1" else size
+        name = label.translate(escapes)
+        terms.append(rf"{sign}{coefficient}\tilde {symbol}_{{\text{{{name}}},t}}")
+    st.subheader("Spread definition")
+    st.latex("P_t = " + " ".join(terms))
+    unit = "basis points" if panel["unit"] == "bp" else panel["unit"]
+    st.caption(f"{'Yields' if yields else 'Quotes'} are expressed in {unit} and centred on their historical means.")
+
+
 def show_position(panel, b, draft):
-    weights, legs, anchor = draft["weights"], draft["legs"], draft["anchor"]
-    w = weights[legs]
-    st.caption(f"{basis_label(draft)} · Gross {abs(w).sum():.6g} · Largest |weight| {abs(w).max():.6g}")
-    if anchor is not None:
-        st.caption(f"Anchor {anchor} {w[anchor]:+.7g} · {len(legs)-1} leading factors hedged.")
-        if len(legs) in (2, 3) and (w.drop(anchor) * w[anchor] >= 0).any():
-            st.warning("At least one other coefficient does not have the opposite sign to the anchor.")
+    legs, anchor = draft["legs"], draft["anchor"]
+    w = draft["weights"][legs]
+    labels = leg_labels(panel, legs)
+    yields = panel["market"] == "Yield curve"
+    axis = "Maturity" if yields else "Instrument"
+    st.subheader("PCA-neutral weights" if anchor is not None and len(legs) > 1 else "Reference weights")
+    if anchor is not None and len(legs) in (2, 3) and (w.drop(anchor) * w[anchor] >= 0).any():
+        st.warning("At least one other coefficient does not have the opposite sign to the anchor.")
     reference = st.container()
     side = hedge_direction(draft)
-    if panel["market"] == "Yield curve":
-        table = pd.DataFrame({"Maturity": panel["meta"].loc[legs, "Maturity"].map(tenor), "Yield coefficient": w})
-        if side:
-            table["Bond position"] = (-side * np.sign(w)).map({1: "Long", -1: "Short", 0: "—"})
-        reference.dataframe(table, hide_index=True, row_height=28,
-                            column_config={"Yield coefficient": st.column_config.NumberColumn(format="%+.5f")},
-                            alt="Reference yield coefficients and bond positions for the selected direction")
-    else:
-        reference.dataframe(w.rename(f"Signed weight ({panel['unit']} per quote unit)").to_frame(),
-                            alt="Selected instruments in panel order with signed reference coefficients")
-    formula = " ".join(f"{weight:+.7g} × {name}" for name, weight in w.items())
-    st.text(f"P = {formula} {-(weights @ b['center']):+.7g}")
-    with st.expander("Quote coefficients and level origins"):
-        table = pd.DataFrame({"Centre": b["center"], "Isolated +1 move": weights})
-        if draft["benchmark"] is not None:
-            table["Parallel neutral"] = pca.weights(b, draft["benchmark"])
-        st.dataframe(table, column_config={key: st.column_config.NumberColumn(format="%.17g") for key in table},
-                     alt="Fixed centre and effect of each isolated one-unit quote rise")
-    history_chart(draft["position"], panel["unit"])
-    st.caption("Fixed weights applied retrospectively.")
+    coefficient = "Yield coefficient" if yields else "Quote coefficient"
+    table = pd.DataFrame({axis: labels, coefficient: w})
+    if yields:
+        table["Bond position"] = (-(side or 0) * np.sign(w)).map({1: "Long", -1: "Short", 0: "—"})
+    reference.dataframe(table, hide_index=True, row_height=28,
+                        column_config={coefficient: st.column_config.NumberColumn(format="%+.5f")},
+                        alt="Reference coefficients by instrument and bond positions where applicable")
+    factor_sensitivities(b, draft, w, axis, labels)
+    spread_definition(panel, labels, w)
     if panel["market"] in ("FX", "Commodities", "Volatility surface"):
         st.caption("Quote exposure only. Contract sizes, vega and currency P&L require instrument terms.")
 
@@ -1500,6 +1547,8 @@ def show_exposure(panel, b, draft):
     comparisons = {"P": (title, draft["fits"])}
     if draft["external"]:
         st.subheader("Internal basket P")
+    history_chart(draft["position"], unit)
+    st.caption("Fixed weights applied retrospectively.")
     if benchmark is not None:
         try:
             if "conventional" not in draft:
@@ -1533,6 +1582,7 @@ def show_exposure(panel, b, draft):
     regression_table(risk.rename(columns={"1 SD": f"1 SD ({unit})"}), "Signed sensitivities and variance fractions")
     if draft["external"]:
         st.subheader("Final residual e")
+        history_chart(draft["series"], unit)
         st.caption("Regressions on exact matched dates include the effect of the external hedge.")
         table, _ = matched_fits(b, draft["series"])
         regression_table(table, "Final residual regressions on broad factors")
@@ -1695,7 +1745,6 @@ def hedge_external(panel, draft):
     st.text(hedge["formula"])
     st.caption(f"P on {index.name} · {hedge['period']} · R² {hedge['r2']:.3%} · "
                f"Slope in {panel['unit']} per {index.attrs['unit']}. Coefficients fixed across all common dates.")
-    history_chart(hedge["series"], panel["unit"])
     if st.checkbox("Use this residual", key="pc_residual", persist_state="session", on_change=clear_confirmation):
         draft.update(series=hedge["series"], identity=(draft["key"], hedge["identity"]),
                      external=hedge, pending=False)
@@ -1713,14 +1762,18 @@ def show_hedge(panel, b):
             return
     else:
         legs = [name for name in panel["levels"] if name in state.pc_legs]
-    draft = candidate_weights(panel, b, view, legs)
+    position = st.container()
+    settings = st.expander("Advanced settings", key="pc_advanced")
+    with position:
+        draft = candidate_weights(panel, b, view, legs, settings)
     if draft is None:
         return
-    position = st.container()
-    if st.checkbox("Hedge against external series", key="pc_external_on", persist_state="session", on_change=revoke):
+    if settings.checkbox("Hedge against external series", key="pc_external_on",
+                         persist_state="session", on_change=revoke):
         draft.update(series=None, external=None, pending=True)
         try:
-            hedge_external(panel, draft)
+            with settings:
+                hedge_external(panel, draft)
         except ValueError as exc:
             if draft.pop("hedge", None):
                 clear_confirmation()
@@ -1990,6 +2043,7 @@ def direction_input():
     if page != "precision":
         placeholder = "Select direction" if page == "hedge" else "No position"
         st.selectbox("Direction", list(sides), index=None, placeholder=placeholder,
+                     label_visibility="collapsed" if page == "hedge" else "visible",
                      key="side", width=265, persist_state="session", on_change=change_direction)
     return sides.get(state.get("side"))
 
@@ -2784,7 +2838,7 @@ def render_page(sample):
                      confirmed="confirmed" in state)
     elif page != "spread":
         b = state.basis
-        if b["changes"]:
+        if b["changes"] and page != "hedge":
             st.caption(f"{len(b['x']):,} changes between successive observations, dated by the second quote.")
         if b["tied"]:
             st.warning("Tied factors · " + ", ".join(b["tied"]) + ". Only their joint space is identified.")
@@ -2810,6 +2864,8 @@ def next_page():
         view = complete_view()
         if view:
             forward("hedge" if view == EXISTING else "maturities")
+    elif page == "hedge":
+        forward("exposure", "Continue to Factor Exposure")
     elif page == "passage":
         if ("passage_result" in state and not locked("bonds", reason)
                 and state.passage_result["entry_date"] == state.panel["levels"].index[-1]):
@@ -2819,7 +2875,7 @@ def next_page():
     else:
         sequence = {"sources": "structure", "individual": "structure", "structure": "factors",
                     "factors": "idea", "external": "idea", "maturities": "hedge",
-                    "hedge": "exposure", "exposure": "stability",
+                    "exposure": "stability",
                     "spread": "diagnostics", "diagnostics": "estimation", "estimation": "precision",
                     "precision": "distributions", "distributions": "passage", "bonds": "execution"}
         if page in sequence:

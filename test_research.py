@@ -337,6 +337,14 @@ class PCADataChecks(unittest.TestCase):
             self.assertEqual(app.button(key="next_maturities").label, "Asset Selection")
             click(app, "next_maturities")
             self.assertFalse(app.dataframe)
+            app.multiselect(key="pc_legs").set_value(list(levels)).run()
+            click(app, "next_hedge")
+            self.assertIsNone(app.selectbox(key="pc_anchor").value)
+            app.selectbox(key="pc_anchor").select("DGS7").run()
+            app.number_input(key="pc_size").set_value(-2.).run()
+            self.assertEqual(list(app.dataframe[0].value), ["Instrument", "Quote coefficient"])
+            self.assertIn(r"P_t = -2\tilde q_{\text{DGS7},t}", app.latex[0].value)
+            self.assertIn("expressed in %", app.caption[-1].value)
 
             click(app, "sources")
             app.selectbox(key="pca_market").select("Yield curve").run()
@@ -2015,6 +2023,7 @@ class PCAWorkflowChecks(unittest.TestCase):
             click(app, "next_hedge")
             if len(legs) == 4:
                 app.selectbox(key="pc_anchor").select("DGS5").run()
+            self.assertEqual(len(app.dataframe[1].value.columns), 4 if len(legs) == 4 else 2)
             self.assertIsNone(app.selectbox(key="side").value)
             self.assertFalse(any("Suggested" in m.value for m in app.markdown))
             click(app, "idea")
@@ -2069,23 +2078,56 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertAlmostEqual(risk.at["PC3", "Exposure"], -1.25147, places=5)
         self.assertAlmostEqual(state["pc_summary"].at["PC3", "SD"], 2.64170, places=5)
         self.assertAlmostEqual(-risk.at["PC3", "1 SD"], 3.306, places=3)
+        self.assertEqual(app.caption[0].value, "Factor 3 · Decrease · 2Y–5Y–10Y Butterfly")
+        self.assertEqual([s.value for s in app.subheader],
+                         ["PCA-neutral weights", "Factor sensitivities", "Spread definition"])
+        self.assertIn("one-unit increase", app.subheader[1].proto.help)
+        settings, = app.main.expander
+        self.assertEqual(settings.label, "Advanced settings")
+        self.assertFalse(settings.proto.expanded)
+        self.assertEqual([c.key for c in settings.checkbox], ["pc_restrict", "pc_external_on"])
+        self.assertEqual(settings.number_input[0].value, 1.)
+        self.assertFalse(app.echarts_chart)
         self.assertIsNone(app.selectbox(key="side").value)
-        self.assertNotIn("Bond position", app.dataframe[0].value)
+        self.assertTrue(app.dataframe[0].value["Bond position"].eq("—").all())
+        np.testing.assert_allclose(weights[legs], [.39224, -1., .66197], atol=.000005)
+        sensitivities = app.dataframe[1].value
+        self.assertEqual(list(sensitivities), ["Maturity", "Factor 1", "Factor 2", "Factor 3"])
+        self.assertEqual(sensitivities.Maturity.tolist(), ["2Y", "5Y", "10Y", "Total"])
+        v = state["basis"]["loadings"].loc[legs].iloc[:, :3]
+        np.testing.assert_allclose(sensitivities.iloc[:-1, 1:], v.mul(weights[legs], axis=0))
+        np.testing.assert_allclose(sensitivities.iloc[-1, 1:].astype(float), weights[legs] @ v, atol=1e-14)
+        formula = app.latex[0].value
+        self.assertIn(r"P_t = 0.39224\tilde y_{\text{2Y},t} -\tilde y_{\text{5Y},t} "
+                      r"+0.66197\tilde y_{\text{10Y},t}", formula)
         suggestion = next(m for m in app.markdown if "Suggested" in m.value)
         self.assertIn("Long spread", suggestion.value)
         self.assertIn("+3.306 bp", suggestion.proto.help)
         for side, positions in [("Long spread", ["Short", "Long", "Short"]),
                                 ("Short spread", ["Long", "Short", "Long"])]:
-            select(app, "Direction", side)
+            with patch.object(pca, "fit", side_effect=AssertionError):
+                select(app, "Direction", side)
             table = app.dataframe[0].value
             self.assertEqual(table["Bond position"].tolist(), positions)
             np.testing.assert_array_equal(table["Yield coefficient"], weights[legs])
+            pd.testing.assert_frame_equal(app.dataframe[1].value, sensitivities)
+            self.assertEqual(app.latex[0].value, formula)
             pd.testing.assert_series_equal(state["draft"]["series"], spread)
             self.assertEqual(any("opposite exposure" in c.value for c in app.caption), side == "Short spread")
 
         app.checkbox(key="pc_restrict").check().run()
         self.assertIsNone(app.selectbox(key="side").value)
         self.assertIn("+3.305 bp", next(m.proto.help for m in app.markdown if "Suggested" in m.value))
+        restricted = state["draft"]["weights"][legs]
+        self.assertTrue(any("original PCA" in c.value for c in app.caption))
+        np.testing.assert_allclose(app.dataframe[1].value.iloc[-1, 1:].astype(float), restricted @ v)
+        app.number_input(key="pc_size").set_value(0.).run()
+        self.assertTrue(app.warning)
+        self.assertNotIn("draft", state)
+        self.assertTrue(blocked(app, "exposure"))
+        app.number_input(key="pc_size").set_value(2.).run()
+        np.testing.assert_allclose(app.dataframe[0].value["Yield coefficient"], 2 * restricted)
+        self.assertIn(r"-2\tilde y_{\text{5Y},t}", app.latex[0].value)
         click(app, "idea")
         app.selectbox(key="pc_direction").select("Increase").run()
         click(app, "next_maturities")
@@ -2258,6 +2300,8 @@ class PCAWorkflowChecks(unittest.TestCase):
                 click(app, "hedge")
             click(app, "exposure")
             draft = state["draft"]
+            self.assertEqual(len(app.echarts_chart), 7)
+            np.testing.assert_allclose(plotted(app.echarts_chart[0]).iloc[:, 1], draft["position"])
             self.assertEqual(draft["legs"], legs)
             self.assertEqual(draft["weights"]["DGS5"], -1.)
             np.testing.assert_allclose(draft["benchmark"][legs], [.5, -1, .5])
@@ -2363,7 +2407,8 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertFalse(any("Suggested" in m.value for m in app.markdown))
         self.assertIsNone(app.selectbox(key="side").value)
         click(app, "exposure")
-        self.assertEqual(len(app.echarts_chart), 3)
+        self.assertEqual(len(app.echarts_chart), 4)
+        np.testing.assert_allclose(plotted(app.echarts_chart[0]).iloc[:, 1], app.session_state["draft"]["position"])
         click(app, "stability")
         click(app, "pc_confirm")
         state = app.session_state
@@ -2395,8 +2440,10 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "hedge")
         app.checkbox(key="pc_residual").check().run()
         self.assertFalse(any("Suggested" in m.value for m in app.markdown))
+        self.assertFalse(app.echarts_chart)
         self.assertTrue(blocked(app, "bonds"))
         click(app, "exposure")
+        np.testing.assert_allclose(plotted(app.echarts_chart[-1]).iloc[:, 1], state["draft"]["series"])
         self.assertTrue(any("Final residual" in h.value for h in app.subheader))
         click(app, "stability")
         self.assertEqual(len(app.echarts_chart), 4)
