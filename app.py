@@ -16,55 +16,55 @@ import pca
 
 
 PAGES = {
-    "sources": ("Data", "Sources", "1",
+    "sources": ("Data", "Sources",
         "Choose the market, instruments and dates used to estimate the principal components. Check "
         "the units and sampling frequency before continuing."),
-    "individual": ("Data", "Individual Series", "",
+    "individual": ("Data", "Individual Series",
         "Inspect each series on the dates shared by the instruments. Check for gaps, unusual moves "
         "and inconsistent units."),
-    "structure": ("Principal Component Analysis", "Factor Structure", "2–4",
+    "structure": ("Principal Component Analysis", "Factor Structure",
         "See how much variation each component explains and how each maturity responds to it. "
         "Decide which movements have an economic interpretation."),
-    "factors": ("Principal Component Analysis", "Factor Histories", "5–6",
+    "factors": ("Principal Component Analysis", "Factor Histories",
         "Compare the current value of each factor with its history. Choose the movement you want "
         "to investigate."),
-    "external": ("Principal Component Analysis", "External Variables", "",
+    "external": ("Principal Component Analysis", "External Variables",
         "Check whether a factor has moved with another market or an economic variable. This "
         "comparison leaves the position unchanged."),
-    "maturities": ("Trade Construction", "Maturity Selection", "7",
+    "maturities": ("Trade Construction", "Maturity Selection",
         "Compare observed yields with the curve reconstructed from the retained factors. Choose "
         "the maturities that best express your view."),
-    "hedge": ("Trade Construction", "Hedge Ratios", "8",
+    "hedge": ("Trade Construction", "Hedge Ratios",
         "Set the relative weights of the instruments. Inspect the history of the position those "
         "weights produce."),
-    "exposure": ("Trade Construction", "Factor Exposure", "9",
+    "exposure": ("Trade Construction", "Factor Exposure",
         "Check which factors explain the position. Compare its exposure with the conventional "
         "hedge on the same instruments."),
-    "stability": ("Trade Construction", "Hedge Stability", "9",
+    "stability": ("Trade Construction", "Hedge Stability",
         "Check whether the hedge behaved differently in recent months and whether factor "
         "sensitivities changed over time. Confirm the spread to analyse."),
-    "spread": ("Mean Reversion", "Spread", "10",
+    "spread": ("Mean Reversion", "Spread",
         "Choose the period for the confirmed spread. Check for changes in its mean and examine the "
         "evidence for stationarity."),
-    "diagnostics": ("Mean Reversion", "Diagnostics", "10",
+    "diagnostics": ("Mean Reversion", "Diagnostics",
         "Compare the average change and the variability of changes at different starting levels of "
         "the spread."),
-    "estimation": ("Mean Reversion", "Specification & Estimation", "10",
+    "estimation": ("Mean Reversion", "Specification & Estimation",
         "Compare the fitted model with the empirical drift and volatility. Review the parameter "
         "estimates and the evidence behind the model choice."),
-    "precision": ("Mean Reversion", "Precision", "10",
+    "precision": ("Mean Reversion", "Precision",
         "Examine how much the parameter estimates could vary across samples under the fitted "
         "model. The position weights are held fixed."),
-    "distributions": ("Mean Reversion", "Conditional Distributions", "10",
+    "distributions": ("Mean Reversion", "Conditional Distributions",
         "Starting at the last observed spread, compare expected changes and risk across holding "
         "periods."),
-    "passage": ("Mean Reversion", "First Passage Times", "10",
+    "passage": ("Mean Reversion", "First Passage Times",
         "Estimate how long it may take to reach a chosen level and the probability of reaching it "
         "before a given date."),
-    "bonds": ("Trade Implementation", "Bond Selection & Carry", "11–12",
+    "bonds": ("Trade Implementation", "Bond Selection & Carry",
         "Select the bonds, translate the spread weights into face amounts and calculate carry over "
         "the holding period."),
-    "execution": ("Trade Implementation", "Execution Strategies", "",
+    "execution": ("Trade Implementation", "Execution Strategies",
         "Evaluate the direction, size and exit rules you choose. Compare the result with holding "
         "the same side to the horizon."),
 }
@@ -544,12 +544,10 @@ def title(key):
 
 
 def header():
-    group, _, step, help_text = PAGES[page]
+    _, _, help_text = PAGES[page]
     if state.get("panel", {}).get("market") != "Yield curve":
         help_text = help_text.replace("maturity", "instrument").replace("maturities", "instruments")
         help_text = help_text.replace("yields", "quotes").replace("curve reconstructed", "quotes reconstructed")
-    context = f" · Box 3.1 · Step{'s' if '–' in step else ''} {step}" if step else ""
-    st.caption(group + context)
     with st.container(horizontal=True, vertical_alignment="center", wrap=False, key="page_header"):
         st.title(title(page))
         # Native disclosure supports touch and keyboard without a Python rerun.
@@ -1010,46 +1008,28 @@ def show_structure(panel, b):
         pca_chart(figure, "Factor sensitivities in instrument order", key="pc_loadings_chart")
         st.dataframe(loadings, row_height=28, alt="Normalized eigenvectors in chart order",
                      column_config={c: st.column_config.NumberColumn(format="%+.3f") for c in loadings})
-        st.caption("Dimensionless coefficients · Quote response per unit increase in the factor.")
-    factor_details(panel, b)
-
-
-def factor_details(panel, b):
-    factors, v, unit = b["factors"], b["loadings"], panel["unit"]
-    options = ["Quote pairs"]
-    if factors:
-        options.append("One SD moves")
+        st.caption("Each dimensionless coefficient gives the change in one quote for a one-unit increase "
+                   "in that factor, holding all other factors fixed.")
         if panel["market"] == "Volatility surface":
-            options.append("Loading surface")
-        if len(factors) > 1:
-            options.append("Loading pairs")
-    detail = st.selectbox("Inspect", options, index=None, key="pc_detail", persist_state="session")
-    if detail == "One SD moves":
-        moves = v[factors].mul(np.sqrt(b["values"][factors])).rename(columns=factor_name)
-        st.caption(f"Quote moves ({unit}) for a one-standard-deviation increase in each factor.")
-        st.dataframe(moves, alt=f"One SD factor shocks in {unit}")
-    elif detail == "Loading surface":
-        pc = st.selectbox("Loading", factors, format_func=factor_name, key="pc_surface", persist_state="session")
-        grid = pca.surface(v[pc], panel["meta"].Expiry, panel["meta"].Underlying)
-        st.caption("Expiry by underlying tenor (years) · Missing coordinates are blank.")
-        st.dataframe(grid.rename(columns=lambda t: f"{t:g}Y"), placeholder="", alt=f"{factor_name(pc)} loading surface")
-    elif detail == "Loading pairs":
-        x, y = pair_inputs(factors, "pc_loadings")
-        chart = diagnostics.scatter(v[x], v[y], f"{factor_name(x)} loading", f"{factor_name(y)} loading")
-        pca_chart(chart, "Instrument sensitivities to two selected factors", key="pc_loading_pair")
-        st.caption(f"{chart_period(b['x'])} · Each point represents one instrument.")
-    elif detail == "Quote pairs":
-        x, y = pair_inputs(list(b["x"]), "pc_quotes")
-        try:
-            fit = pair_regression(b["x"][y], b["x"][x])
-            relationship(fit, f"{x} ({unit})", f"{y} ({unit})", "pc_quote_pair")
-        except ValueError as exc:
-            st.info(str(exc))
-    with st.expander("Numerical checks"):
-        st.caption(f"Effective rank {b['rank']} of {len(v)} · Sample covariance ({unit}²) · "
-                   "Largest absolute loading positive, ties broken by label.")
-        st.dataframe(b["cov"], alt="Sample covariance of the PCA inputs")
-        st.caption("Maximum numerical errors · " + " · ".join(f"{k} {v:.3g}" for k, v in b["checks"].items()))
+            volatility_loadings(b, panel["meta"])
+
+
+def volatility_loadings(b, meta):
+    factors, v = b["factors"], b["loadings"]
+    with st.expander("Loading surface", key="pc_loading_surface", on_change="rerun") as surface:
+        if surface.open:
+            pc = st.selectbox("Loading", factors, format_func=factor_name, key="pc_surface", persist_state="session")
+            grid = pca.surface(v[pc], meta.Expiry, meta.Underlying)
+            st.caption("Expiry by underlying tenor (years) · Missing coordinates are blank.")
+            st.dataframe(grid.rename(columns=lambda t: f"{t:g}Y"), placeholder="",
+                         alt=f"{factor_name(pc)} loading surface")
+    if len(factors) > 1:
+        with st.expander("Loading pairs", key="pc_loading_pairs", on_change="rerun") as pairs:
+            if pairs.open:
+                x, y = pair_inputs(factors, "pc_loadings")
+                chart = diagnostics.scatter(v[x], v[y], f"{factor_name(x)} loading", f"{factor_name(y)} loading")
+                pca_chart(chart, "Instrument sensitivities to two selected factors", key="pc_loading_pair")
+                st.caption("Each point represents one instrument.")
 
 
 def view_input(panel, b):
@@ -1574,6 +1554,17 @@ def confirm_position(panel, draft):
         st.rerun()
 
 
+@st.fragment
+def compare_series(panel):
+    with st.expander("Compare two series", key="pc_compare", on_change="rerun") as comparison:
+        if comparison.open:
+            values, unit = state.basis["x"], panel["unit"]
+            x, y = pair_inputs(list(values), "pc_quotes")
+            st.caption(f"{panel['mode']} · Each point represents one date.")
+            chart = diagnostics.scatter(values[x], values[y], f"{x} ({unit})", f"{y} ({unit})")
+            pca_chart(chart, f"{y} against {x} by observation date", key="pc_quote_pair")
+
+
 def show_individual(panel):
     levels = panel["levels"]
     if panel["market"] == "Yield curve":
@@ -1585,6 +1576,7 @@ def show_individual(panel):
         pca_chart(curve, f"Observed yields in percent on {date:%Y-%m-%d}", 245, key="pc_observed_curve")
     name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
     show_history(describe_position(levels[name].copy(), panel))
+    compare_series(panel)
 
 
 MEAN_LABELS = {"linear": "Linear mean", "cubic": "Cubic with linear tails", "threshold": "Threshold",
@@ -2531,7 +2523,10 @@ def load_pca():
         reset_panel()
         if panel is None:
             return
-        state.basis = pca.fit(panel["levels"], panel["mode"] == "Changes")
+        try:
+            state.basis = pca.fit(panel["levels"], panel["mode"] == "Changes")
+        except (ValueError, ArithmeticError) as exc:
+            raise ValueError(f"{exc} Check the selected quotes, their units and the date range.") from exc
     elif panel["equal_time"] != old["equal_time"]:
         clear_results()
         state.pop("pc_monitor", None)

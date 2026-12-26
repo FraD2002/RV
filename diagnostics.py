@@ -519,7 +519,7 @@ def profile(values, axis, label, bars=True):
 
 
 def scatter(x, y, xlabel, ylabel, fit=None, limits=None):
-    """Label instrument pairs or mark the latest observation and fitted relationship."""
+    """Label instruments directly and show observation dates on hover."""
     figure = _axes(dict(type="value", scale=True, name=xlabel, nameLocation="middle", nameGap=30),
                    ylabel, scale=True)
     figure["grid"].update(left=72, right=24, top=18, bottom=48)
@@ -527,14 +527,17 @@ def scatter(x, y, xlabel, ylabel, fit=None, limits=None):
     if limits:
         figure["yAxis"].update(min=limits[0], max=limits[1],
                                axisLabel=dict(showMinLabel=False, showMaxLabel=False, hideOverlap=True))
-    labels = x.index.strftime("%Y-%m-%d") if fit else x.index
+    dated = isinstance(x.index, pd.DatetimeIndex)
+    labels = x.index.strftime("%Y-%m-%d") if dated else x.index
     if xlabel == ylabel:
         xlabel = f"X · {xlabel}"
     frame = pd.DataFrame({"Label": labels, xlabel: x.to_numpy(), ylabel: y.to_numpy()})
     points: dict = dict(type="scatter", symbol="diamond", symbolSize=6, color="#5b6265",
                         encode=dict(x=1, y=2, itemName=0, tooltip=[0, 1, 2]))
     figure.update(dataset=dict(source=frame), series=[points], tooltip=dict(trigger="item", confine=True))
-    if fit is None:
+    if dated and fit is None:
+        points["encode"]["tooltip"] = [1, 2]  # The date is already the item name.
+    elif fit is None:
         points.update(label=dict(show=True, formatter="{b}", position="top"), labelLayout=dict(hideOverlap=True))
     else:
         ends = [[a, fit["intercept"] + fit["slope"] * a] for a in (x.min(), x.max())]

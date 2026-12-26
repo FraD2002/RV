@@ -348,6 +348,30 @@ class PCADataChecks(unittest.TestCase):
             data.coordinates(cds.assign(Maturity=[5., 10.]), "Sovereign CDS")
 
 
+    def test_optional_volatility_loadings(self):
+        file = "Swaptions_USD_5Y5Y_5Y10Y.csv"
+        if not (data.RAW_DIR / file).is_file():
+            self.skipTest("Local swaption data unavailable")
+        app = dashboard()
+        app.selectbox(key="pca_market").select("Volatility surface").run()
+        app.multiselect(key="pca_files").set_value([file]).run()
+        app.selectbox(key="pca_unit").select("volatility points").run()
+        click(app, "structure")
+        self.assertEqual([e.label for e in app.main.expander], ["Loading surface", "Loading pairs"])
+        self.assertFalse(app.main.selectbox)
+        basis = app.session_state["basis"]
+        app.session_state["pc_loading_surface"] = app.session_state["pc_loading_pairs"] = True
+        app.run()
+        app.selectbox(key="pc_surface").select("PC2").run()
+        grid = app.expander(key="pc_loading_surface").dataframe[0].value
+        np.testing.assert_allclose(grid.loc[5, ["5Y", "10Y"]], basis["loadings"].PC2)
+        pairs = plotted(app.echarts_chart(key="pc_loading_pair"))
+        np.testing.assert_allclose(pairs.iloc[:, 1:], basis["loadings"])
+        click(app, "sources")
+        app.date_input(key="pca_start").set_value(basis["levels"].index[-2].date()).run()
+        click(app, "structure")
+        self.assertEqual([e.label for e in app.main.expander], ["Loading surface"])
+
     def test_surface_and_fixed_quote_scales(self):
         labels = ["USD_5Y10Y", "1M5Y"]
         surface = pd.DataFrame([data.instrument(k, "Volatility surface") for k in labels], index=labels)
@@ -1841,12 +1865,18 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "hedge")
         return app
 
-    def test_curve_and_factor_tables_on_changes(self):
+    def test_curve_comparison_and_factor_tables(self):
         app = dashboard()
         app.multiselect(key="pca_files").set_value([TREASURY]).run()
         app.date_input(key="pca_start").set_value(self.start)
         app.date_input(key="pca_asof").set_value(self.end)
-        app.selectbox(key="pca_mode").select("Changes").run()
+        for mode in ("Levels", "Changes"):
+            with self.subTest(mode=mode):
+                app.selectbox(key="pca_mode").select(mode).run()
+                self.check_curve_and_factors(app)
+                click(app, "sources")
+
+    def check_curve_and_factors(self, app):
         panel, b = app.session_state["panel"], app.session_state["basis"]
         levels = panel["levels"]
         click(app, "individual")
@@ -1865,10 +1895,34 @@ class PCAWorkflowChecks(unittest.TestCase):
         for key, expected in (("levels", series), ("changes", diag.changes(series))):
             pd.testing.assert_series_equal(observed(app.echarts_chart(key=key)), expected, check_names=False)
             self.assertIn(diag.summary(expected), [t.value for t in app.text])
+        comparison, = app.main.expander
+        self.assertEqual(comparison.label, "Compare two series")
+        self.assertFalse(comparison.proto.expanded)
+        app.session_state["pc_compare"] = True
+        app.run()
+        app.selectbox(key="pc_quotes_x").select("DGS2").run()
+        self.assertNotIn("DGS2", app.selectbox(key="pc_quotes_y").options)
+        app.selectbox(key="pc_quotes_y").select("DGS10").run()
+        chart = app.echarts_chart(key="pc_quote_pair")
+        points, = chart.spec["series"]
+        self.assertEqual(points["type"], "scatter")
+        self.assertFalse(points.get("label", {}).get("show"))
+        self.assertEqual(points["encode"]["itemName"], 0)
+        self.assertEqual(points["encode"]["tooltip"], [1, 2])
+        quotes = plotted(chart)
+        self.assertEqual(len(quotes), len(levels) - b["changes"])
+        self.assertEqual(list(quotes.iloc[:, 0]), list(b["x"].index.strftime("%Y-%m-%d")))
+        np.testing.assert_allclose(quotes.iloc[:, 1:], b["x"][["DGS2", "DGS10"]])
+        self.assertEqual(app.selectbox(key="pc_curve_date").value, levels.index[0])
+        self.assertEqual(app.selectbox(key="pc_individual").value, series.name)
+        self.assertIs(b, app.session_state["basis"])
         click(app, "structure")
-        self.assertIsNone(app.selectbox(key="pc_detail").value)
+        self.assertEqual([w.key for w in app.selectbox], ["pc_extra"])
+        self.assertFalse(app.main.expander or app.success or app.warning)
+        self.assertFalse(any("Box 3.1" in c.value for c in app.caption))
+        self.assertEqual(list(app.dataframe[1].value), ["Factor 1", "Factor 2", "Factor 3"])
         app.selectbox(key="pc_extra").select("PC6").run()
-        variance, loadings = [t.value for t in app.dataframe[:2]]
+        variance, loadings = [t.value for t in app.dataframe]
         self.assertEqual(list(variance), ["Factor", "Eigenvalue (bp²)", "Explained variance",
                                           "Cumulative explained variance"])
         np.testing.assert_allclose(variance.iloc[:, 1], b["values"])
@@ -1876,13 +1930,33 @@ class PCAWorkflowChecks(unittest.TestCase):
         np.testing.assert_allclose(variance.iloc[:, 3], 100 * b["shares"].cumsum())
         self.assertEqual(f"{variance.iloc[-1, 3]:.3f}%", "100.000%")
         bars = plotted(app.echarts_chart(key="pc_variance"))
+        self.assertEqual(list(bars.iloc[:, 0]), [str(i + 1) for i in range(len(bars))])
+        self.assertEqual(list(variance.Factor), [f"Factor {i + 1}" for i in range(len(bars))])
         np.testing.assert_allclose(bars["Explained variance"], variance.iloc[:, 2])
         self.assertEqual(list(loadings.index), list(curve.Tenor))
         self.assertEqual(list(loadings), ["Factor 1", "Factor 2", "Factor 3", "Factor 6"])
         np.testing.assert_allclose(loadings, b["loadings"][["PC1", "PC2", "PC3", "PC6"]])
         pd.testing.assert_frame_equal(plotted(app.echarts_chart(key="pc_loadings_chart")), loadings.reset_index())
-        app.selectbox(key="pc_detail").select("One SD moves").run()
-        np.testing.assert_allclose(app.dataframe[2].value, b["loadings"].mul(np.sqrt(b["values"])))
+
+    def test_failed_decomposition_and_recovery(self):
+        app = self.panel()
+        click(app, "stability")
+        click(app, "pc_confirm")
+        click(app, "sources")
+        with patch.object(np.linalg, "eigh", side_effect=np.linalg.LinAlgError):
+            app.selectbox(key="pca_mode").select("Changes").run()
+        self.assertFalse(app.exception)
+        warning, = app.warning
+        self.assertIn("did not converge", warning.value)
+        self.assertIn("Check", warning.value)
+        self.assertTrue(blocked(app, "individual", "structure", "factors", "spread"))
+        for key in ("panel", "basis", "draft", "confirmed", "tests"):
+            self.assertNotIn(key, app.session_state)
+        app.selectbox(key="pca_mode").select("Levels").run()
+        self.assertFalse(app.warning)
+        click(app, "next_structure")
+        self.assertEqual(len(app.dataframe), 2)
+        self.assertFalse(app.warning or app.main.expander)
 
     def test_butterfly_comparisons_and_dates(self):
         app = self.panel()
@@ -2109,6 +2183,9 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertEqual(state["confirmed"]["identity"], confirmed["identity"])
         click(app, "individual")
         app.selectbox(key="pc_curve_date").select(history.index[0]).run()
+        state["pc_compare"] = True
+        app.run()
+        app.selectbox(key="pc_quotes_y").select("DGS10").run()
         self.assertIs(basis, state["basis"])
         self.assertIs(confirmed, state["confirmed"])
         detect.assert_called_once()
