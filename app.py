@@ -29,10 +29,13 @@ PAGES = {
         "Compare each score with its full history. In Changes mode, Latest change is the latest centred "
         "factor movement. Half-life is the time for the expected gap to the fitted equilibrium to halve. "
         "A finite estimate alone cannot establish mean reversion. Factors are uncorrelated over the full "
-        "PCA sample but can move together over shorter periods. Choose your view below."),
+        "PCA sample but can move together over shorter periods."),
     "external": ("Principal Component Analysis", "External Variables",
         "Check whether a factor has moved with another market or an economic variable. This "
         "comparison leaves the position unchanged."),
+    "idea": ("Trade Construction", "Trade Idea",
+        "Choose the factor you expect to rise or fall. Consider its history, economic conditions and "
+        "market flows. The chart shows how the instruments would move if only that factor changed."),
     "maturities": ("Trade Construction", "Maturity Selection",
         "Compare observed yields with the curve reconstructed from the retained factors. Choose "
         "the maturities that best express your view."),
@@ -427,9 +430,11 @@ def reset_legs():
     drop_keys("pc_anchor", "pc_weight", "pc_external", "pc_restrict", "pc_size")
 
 
-def reset_view():
+def reset_view(*, keep_direction=False):
     reset_legs()
     state.pop("pc_legs", None)
+    if not keep_direction:
+        state.pop("pc_direction", None)
 
 
 def reset_source():
@@ -580,7 +585,7 @@ def context_line():
     if page == "sources" or "panel" not in state:
         return
     panel = state.panel
-    if "draft" in state and page not in ("individual", "structure", "factors", "external"):
+    if "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
         st.caption(f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}")
     else:
@@ -594,9 +599,9 @@ def locked(key, reason):
     if "panel" not in state:
         return "Select at least two comparable series on Sources."
     if key == "hedge":
-        view = state.get("pc_view")
+        view = complete_view()
         if not view:
-            return "Choose a view on Factor Histories."
+            return "Complete your view on Trade Idea."
         if view != EXISTING and len(state.get("pc_legs", [])) != required_legs(view):
             return f"Choose {required_legs(view)} instruments on {title('maturities')}."
     if key in ("exposure", "stability", "bonds"):
@@ -749,9 +754,10 @@ def analysis_dates(sample):
 def screen():
     confirmed = state.confirmed
     full = confirmed["series"]
+    read_only = page in ("factors", "idea")
     identity = (confirmed["identity"], breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
     if identity != state.get("inputs"):
-        if page == "factors":
+        if read_only:
             return None, "Review the confirmed position on Spread."
         reset_source()
         state.inputs = identity
@@ -765,7 +771,7 @@ def screen():
     history = st.container() if page == "spread" else None
     sample = select_period(full)
     bounds = None if sample is None else full.index.slice_locs(sample.index[0], sample.index[-1])
-    if page == "factors":
+    if read_only:
         # Check navigation against the current clock using only existing spread results.
         tests = state.tests.get((bounds, False), (None, None))
     else:
@@ -782,7 +788,7 @@ def screen():
             reason = "AR mBIC unavailable · " + reason
     elif sample is not None and not time_ready(sample):
         reason = "Check frequency and gaps on Sources or select a regular period on Spread."
-    if reason and "selection" in state and page != "factors":
+    if reason and "selection" in state and not read_only:
         clear_results()
     if history is not None:
         with history:
@@ -804,6 +810,7 @@ def screen():
 EXISTING = "Existing portfolio"
 DIRECTIONAL = "Directional bond selection"
 CONDOR = "Residual after three factors"
+FACTOR_DIRECTIONS = {"Increase": 1, "Decrease": -1}
 
 
 def pca_chart(figure, alt, height=290, *, key=None):
@@ -1042,23 +1049,12 @@ def volatility_loadings(b, meta):
                 st.caption("Each point represents one instrument.")
 
 
-def view_input(panel, b):
-    options = list(b["factors"])
-    if panel["market"] == "Yield curve" and "PC1" in options:
-        options.append(DIRECTIONAL)
-    if b["rank"] > 3 and all(f in options for f in ("PC1", "PC2", "PC3")):
-        options.append(CONDOR)
-    return st.selectbox("View", [*options, EXISTING], index=None, key="pc_view", persist_state="session",
-                        placeholder="Choose a factor or portfolio", format_func=factor_name, on_change=reset_view)
-
-
 def show_factors(panel, b):
     if b["factors"]:
         factor_history_chart(panel, b)
         monitor_factors(panel, b)
         if len(b["factors"]) > 1:
             factor_correlations(b["scores"][b["factors"]])
-    view_input(panel, b)
 
 
 @st.fragment
@@ -1073,26 +1069,38 @@ def factor_history_chart(panel, b):
     st.caption(f"{chart_period(values)} · Raw factor scores. Circles mark the last observation.")
 
 
+def factor_summary(b):
+    if "pc_summary" not in state:
+        state.pc_summary = pca.monitor(b, estimate_ou=time_ready(b["levels"]))
+    return state.pc_summary
+
+
+def factor_table(panel, table, labels, alt):
+    if "Half-life" in table:
+        freq = panel["frequency"]
+        levels = panel["levels"]
+        clock = observation_unit(levels, freq) if data.regular(levels.index, freq) else "observations"
+        labels["Half-life"] = f"Half-life ({clock})"
+    if "View" in table:
+        labels["View"] = "View"
+    config = {name: st.column_config.NumberColumn(format="%.2f" if key == "Z" else "%.4g")
+              for key, name in labels.items() if key != "View"}
+    st.dataframe(table[list(labels)].rename(index=factor_name, columns=labels), placeholder="—", row_height=28,
+                 column_config=config, alt=alt)
+
+
 def monitor_factors(panel, b):
     st.subheader("Summary statistics")
-    unit, levels = panel["unit"], b["levels"]
-    if "pc_summary" not in state:
-        state.pc_summary = pca.monitor(b, estimate_ou=time_ready(levels))
-    table = state.pc_summary.rename(index=factor_name)
+    table, unit = factor_summary(b), panel["unit"]
     current = "Latest change" if b["changes"] else "Current"
     labels = {"Current": f"{current} ({unit})", "SD": f"Std. dev. ({unit})", "Z": "Z-score"}
     if "OU mean" in table:
-        freq = panel["frequency"]
-        clock = observation_unit(levels, freq) if data.regular(levels.index, freq) else "observations"
-        labels.update({"OU mean": f"OU mean ({unit})", "Half-life": f"Half-life ({clock})"})
-    config = {name: st.column_config.NumberColumn(format="%.2f" if key == "Z" else "%.4g")
-              for key, name in labels.items()}
-    st.dataframe(table[list(labels)].rename(columns=labels), placeholder="—", row_height=28,
-                 column_config=config, alt="Summary statistics for all identifiable factors")
+        labels["OU mean"] = f"OU mean ({unit})"
+    factor_table(panel, table, labels, "Summary statistics for all identifiable factors")
     if "OU mean" in table:
         st.caption("Z-scores use the historical mean of zero. The OU model estimates its own equilibrium and half-life.")
         for pc, error in table.Reason[table.Reason != ""].items():
-            st.caption(f"{pc} · {error}")
+            st.caption(f"{factor_name(pc)} · {error}")
     elif not b["changes"]:
         st.caption("OU estimates require a known frequency. For irregular intervals, select equal observation time on Sources.")
 
@@ -1120,6 +1128,62 @@ def factor_correlations(scores):
                 st.info("No complete window has three observations and variation in both factors.")
 
 
+def complete_view():
+    view = state.get("pc_view")
+    if view in (EXISTING, DIRECTIONAL, CONDOR):
+        return view
+    if view and view in state.basis["factors"] and state.get("pc_direction") in FACTOR_DIRECTIONS:
+        return view
+
+
+def view_input(panel, b):
+    options = list(b["factors"])
+    if panel["market"] == "Yield curve" and "PC1" in options:
+        options.append(DIRECTIONAL)
+    if b["rank"] > 3 and all(f in options for f in ("PC1", "PC2", "PC3")):
+        options.append(CONDOR)
+    with st.container(horizontal=True):
+        view = st.selectbox("View", [*options, EXISTING], index=None, key="pc_view", persist_state="session",
+                            placeholder="Choose a factor or portfolio", format_func=factor_name, on_change=reset_view)
+        if view in b["factors"]:
+            st.selectbox("Factor direction", list(FACTOR_DIRECTIONS), index=None, key="pc_direction",
+                         placeholder="Choose a direction", persist_state="session", on_change=reset_view,
+                         kwargs={"keep_direction": True})
+
+
+def show_idea(panel, b):
+    summary = st.container()
+    view_input(panel, b)
+    if not b["factors"]:
+        return
+    view = complete_view()
+    table = factor_summary(b).assign(View="No view")
+    if view in b["factors"]:
+        table.at[view, "View"] = state.pc_direction
+    with summary:
+        st.subheader("Factor summary")
+        factor_table(panel, table, {"Z": "Z-score"}, "Historical statistics and your view on each factor")
+    if view not in b["factors"]:
+        return
+
+    name, direction = factor_name(view), state.pc_direction
+    n = required_legs(view) - 1
+    hedge = "No earlier factors to hedge" if not n else "Hedge Factor 1" if n == 1 else f"Hedge Factors 1–{n}"
+    st.markdown(f"**{name} · {direction} · {hedge}**")
+    sign = FACTOR_DIRECTIONS[direction]
+    move = b["loadings"][view] * (sign * table.at[view, "SD"])
+    label = "Yield change" if panel["market"] == "Yield curve" else "Quote change"
+    caption = f"{name} {'rises' if sign > 0 else 'falls'} by one standard deviation. All other factors are held fixed."
+    if b["changes"]:
+        label = "Contribution to change"
+        caption += " Bars show contributions to one interval’s quote changes relative to the sample mean change."
+    elif panel["market"] == "Yield curve":
+        caption += " A higher yield implies a lower fixed-rate bond price."
+    unit = "percentage points" if panel["unit"] == "%" else panel["unit"]
+    profile_chart(panel, move.to_frame(name), f"{label} ({unit})", "pc_idea_chart")
+    st.caption(caption)
+
+
 def required_legs(view):
     if not view or view == EXISTING:
         return 0
@@ -1137,11 +1201,11 @@ def leg_input(panel, view):
 
 
 def show_residuals(panel, b):
-    view = state.get("pc_view")
+    view = complete_view()
     if view == EXISTING:
         st.info("Choose the instruments and enter signed weights on Hedge Ratios.")
     elif not view:
-        st.info("Choose a view on Factor Histories to select instruments.")
+        st.info("Complete your view on Trade Idea to select instruments.")
     if not view or view == EXISTING:
         choices = [k for k in range(b["rank"] + 1) if k not in b["tied_splits"]]
         k = st.selectbox("Retained factors for inspection", choices, index=int(1 in choices), key="pc_retain",
@@ -2633,14 +2697,15 @@ def render_page(sample):
                 confirm_position(panel, state.draft)
         else:
             views = {"structure": show_structure, "factors": show_factors, "external": explore_external,
-                     "maturities": show_residuals, "hedge": show_hedge}
+                     "idea": show_idea, "maturities": show_residuals, "hedge": show_hedge}
             views[page](panel, b)
 
 
 def next_page():
-    if page == "factors":
-        if state.get("pc_view"):
-            forward("hedge" if state.pc_view == EXISTING else "maturities")
+    if page == "idea":
+        view = complete_view()
+        if view:
+            forward("hedge" if view == EXISTING else "maturities")
     elif page == "passage":
         if ("passage_result" in state and not locked("bonds", reason)
                 and state.passage_result["entry_date"] == state.panel["levels"].index[-1]):
@@ -2649,7 +2714,8 @@ def next_page():
             forward("execution")
     else:
         sequence = {"sources": "structure", "individual": "structure", "structure": "factors",
-                    "external": "factors", "maturities": "hedge", "hedge": "exposure", "exposure": "stability",
+                    "factors": "idea", "external": "idea", "maturities": "hedge",
+                    "hedge": "exposure", "exposure": "stability",
                     "spread": "diagnostics", "diagnostics": "estimation", "estimation": "precision",
                     "precision": "distributions", "distributions": "passage", "bonds": "execution"}
         if page in sequence:

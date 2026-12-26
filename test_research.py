@@ -24,6 +24,7 @@ FORECAST_COLUMNS = ["Expected level", "Expected change", "Std. dev.", "P(increas
 SHARPE_COLUMNS = ["Sharpe ratio", "Annualized Sharpe ratio"]
 SIX_QUOTES = b"date,x\n2024-01-02,1\n2024-01-03,2\n2024-01-05,4\n2024-01-06,3\n2024-01-09,2\n2024-01-10,1"
 STATIONARY = ((-4, 0, .01, "", True), (.1, 0, .10, ">", False))
+TIED_LEVELS = pd.DataFrame([[2, 2, 1], [2, -2, -1], [-2, -2, 1], [-2, 2, -1]])
 
 
 def dashboard():
@@ -69,9 +70,9 @@ def seed_spread(app, series):
 
 
 def confirm_portfolio(app, weights):
-    click(app, "factors")
+    click(app, "idea")
     app.selectbox(key="pc_view").select("Existing portfolio").run()
-    click(app, "hedge")
+    click(app, "next_hedge")
     app.multiselect(key="pc_legs").set_value(list(weights)).run()
     for name, value in weights.items():
         app.number_input(key=f"pc_weight_Signed quote weight_{name}").set_value(value)
@@ -310,7 +311,29 @@ class PCADataChecks(unittest.TestCase):
             click(app, "factors")
             self.assertEqual(app.dataframe[0].value.shape, (1, 3))
             self.assertFalse(app.number_input)
+            click(app, "next_idea")
+            self.assertEqual(list(app.dataframe[0].value), ["Z-score", "View"])
             self.assertIsNone(app.selectbox(key="pc_view").value)
+
+    def test_trade_idea_with_tied_factors_and_unavailable_ou(self):
+        levels = TIED_LEVELS.set_axis(["DGS2", "DGS5", "DGS7"], axis=1)
+        levels.index = pd.date_range("2024-01-05", periods=4, freq="W-FRI", name="date")
+        with (patch.object(data, "local_files", return_value=["quotes.csv"]),
+              patch.object(data, "read_local", return_value=levels.to_csv().encode())):
+            app = dashboard()
+            app.selectbox(key="pca_market").select("Other").run()
+            app.multiselect(key="pca_files").set_value(["quotes.csv"]).run()
+            click(app, "idea")
+            self.assertEqual(app.selectbox(key="pc_view").options, ["Factor 3", "Existing portfolio"])
+            table = app.dataframe[0].value
+            self.assertEqual(list(table.index), ["Factor 3"])
+            self.assertTrue(pd.isna(table.at["Factor 3", "Half-life (weeks)"]))
+            app.selectbox(key="pc_view").select("PC3").run()
+            app.selectbox(key="pc_direction").select("Increase").run()
+            chart = app.echarts_chart(key="pc_idea_chart")
+            self.assertEqual(chart.spec["yAxis"]["name"], "Quote change (percentage points)")
+            self.assertEqual(list(plotted(chart).iloc[:, 0]), list(levels))
+            self.assertEqual(app.button(key="next_maturities").label, "Asset Selection")
 
     def test_alignment_cutoff_and_units(self):
         x = b"date,x\n2024-01-04,4.18\n2024-01-05,4.2\n2024-01-10,-.01\n2024-01-12,5"
@@ -1862,7 +1885,7 @@ class PCAWorkflowChecks(unittest.TestCase):
     start, end = date(2023, 4, 1), date(2024, 12, 31)
     legs = ["DGS2", "DGS5", "DGS7"]
 
-    def panel(self, start=None):
+    def treasury(self, start=None):
         self.rows = data.read_local(TREASURY).splitlines()
         self.enterContext(patch.object(data, "local_files", return_value=[TREASURY]))
         self.read = self.enterContext(patch.object(data, "read_local", return_value=b"\n".join(self.rows)))
@@ -1872,17 +1895,85 @@ class PCAWorkflowChecks(unittest.TestCase):
         app.multiselect(key="pca_columns").set_value(self.legs + ["DGS10"]).run()
         app.date_input(key="pca_asof").set_value(self.end).run()
         app.date_input(key="pca_start").set_value(start or self.start).run()
+        return app
+
+    def panel(self, start=None):
+        app = self.treasury(start)
         click(app, "next_structure")
         self.assertEqual(len(plotted(app.echarts_chart(key="pc_variance"))), 4)
         click(app, "next_factors")
+        self.assertNotIn("pc_view", [w.key for w in app.selectbox])
+        click(app, "next_idea")
         self.assertIsNone(app.selectbox(key="pc_view").value)
         self.assertNotIn("fit", app.session_state)
         app.selectbox(key="pc_view").select("PC3").run()
-        click(app, "maturities")
+        self.assertIsNone(app.selectbox(key="pc_direction").value)
+        app.selectbox(key="pc_direction").select("Decrease").run()
+        click(app, "next_maturities")
         self.assertFalse(app.multiselect(key="pc_legs").value)
+        self.assertNotIn("side", app.session_state)
         app.multiselect(key="pc_legs").set_value(self.legs).run()
         click(app, "hedge")
         return app
+
+    def test_trade_idea(self):
+        app = self.treasury()
+        state = app.session_state
+        b = state["basis"]
+        scores, loadings = b["scores"].copy(), b["loadings"].copy()
+        self.assertNotIn("pc_summary", state)
+        click(app, "idea")
+        summary = state["pc_summary"].copy()
+        self.assertEqual([w.key for w in app.sidebar.button][2:10],
+                         ["structure", "factors", "external", "idea", "maturities", "hedge", "exposure", "stability"])
+        self.assertIsNone(app.selectbox(key="pc_view").value)
+        self.assertTrue(app.dataframe[0].value.View.eq("No view").all())
+        self.assertFalse(app.main.button or app.echarts_chart)
+        app.selectbox(key="pc_view").select("PC3").run()
+        self.assertIsNone(app.selectbox(key="pc_direction").value)
+        self.assertFalse(app.main.button or app.echarts_chart)
+        self.assertTrue(blocked(app, "hedge", "exposure", "stability"))
+        click(app, "maturities")
+        self.assertTrue(app.echarts_chart(key="pc_residuals"))
+        self.assertFalse(app.multiselect or app.main.button)
+        click(app, "external")
+        click(app, "next_idea")
+        self.assertEqual(app.selectbox(key="pc_view").value, "PC3")
+
+        self.assertAlmostEqual(summary.at["PC3", "SD"], 2.642, places=3)
+        app.selectbox(key="pc_direction").select("Decrease").run()
+        chart = app.echarts_chart(key="pc_idea_chart")
+        self.assertEqual(chart.spec["yAxis"]["name"], "Yield change (bp)")
+        bars = plotted(chart)
+        self.assertEqual(list(bars.Maturity), ["2Y", "5Y", "7Y", "10Y"])
+        np.testing.assert_allclose(bars["Factor 3"], [.83, -1.97, -.28, 1.53], atol=.005)
+        np.testing.assert_allclose(bars["Factor 3"], -loadings.PC3 * scores.PC3.std())
+        self.assertEqual(app.dataframe[0].value.View.tolist(), ["No view", "No view", "Decrease", "No view"])
+        app.selectbox(key="pc_direction").select("Increase").run()
+        np.testing.assert_array_equal(plotted(app.echarts_chart(key="pc_idea_chart"))["Factor 3"], -bars["Factor 3"])
+        app.selectbox(key="pc_direction").select(None).run()
+        self.assertFalse(app.main.button or app.echarts_chart)
+        self.assertTrue(app.dataframe[0].value.View.eq("No view").all())
+        app.selectbox(key="pc_direction").select("Increase").run()
+        app.selectbox(key="pc_view").select("PC1").run()
+        self.assertIsNone(app.selectbox(key="pc_direction").value)
+        app.selectbox(key="pc_direction").select("Decrease").run()
+        self.assertTrue(any("No earlier factors" in text.value for text in app.markdown))
+        app.selectbox(key="pc_view").select(None).run()
+        self.assertNotIn("pc_direction", state)
+        self.assertFalse(app.main.button or app.echarts_chart)
+        self.assertIs(state["basis"], b)
+        pd.testing.assert_frame_equal(state["pc_summary"], summary)
+        pd.testing.assert_frame_equal(b["scores"], scores)
+        pd.testing.assert_frame_equal(b["loadings"], loadings)
+
+        for route in ("Directional bond selection", "Residual after three factors"):
+            app.selectbox(key="pc_view").select(route).run()
+            self.assertNotIn("pc_direction", [w.key for w in app.selectbox])
+            self.assertFalse(app.echarts_chart)
+            click(app, "next_maturities")
+            self.assertFalse(app.multiselect(key="pc_legs").value)
+            click(app, "idea")
 
     def test_curve_comparison_and_factor_tables(self):
         app = dashboard()
@@ -1998,7 +2089,11 @@ class PCAWorkflowChecks(unittest.TestCase):
             self.assertAlmostEqual(plotted(chart).iloc[-1, 1], r)
             self.assertAlmostEqual(app.dataframe[1].value.loc["Factor 3", "Factor 2"], r)
             pd.testing.assert_frame_equal(app.dataframe[0].value, summary)
+            self.assertNotIn("pc_view", [w.key for w in app.selectbox])
+            click(app, "next_idea")
             self.assertIsNone(app.selectbox(key="pc_view").value)
+            self.assertTrue(app.dataframe[0].value.View.eq("No view").all())
+            pd.testing.assert_series_equal(app.dataframe[0].value["Z-score"], summary["Z-score"])
             self.assertIs(app.session_state["basis"], b)
             self.assertNotIn("draft", app.session_state)
 
@@ -2013,7 +2108,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         warning, = app.warning
         self.assertIn("did not converge", warning.value)
         self.assertIn("Check", warning.value)
-        self.assertTrue(blocked(app, "individual", "structure", "factors", "spread"))
+        self.assertTrue(blocked(app, "individual", "structure", "factors", "idea", "spread"))
         for key in ("panel", "basis", "draft", "confirmed", "tests"):
             self.assertNotIn(key, app.session_state)
         app.selectbox(key="pca_mode").select("Levels").run()
@@ -2061,6 +2156,13 @@ class PCAWorkflowChecks(unittest.TestCase):
             self.assertEqual(state["bounds"], (0, 92))
             self.assertEqual(app.selectbox(key="analysis_period").value, "Full selected period")
             self.assertTrue(blocked(app, *RESEARCH_PAGES))
+
+        click(app, "idea")
+        app.selectbox(key="pc_direction").select("Increase").run()
+        self.assertEqual(state["pc_direction"], "Increase")
+        self.assertTrue(blocked(app, "hedge", "exposure", "stability", "spread"))
+        for key in ("pc_legs", "draft", "confirmed", "tests", "bounds", "side"):
+            self.assertNotIn(key, state)
 
     def test_short_history_gate_and_draft(self):
         with patch.object(breaks, "level_breaks", wraps=breaks.level_breaks) as detect:
@@ -2115,8 +2217,20 @@ class PCAWorkflowChecks(unittest.TestCase):
         app.selectbox(key="pca_mode").select("Changes").run()
         click(app, "factors")
         self.assertEqual([n.key for n in app.number_input], ["pc_roll_months"])
+        click(app, "next_idea")
+        self.assertIsNone(app.selectbox(key="pc_view").value)
+        self.assertEqual(list(app.dataframe[0].value), ["Z-score", "View"])
+        self.assertNotIn("pc_direction", app.session_state)
+        app.selectbox(key="pc_view").select("PC2").run()
+        app.selectbox(key="pc_direction").select("Increase").run()
+        b = app.session_state["basis"]
+        chart = app.echarts_chart(key="pc_idea_chart")
+        self.assertEqual(chart.spec["yAxis"]["name"], "Contribution to change (bp)")
+        np.testing.assert_allclose(plotted(chart)["Factor 2"], b["loadings"].PC2 * np.sqrt(b["values"].PC2))
         app.selectbox(key="pc_view").select("Existing portfolio").run()
-        click(app, "hedge")
+        self.assertNotIn("pc_direction", [w.key for w in app.selectbox])
+        self.assertFalse(app.echarts_chart)
+        click(app, "next_hedge")
         app.multiselect(key="pc_legs").set_value(self.legs[:2]).run()
         for name, value in zip(self.legs, (-1., 2.)):
             app.number_input(key=f"pc_weight_Signed quote weight_{name}").set_value(value).run()
@@ -2255,7 +2369,10 @@ class PCAWorkflowChecks(unittest.TestCase):
         calls = tests.call_count
         click(app, "factors")
         app.number_input(key="pc_roll_months").set_value(3).run()
+        click(app, "next_idea")
         self.assertEqual(app.selectbox(key="pc_view").value, "PC3")
+        self.assertEqual(app.selectbox(key="pc_direction").value, "Decrease")
+        self.assertEqual(state["side"], "Long spread")
         self.assertEqual(tests.call_count, calls)
         self.assertIs(fit, state["fit"])
         self.assertIs(result, state["execution_result"])
@@ -2945,8 +3062,7 @@ class PCAChecks(unittest.TestCase):
         self.assertFalse(tied["factors"])
         with self.assertRaises(ValueError):
             pca.reconstruct(tied, 1)
-        multi = pd.DataFrame([[1, 1, 1], [-1, -1, 1], [1, -1, -1], [-1, 1, -1]])
-        partial = pca.fit(multi * [2., 2., 1.])
+        partial = pca.fit(TIED_LEVELS)
         self.assertEqual(partial["factors"], ["PC3"])
         neutral = pca.hedge(partial, [0, 1, 2], 2, target="PC3")
         np.testing.assert_allclose(neutral, [0, 0, 1])
