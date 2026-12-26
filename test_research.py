@@ -53,7 +53,7 @@ def seed_spread(app, series):
     """Start at the confirmed-position boundary to isolate the Chapter 2 screens."""
     series.attrs.update(declared_frequency=True, source="PCA")
     levels = series.to_frame()
-    panel = dict(levels=levels, window=levels, later=levels.iloc[:0], unit=series.attrs["unit"],
+    panel = dict(levels=levels, later=levels.iloc[:0], unit=series.attrs["unit"],
                  frequency=series.attrs["frequency"], market="Other", ordered=False, mode="Levels",
                  equal_time=True, digests={}, asof=series.index[-1])
     identity = (series.name, panel["unit"], panel["frequency"], tuple(series.items()))
@@ -218,6 +218,30 @@ class ExecutionChecks(unittest.TestCase):
 
 
 class PCADataChecks(unittest.TestCase):
+    def test_short_period_preserves_sampling_and_resets_base(self):
+        files = ["EUR_CHF.csv", "EUR_GBP.csv"]
+        if not all((data.RAW_DIR / name).is_file() for name in files):
+            self.skipTest("Local FX data unavailable")
+        app = dashboard()
+        app.selectbox(key="pca_market").select("FX").run()
+        app.multiselect(key="pca_files").set_value(files).run()
+        app.selectbox(key="pca_unit").select("decimal").run()
+        app.date_input(key="pca_start").set_value(date(2023, 4, 1))
+        app.date_input(key="pca_asof").set_value(date(2024, 12, 31))
+        app.checkbox(key="pca_rebase").check().run()
+        app.date_input(key="pca_start").set_value(date(2024, 12, 20)).run()
+        panel = app.session_state["panel"]
+        self.assertEqual(panel["base"], pd.Timestamp("2024-12-20"))
+        self.assertEqual(app.selectbox(key="pca_base").options, ["2024-12-20", "2024-12-27", "2024-12-31"])
+        np.testing.assert_allclose(panel["levels"].iloc[0], 1)
+        click(app, "structure")
+        self.assertEqual(app.dataframe[0].value.columns[1], "Eigenvalue")
+        self.assertEqual(list(app.dataframe[1].value.index), list(panel["levels"]))
+        click(app, "sources")
+        app.date_input(key="pca_start").set_value(date(2024, 12, 30)).run()
+        self.assertNotIn("panel", app.session_state)
+        self.assertTrue(blocked(app, "structure", "spread"))
+
     def test_selected_columns_and_edits_survive_navigation(self):
         csv = (b"date,DGS10,DGS7,DGS2\n2024-01-01,4,1,1\n2024-01-08,4.1,2,2"
                b"\n2024-01-15,4.3,1,1\n2024-01-22,4.2,3,3")
@@ -303,6 +327,9 @@ class PCADataChecks(unittest.TestCase):
         self.assertEqual(eligible.attrs["digest"], changed.attrs["digest"])
         self.assertEqual(later.tolist(), [55])
         self.assertEqual(eligible.tolist(), [1, 3, 5])
+        bounded, _, _ = data.asof_quotes(data.parse_csv(raw, "v.csv"), 2, None, pd.Timestamp("2024-01-23"),
+                                         start=date(2024, 1, 8))
+        pd.testing.assert_series_equal(bounded, eligible.iloc[1:])
         self.assertFalse(data.regular(eligible.index, "Weekly"))
         self.assertTrue(data.regular(eligible.index[1:], "Weekly"))
         eligible.attrs.update(declared_frequency=True, frequency="Weekly")
@@ -362,8 +389,8 @@ class DataChecks(unittest.TestCase):
                                        (series, diag.changes(series)), strict=True):
             np.testing.assert_array_equal(observed(app.echarts_chart(key=key)), expected)
             np.testing.assert_array_equal(call.args[0], expected)
-        self.assertEqual(app.selectbox(key="analysis_period").options, ["Full history", "Custom dates"])
-        self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
+        self.assertEqual(app.selectbox(key="analysis_period").options, ["Full selected period", "Custom dates"])
+        self.assertEqual(app.selectbox(key="analysis_period").value, "Full selected period")
         self.assertNotIn("markLine", app.echarts_chart(key="full_history").spec["series"][0])
         self.assertIn("150", app.session_state["detector_error"])
         self.assertEqual(app.dataframe[0].value["p-value"].tolist(), ["0.41468", "p > 0.10"])
@@ -502,7 +529,7 @@ class DataChecks(unittest.TestCase):
         for table in app.dataframe:
             self.assertTrue(table.value["Decision at 5%"].isna().all())
         self.assertIn("Inconclusive", [t.value for t in app.main.text])
-        app.selectbox(key="analysis_period").select("Full history").run()
+        app.selectbox(key="analysis_period").select("Full selected period").run()
         self.assertFalse(app.date_input)
         self.assertEqual(app.session_state["bounds"], (0, 4))
 
@@ -602,7 +629,7 @@ class BreakChecks(unittest.TestCase):
         self.assertAlmostEqual(shock - baseline, .473944384, places=5)
 
     def test_unavailable_and_segment_boundaries(self):
-        with self.assertRaisesRegex(ValueError, "fewer than 150"):
+        with self.assertRaisesRegex(ValueError, "requires 150 spread observations"):
             breaks.level_breaks([1.] * 149)
         for levels in ([1.] * 150, [1.] * 149 + [np.nan], [1.] * 75 + [2.] * 75,
                        [1.] * 50 + [2.] * 50 + [1.] * 50):
@@ -840,8 +867,8 @@ class DiagnosticChecks(unittest.TestCase):
         detect = self.enterContext(patch.object(breaks, "level_breaks", return_value=()))
         app = seed_spread(dashboard(), levels)
         self.assertFalse(app.session_state["splits"])
-        self.assertEqual(app.selectbox(key="analysis_period").options, ["Full history", "Custom dates"])
-        self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
+        self.assertEqual(app.selectbox(key="analysis_period").options, ["Full selected period", "Custom dates"])
+        self.assertEqual(app.selectbox(key="analysis_period").value, "Full selected period")
         self.assertEqual(len(app.echarts_chart(key="full_history").spec["series"][0]["markLine"]["data"]), 1)
         self.assertEqual(len(app.dataframe), 2)
 
@@ -870,9 +897,9 @@ class DiagnosticChecks(unittest.TestCase):
         click(app, "spread")
         periods = app.selectbox(key="analysis_period")
         self.assertEqual(periods.value, "1982-09-30 to 2009-09-30")
-        self.assertEqual(periods.options, ["Full history", "1959-03-31 to 1973-06-30",
+        self.assertEqual(periods.options, ["Full selected period", "1959-03-31 to 1973-06-30",
                                           "1973-09-30 to 1982-06-30", "1982-09-30 to 2009-09-30", "Custom dates"])
-        periods.select("Full history").run()
+        periods.select("Full selected period").run()
         self.assertEqual(app.dataframe[1].value["Decision at 5%"].tolist(), ["Reject H0", "Do not reject H0"])
         self.assertTrue(blocked(app, *RESEARCH_PAGES))
         self.assertTrue(any("one estimated segment" in t.value for t in [*app.text, *app.warning]))
@@ -1792,9 +1819,8 @@ class PCAWorkflowChecks(unittest.TestCase):
     start, end = date(2023, 4, 1), date(2024, 12, 31)
     legs = ["DGS2", "DGS5", "DGS7"]
 
-    def panel(self, first=b"2021"):
-        rows = data.read_local(TREASURY).splitlines()
-        self.rows = [rows[0], *(line for line in rows[1:] if line >= first)]
+    def panel(self, start=None):
+        self.rows = data.read_local(TREASURY).splitlines()
         self.enterContext(patch.object(data, "local_files", return_value=[TREASURY]))
         self.read = self.enterContext(patch.object(data, "read_local", return_value=b"\n".join(self.rows)))
         app = dashboard()
@@ -1802,13 +1828,12 @@ class PCAWorkflowChecks(unittest.TestCase):
         app.multiselect(key="pca_files").set_value([TREASURY]).run()
         app.multiselect(key="pca_columns").set_value(self.legs + ["DGS10"]).run()
         app.date_input(key="pca_asof").set_value(self.end).run()
-        app.date_input(key="pca_start").set_value(self.start).run()
+        app.date_input(key="pca_start").set_value(start or self.start).run()
         click(app, "next_structure")
         self.assertEqual(len(plotted(app.echarts_chart(key="pc_variance"))), 4)
         click(app, "next_factors")
         self.assertIsNone(app.selectbox(key="pc_view").value)
         self.assertNotIn("fit", app.session_state)
-        self.assertEqual(len(app.session_state["basis"]["scores"]), 92)
         app.selectbox(key="pc_view").select("PC3").run()
         click(app, "maturities")
         self.assertFalse(app.multiselect(key="pc_legs").value)
@@ -1816,11 +1841,59 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "hedge")
         return app
 
+    def test_curve_and_factor_tables_on_changes(self):
+        app = dashboard()
+        app.multiselect(key="pca_files").set_value([TREASURY]).run()
+        app.date_input(key="pca_start").set_value(self.start)
+        app.date_input(key="pca_asof").set_value(self.end)
+        app.selectbox(key="pca_mode").select("Changes").run()
+        panel, b = app.session_state["panel"], app.session_state["basis"]
+        levels = panel["levels"]
+        click(app, "individual")
+        dates = app.selectbox(key="pc_curve_date")
+        self.assertEqual(dates.options, list(levels.index[::-1].strftime("%Y-%m-%d")))
+        for day in (levels.index[-1], levels.index[0]):
+            if day == levels.index[0]:
+                dates.select(day).run()
+            chart = app.echarts_chart(key="pc_observed_curve")
+            self.assertEqual(chart.spec["xAxis"]["type"], "value")
+            self.assertEqual(chart.spec["yAxis"]["name"], "Yield (%)")
+            curve = plotted(chart)
+            np.testing.assert_allclose(curve.Years, panel["meta"].Maturity)
+            np.testing.assert_allclose(curve.Yield, levels.loc[day] / 100)
+        series = levels.iloc[:, 0]
+        for key, expected in (("levels", series), ("changes", diag.changes(series))):
+            pd.testing.assert_series_equal(observed(app.echarts_chart(key=key)), expected, check_names=False)
+            self.assertIn(diag.summary(expected), [t.value for t in app.text])
+        click(app, "structure")
+        self.assertIsNone(app.selectbox(key="pc_detail").value)
+        app.selectbox(key="pc_extra").select("PC6").run()
+        variance, loadings = [t.value for t in app.dataframe[:2]]
+        self.assertEqual(list(variance), ["Factor", "Eigenvalue (bp²)", "Explained variance",
+                                          "Cumulative explained variance"])
+        np.testing.assert_allclose(variance.iloc[:, 1], b["values"])
+        np.testing.assert_allclose(variance.iloc[:, 2], 100 * b["shares"])
+        np.testing.assert_allclose(variance.iloc[:, 3], 100 * b["shares"].cumsum())
+        self.assertEqual(f"{variance.iloc[-1, 3]:.3f}%", "100.000%")
+        bars = plotted(app.echarts_chart(key="pc_variance"))
+        np.testing.assert_allclose(bars["Explained variance"], variance.iloc[:, 2])
+        self.assertEqual(list(loadings.index), list(curve.Tenor))
+        self.assertEqual(list(loadings), ["Factor 1", "Factor 2", "Factor 3", "Factor 6"])
+        np.testing.assert_allclose(loadings, b["loadings"][["PC1", "PC2", "PC3", "PC6"]])
+        pd.testing.assert_frame_equal(plotted(app.echarts_chart(key="pc_loadings_chart")), loadings.reset_index())
+        app.selectbox(key="pc_detail").select("One SD moves").run()
+        np.testing.assert_allclose(app.dataframe[2].value, b["loadings"].mul(np.sqrt(b["values"])))
+
     def test_butterfly_comparisons_and_dates(self):
-        app = self.panel(b"2000")
+        app = self.panel()
         state = app.session_state
         panel, b = state["panel"], state["basis"]
-        self.assertEqual(len(panel["levels"]), 1305)
+        levels = panel["levels"]
+        self.assertEqual(len(levels), 92)
+        self.assertEqual(levels.index[0].date(), date(2023, 4, 7))
+        self.assertEqual(levels.index[-1].date(), self.end)
+        pd.testing.assert_frame_equal(b["levels"], levels)
+        pd.testing.assert_index_equal(b["scores"].index, levels.index)
         for wing in ("DGS7", "DGS10"):
             legs = ["DGS2", "DGS5", wing]
             if wing != "DGS7":
@@ -1845,23 +1918,26 @@ class PCAWorkflowChecks(unittest.TestCase):
                 points = plotted(app.echarts_chart(key="pc_stability_P_" + key))
                 np.testing.assert_allclose(points.iloc[:, 1], b["scores"].PC1.loc[str(start):])
             click(app, "pc_confirm")
-            custom_dates(app, (self.start, self.end))
-            self.assertEqual(state["bounds"], (1213, 1305))
+            pd.testing.assert_index_equal(state["confirmed"]["series"].index, levels.index)
+            self.assertEqual(state["bounds"], (0, 92))
+            self.assertEqual(app.selectbox(key="analysis_period").value, "Full selected period")
             self.assertTrue(blocked(app, *RESEARCH_PAGES))
-            self.assertTrue(any("PCA estimation period" in c.value for c in app.caption))
 
     def test_short_history_gate_and_draft(self):
         with patch.object(breaks, "level_breaks", wraps=breaks.level_breaks) as detect:
-            app = self.panel(b"2023-04-01")
+            app = self.panel(date(2022, 3, 4))
             state = app.session_state
             self.assertTrue(blocked(app, "spread"))
             self.assertFalse(app.button(key="bonds").disabled)
             detect.assert_not_called()
             click(app, "stability")
             click(app, "pc_confirm")
-            self.assertIn("150", state["detector_error"])
-            self.assertEqual(state["bounds"], (0, 92))
+            self.assertEqual(state["bounds"], (0, 149))
+            self.assertIsNone(state["splits"])
+            self.assertIn("AR mBIC requires 150 spread observations. The selected period contains 149.",
+                          [w.value for w in app.warning])
             self.assertTrue(blocked(app, *RESEARCH_PAGES))
+            calls = detect.call_count
             click(app, "structure")
             app.selectbox(key="pc_extra").select("PC4").run()
             click(app, "maturities")
@@ -1869,14 +1945,30 @@ class PCAWorkflowChecks(unittest.TestCase):
             self.assertIn("confirmed", state)
             app.multiselect(key="pc_legs").set_value(["DGS2", "DGS5", "DGS10"]).run()
             self.assertNotIn("confirmed", state)
-            detect.assert_called_once()
+            self.assertEqual(detect.call_count, calls)
             click(app, "hedge")
             click(app, "stability")
             click(app, "pc_confirm")
-            self.assertEqual(detect.call_count, 2)
+            self.assertEqual(state["bounds"], (0, 149))
             click(app, "sources")
-            app.date_input(key="pca_start").set_value(date(2023, 6, 1)).run()
+            app.date_input(key="pca_start").set_value(date(2022, 2, 25)).run()
+            for key in ("confirmed", "draft", "analysis_period", "bounds", "tests"):
+                self.assertNotIn(key, state)
+            detect.reset_mock()
+            confirm_portfolio(app, {"DGS2": -1., "DGS5": 1.})
+            history = state["confirmed"]["series"]
+            self.assertEqual(len(history), 150)
+            detect.assert_called_once()
+            pd.testing.assert_series_equal(detect.call_args.args[0], history)
+            self.assertIsNotNone(state["splits"])
+            self.assertTrue(blocked(app, *RESEARCH_PAGES))
+            click(app, "sources")
+            app.date_input(key="pca_asof").set_value(date(2024, 12, 27)).run()
             self.assertNotIn("confirmed", state)
+            self.assertEqual(len(state["panel"]["levels"]), 149)
+            app.date_input(key="pca_asof").set_value(date(2022, 2, 24)).run()
+            self.assertNotIn("basis", state)
+            self.assertTrue(blocked(app, "structure", "spread"))
 
     def test_changes_and_existing_portfolio(self):
         app = self.panel()
@@ -1896,8 +1988,9 @@ class PCAWorkflowChecks(unittest.TestCase):
         state = app.session_state
         b, levels = state["basis"], state["panel"]["levels"]
         self.assertEqual(len(b["scores"]), 91)
+        pd.testing.assert_frame_equal(b["x"], levels.diff().iloc[1:])
         y = 2 * levels.DGS5 - levels.DGS2
-        expected = y - y.loc[str(self.start):].mean()
+        expected = y - y.mean()
         np.testing.assert_allclose(state["confirmed"]["series"], expected, atol=1e-12)
         self.assertNotIn("side", state)
         click(app, "sources")
@@ -1927,7 +2020,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         y = pca.project(state["panel"]["levels"], b["center"], position["weights"])
         raw = data.parse_csv(self.read.return_value, TREASURY)
         x, _ = data.clean(raw, next(i for i, name in raw.labels.items() if name == "DGS1"))
-        result = pca.external_hedge(y, x)
+        result = pca.external_hedge(y, x.loc[str(self.start):str(self.end)])
         pd.testing.assert_series_equal(position["series"], result["series"])
         self.assertAlmostEqual(position["external"]["slope"], result["slope"])
         self.assertTrue(any("Engle" in c.value for c in app.caption))
@@ -1954,14 +2047,22 @@ class PCAWorkflowChecks(unittest.TestCase):
         detect = self.enterContext(patch.object(breaks, "level_breaks", return_value=(40,)))
         tests = self.enterContext(patch.object(diag, "stationarity", return_value=STATIONARY))
         select_model = self.enterContext(patch.object(models, "select_model", side_effect=WorkflowChecks.ou_selection))
-        app = self.panel()
+        app = self.panel(date(2021, 1, 1))
         state = app.session_state
         click(app, "stability")
         click(app, "pc_confirm")
         confirmed = state["confirmed"]
         history = confirmed["series"]
-        self.assertEqual(len(app.selectbox(key="analysis_period").options), 4)
+        selector = app.selectbox(key="analysis_period")
+        self.assertEqual(len(selector.options), 4)
+        self.assertEqual(selector.value, selector.options[2])
         pd.testing.assert_series_equal(detect.call_args.args[0], history)
+        basis = state["basis"]
+        selector.select(selector.options[1]).run()
+        pd.testing.assert_series_equal(tests.call_args_list[-2].args[0], history.iloc[:40])
+        self.assertTrue(any("Retrospective" in w.value for w in app.warning))
+        self.assertIs(basis, state["basis"])
+        self.assertIs(confirmed, state["confirmed"])
         custom_dates(app, (self.start, self.end))
         sample = history.loc[str(self.start):]
         pd.testing.assert_series_equal(tests.call_args_list[-2].args[0], sample)
@@ -2006,6 +2107,10 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertTrue(np.isfinite(path.Observed.loc[1]))
         pd.testing.assert_series_equal(path.Mean, updated.Mean)
         self.assertEqual(state["confirmed"]["identity"], confirmed["identity"])
+        click(app, "individual")
+        app.selectbox(key="pc_curve_date").select(history.index[0]).run()
+        self.assertIs(basis, state["basis"])
+        self.assertIs(confirmed, state["confirmed"])
         detect.assert_called_once()
         select_model.assert_called_once()
         self.assertIn("execution_result", state)
@@ -2056,7 +2161,7 @@ class WorkflowChecks(unittest.TestCase):
             self.tests.reset_mock()
             with patch.object(module, key, "changed"):
                 app.run()
-                self.assertEqual(app.selectbox(key="analysis_period").value, "Full history")
+                self.assertEqual(app.selectbox(key="analysis_period").value, "Full selected period")
                 self.assertNotIn("fit", app.session_state)
                 self.assertNotIn("passage_result", app.session_state)
                 self.detect.assert_called_once()

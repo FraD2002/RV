@@ -255,16 +255,25 @@ def date_span(series, start, end):
     return selected
 
 
-def asof_quotes(file, pos, unit, asof, date_format=None, decimal=None):
+def asof_quotes(file, pos, unit, asof, date_format=None, decimal=None, *, start=None):
     """Partition rows before interpreting numbers or resolving duplicate observations."""
     if pos not in file.labels:
         raise ValueError(f"{file.name} · missing column {pos}.")
     dates = _dates(file.raw[file.date], date_format, asof)
     published = dates if file.publication is None else _dates(file.raw[file.publication], date_format, asof)
     known = dates.notna() & published.notna()
-    before = known if asof is None else known & (dates <= asof) & (published <= asof)
-    history = replace(file, raw=file.raw.loc[before])
+    available = known if asof is None else known & (dates <= asof) & (published <= asof)
+    eligible = available if start is None else available & (dates >= pd.Timestamp(start))
+    if not eligible.any():
+        raise ValueError("No quotes available in the selected period.")
+    history = replace(file, raw=file.raw.loc[eligible])
     quotes, note = clean(history, pos, unit, date_format, decimal)
+    # A short interval can obscure the source cadence. Use only its available calendar as a fallback.
+    frequency = source_frequency(quotes.index)
+    if not frequency and start is not None:
+        calendar = dates[available & ~file.raw[pos].str.lower().isin(MISSING)]
+        frequency = source_frequency(pd.DatetimeIndex(calendar.unique()).sort_values())
+    quotes.attrs["source_frequency"] = frequency
     columns = [file.date, pos] + ([] if file.publication is None else [file.publication])
     quotes.attrs["digest"] = sha256(history.raw[columns].to_csv(index=False).encode()).hexdigest()
     quotes.attrs["excluded"] = len(history.raw) + file.blanks + (~known).sum() - len(quotes)

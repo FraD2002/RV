@@ -124,13 +124,13 @@ def source_columns(key, many, files=st):
     return {c: choices[c] for c in selection}
 
 
-def quote_history(columns, units, asof, key):
+def quote_history(columns, units, asof, key, start):
     series, later, formats, details, identity = {}, {}, {}, [], []
     for label, (file, pos) in columns.items():
         settings = {"date_format": formats.get(file.name)}
         while True:
             try:
-                quotes, future, note = data.asof_quotes(file, pos, units[label], asof, **settings)
+                quotes, future, note = data.asof_quotes(file, pos, units[label], asof, start=start, **settings)
                 break
             except data.Ambiguous as exc:
                 name = file.name if exc.field == "date_format" else label
@@ -165,7 +165,7 @@ def external_series(panel, key, many=False):
         unit = st.selectbox("External quote unit", [*data.FACTORS, "index points"], index=None,
                             accept_new_options=True, placeholder="As quoted", key=key + "_unit",
                             persist_state="session")
-        result = quote_history(columns, dict.fromkeys(columns, unit), panel["asof"], key)
+        result = quote_history(columns, dict.fromkeys(columns, unit), panel["asof"], key, panel["levels"].index[0])
         if result is None:
             return None
         series, later, _, identity, digests = result
@@ -238,11 +238,15 @@ def instrument_table(columns, market):
     return ordered, currency
 
 
+def tenor(years):
+    return f"{12 * years:g}M" if years < 1 else f"{years:g}Y"
+
+
 def instrument_summary(meta, currency, unit):
     summary = meta.drop(columns=["File", "Column", "Base", "Scale"], errors="ignore").reset_index()
     for field in ("Maturity", "Expiry", "Underlying", "Start", "End"):
         if field in summary:
-            summary[field] = summary[field].map(lambda y: f"{y * 12:g}M" if y < 1 else f"{y:g}Y")
+            summary[field] = summary[field].map(tenor)
     if currency:
         summary["Currency"] = currency
     summary["Source unit"] = summary.pop("Unit")
@@ -258,7 +262,7 @@ def observation_clock(levels, frequency, identity):
         state.pop("pca_equal_time", None)
         st.warning("Choose a source frequency for time-based analysis.")
         return False
-    dates, source = levels.index, "full history"
+    dates, source = levels.index, "selected period"
     panel = state.get("panel")
     if panel and identity == panel["identity"] and "confirmed" in state and data.regular(dates, frequency):
         dates, source = state.confirmed["series"].index, "confirmed spread"
@@ -273,6 +277,13 @@ def observation_clock(levels, frequency, identity):
                "Use a regular segment or specify equal observation time.")
     return st.checkbox("Treat successive observations as equally spaced", key="pca_equal_time",
                        persist_state="session", help="Count each interval as one period, including gaps.")
+
+
+def sampled_date(label, dates, key):
+    if key in state and state[key] not in dates:
+        del state[key]
+    return st.selectbox(label, list(dates), format_func=lambda d: f"{d:%Y-%m-%d}",
+                        key=key, persist_state="session", width=220)
 
 
 def pca_sources():
@@ -290,31 +301,35 @@ def pca_sources():
         meta, currency = instrument_table(selected, market)
         lookup = {(f.name, f.labels[i]): (f, i) for f, i in selected.values()}
         columns = {row.Index: lookup[row.File, row.Column] for row in meta.itertuples()}
+        st.subheader("Analysis period")
         with st.container(horizontal=True):
-            mode = st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
             dates: dict = dict(min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
                                format="YYYY-MM-DD", persist_state="session")
-            start = st.date_input("PCA start", None, key="pca_start", help="Leave empty for full history.", **dates)
-            cutoff = st.date_input("As of", None, key="pca_asof", help="Leave empty for the last common date.", **dates)
+            start = st.date_input("Start date", None, key="pca_start", **dates)
+            cutoff = st.date_input("End date (as of)", None, key="pca_asof",
+                                   help="Only observations available by this date are used.", **dates)
+            mode = st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
+        if start and cutoff and start > cutoff:
+            raise ValueError("Start date must be on or before End date (as of).")
         asof = pd.Timestamp(cutoff) if cutoff else None
-        result = quote_history(columns, meta.Unit, asof, "pca")
+        result = quote_history(columns, meta.Unit, asof, "pca", start)
         if result is None:
             return None
         series, future, details, identity, digests = result
         common = data.common_quotes(series)
         if common.empty:
-            raise ValueError("The selected series have no common dates by the cutoff.")
+            raise ValueError("The selected series have no common dates in this period.")
         if asof is None:
             asof = common.index[-1]
             if any(f.publication is not None or series[k].index[-1] > asof for k, (f, _) in columns.items()):
-                result = quote_history(columns, meta.Unit, asof, "pca_cutoff")
+                result = quote_history(columns, meta.Unit, asof, "pca_cutoff", start)
                 if result is None:
                     return None
                 series, future, details, identity, digests = result
                 common = data.common_quotes(series)
                 if common.empty:
                     raise ValueError("No common observations were published by the cutoff.")
-        schedules = {k: data.source_frequency(s.index) for k, s in series.items()}
+        schedules = {k: s.attrs["source_frequency"] for k, s in series.items()}
         observed = set(schedules.values()) - {""}
         if len(observed) > 1:
             raise ValueError("Different source frequencies · " + ", ".join(f"{k} {v}" for k, v in schedules.items()))
@@ -326,12 +341,12 @@ def pca_sources():
                                      key="pca_frequency", persist_state="session") or ""
         weekly = frequency == "Daily" and st.checkbox("Weekly sampling · last common observation by Friday",
                                                      value=True, key="pca_weekly", persist_state="session")
-        if frequency:
-            st.caption(f"Source frequency · {frequency}   |   PCA sampling · {'Weekly' if weekly else frequency}")
         if frequency in data.PERIOD:
             if any(not s.index.to_period(data.PERIOD[frequency]).is_unique for s in series.values()):
                 raise ValueError(f"Multiple observations per period. Check the {frequency.lower()} source frequency.")
         levels = data.common_quotes(series, True) if weekly else common
+        if len(levels) < 2 + (mode == "Changes"):
+            raise ValueError("Choose a period with at least two usable PCA observations.")
         later = data.common_quotes(future, weekly)
         if weekly:
             frequency = "Weekly"
@@ -341,25 +356,16 @@ def pca_sources():
                 st.caption("Partial final week · only common observations through the cutoff are included.")
         base = None
         if market in ("Commodities", "FX") and st.checkbox("Rebase to one", key="pca_rebase", persist_state="session"):
-            base = pd.Timestamp(st.date_input("Common base date", levels.index[0].date(),
-                                min_value=levels.index[0].date(), max_value=levels.index[-1].date(),
-                                key="pca_base", persist_state="session"))
+            base = sampled_date("Common base date", levels.index, "pca_base")
         levels, later, meta, unit = data.transform(levels, later, meta, market, base)
         with summary:
             instrument_summary(meta, currency, unit)
-        window = levels.loc[pd.Timestamp(start):] if start else levels
-        if len(window) < 2 + (mode == "Changes"):
-            raise ValueError("Choose a window with at least two usable PCA observations.")
-        duplicates = window.columns[window.T.duplicated(keep=False)]
+        duplicates = levels.columns[levels.T.duplicated(keep=False)]
         if len(duplicates):
             raise ValueError("Duplicate series · " + ", ".join(duplicates))
-        if asof != levels.index[-1]:
-            st.caption(f"Decision cutoff {asof:%Y-%m-%d} · Last common observation {levels.index[-1]:%Y-%m-%d}")
-        st.caption(f"Full history · {levels.index[0]:%Y-%m-%d} to {levels.index[-1]:%Y-%m-%d} · "
-                   f"{len(levels):,} sampled levels")
-        count = len(window) - (mode == "Changes")
-        st.caption(f"PCA estimation period · {window.index[0]:%Y-%m-%d} to {window.index[-1]:%Y-%m-%d} · "
-                   f"{count:,} {mode.lower()}")
+        sampling = "Weekly from daily quotes" if weekly else frequency or "Frequency unknown"
+        cutoff_note = f" · Decision cutoff {asof:%Y-%m-%d}" if asof != levels.index[-1] else ""
+        st.caption(f"{pca_period(levels, mode)} · {sampling}{cutoff_note}")
         with st.expander("Source details"):
             st.caption(f"{len(common):,} exact common dates before sampling · "
                        f"{details.Excluded.sum():,} source quotes excluded before alignment")
@@ -369,14 +375,14 @@ def pca_sources():
                 st.caption(f"Base quotes on {base:%Y-%m-%d} · scale applies after quote direction.")
             st.dataframe(meta.drop(columns=["Maturity", "Expiry", "Underlying", "Start", "End"], errors="ignore"),
                          alt="Original file and column identifiers with fixed quote conversions")
-        if (window.index[-1] - window.index[0]).days < 365:
-            st.caption("The PCA window covers less than a year.")
-        signature = (identity, market, mode, currency, asof, start, frequency, weekly, base,
+        if (levels.index[-1] - levels.index[0]).days < 365:
+            st.caption("The selected period covers less than a year.")
+        signature = (identity, market, mode, currency, start, cutoff, asof, frequency, weekly, base,
                      tuple(meta.itertuples(name=None)))
         equal = observation_clock(levels, frequency, signature)
-        if mode == "Changes" and not (frequency and (equal or data.regular(window.index, frequency))):
-            raise ValueError("Changes require a frequency and a regular window or equal observation time.")
-        return dict(levels=levels, window=window, later=later, mode=mode, market=market,
+        if mode == "Changes" and not (frequency and (equal or data.regular(levels.index, frequency))):
+            raise ValueError("Changes require a frequency and regular intervals or equal observation time.")
+        return dict(levels=levels, later=later, mode=mode, market=market,
                     ordered=market in ("Yield curve", "Swap forwards"), frequency=frequency,
                     unit=unit, currency=currency, meta=meta, asof=asof, base=base, equal_time=equal,
                     identity=signature, digests=digests)
@@ -433,7 +439,7 @@ def reset_source():
 
 def select_period(full):
     first, last = full.index[0].date(), full.index[-1].date()
-    ranges = {"Full history": (first, last)}
+    ranges = {"Full selected period": (first, last)}
     if state.splits:
         for row in state.periods.itertuples():
             ranges[f"{row.Start} to {row.End}"] = (row.Start, row.End)
@@ -521,9 +527,14 @@ def observation_unit(series):
     return PERIODS[frequency]
 
 
-def period(series):
+def period(series, noun="observation"):
     dates = f"{series.index[0]:%Y-%m-%d} to {series.index[-1]:%Y-%m-%d}"
-    return f"{dates} · {len(series):,} observation{'s' if len(series) != 1 else ''}"
+    return f"{dates} · {len(series):,} {noun}{'s' if len(series) != 1 else ''}"
+
+
+def pca_period(levels, mode):
+    changes = f" · {len(levels) - 1:,} changes" if mode == "Changes" else ""
+    return period(levels, "level") + changes
 
 
 def title(key):
@@ -566,15 +577,15 @@ def position_label(draft):
 
 
 def context_line():
-    if "panel" not in state:
+    if page == "sources" or "panel" not in state:
         return
     panel = state.panel
-    if "draft" in state and page not in ("sources", "individual", "structure", "factors", "external"):
+    if "draft" in state and page not in ("individual", "structure", "factors", "external"):
         status = "Confirmed" if "confirmed" in state else "Draft"
         st.caption(f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}")
     else:
         st.caption(f"{panel['market']} · {panel['mode']} · {panel['unit']} · "
-                   f"{panel['frequency'] or 'Frequency unknown'} · {period(panel['window'])}")
+                   f"{panel['frequency'] or 'Frequency unknown'} · {period(panel['levels'], 'level')}")
 
 
 def locked(key, reason):
@@ -655,14 +666,6 @@ def show_stationarity(tests, sample):
                  alt=f"ADF and KPSS results for {sample.lower()} at the 5% significance level")
 
 
-def show_period(series):
-    description = period(series)
-    if len(series) > 1:
-        gaps = series.index.to_series().diff().dt.days
-        description += f" · Days between observations · Min {gaps.min():g}   Max {gaps.max():g}"
-    st.caption(description)
-
-
 def plot_history(series, **options):
     figure = diagnostics.history(series, **options)
     key = "full_history" if "periods" in options else "changes" if "differences" in options else "levels"
@@ -671,7 +674,8 @@ def plot_history(series, **options):
 
 def show_history(series):
     st.subheader(series.name)
-    show_period(series)
+    gaps = series.index.to_series().diff().dt.days
+    st.caption(f"Days between observations · Min {gaps.min():g}   Max {gaps.max():g}")
     plot_history(series)
     st.text(diagnostics.summary(series))
     show_changes(series)
@@ -679,13 +683,15 @@ def show_history(series):
 
 def show_changes(series):
     changes = diagnostics.changes(series)
+    if page == "individual":
+        st.caption(f"First differences · {period(changes)}")
     plot_history(series, differences=changes)
     st.text(diagnostics.summary(changes))
     return changes
 
 
 def show_full(full, periods, sample):
-    st.subheader("Full history", help=(
+    st.subheader("Full selected period", help=(
         "The model compares a lasting change in the spread with a temporary shock. Dashed lines mark estimated "
         "level changes. Horizontal lines show sample means. Each estimated period must cover at least 15% of "
         "the observations, rounded to the nearest observation, so recent or gradual changes may go undetected. "
@@ -722,18 +728,21 @@ def show_sample(sample, tests, evidence, reason):
         st.caption(explanation)
         st.subheader("Order of integration")
         st.text(diagnostics.integration_order(evidence, support))
+
+
 def analysis_dates(sample):
-    window = state.panel["window"]
-    if sample is not None and window.index.equals(sample.index):
-        st.caption(f"PCA estimation period and Spread analysis period · {period(sample)}")
+    levels = state.panel["levels"]
+    estimation = pca_period(levels, state.panel["mode"])
+    if sample is not None and levels.index.equals(sample.index):
+        st.caption(f"PCA estimation period and Spread analysis period · {estimation}")
     else:
         left, right = st.columns(2)
         left.markdown("**PCA estimation period**")
-        left.caption(period(window))
+        left.caption(estimation)
         right.markdown("**Spread analysis period**")
         right.caption(period(sample) if sample is not None else "Select a date range.")
-    if sample is not None and sample.index[-1] < window.index[-1]:
-        st.warning("Retrospective analysis using later weights. For an earlier decision, change As of "
+    if sample is not None and sample.index[-1] < levels.index[-1]:
+        st.warning("Retrospective analysis using later weights. For an earlier decision, change End date (as of) "
                    "on Sources and confirm the recalculated position.")
 
 
@@ -762,7 +771,9 @@ def screen():
     tests = selected_tests(sample) if sample is not None else (None, None)
     evidence, reason = diagnostics.stationarity_gate(tests, state.splits, bounds)
     if state.splits is None:
-        reason = "Level break analysis unavailable · " + state.detector_error
+        reason = state.detector_error
+        if len(full) >= breaks.MIN_OBSERVATIONS:
+            reason = "AR mBIC unavailable · " + reason
     elif sample is not None and not time_ready(sample):
         reason = "Check frequency and gaps on Sources or select a regular period on Spread."
     if reason and "selection" in state:
@@ -779,6 +790,8 @@ def screen():
                        "Engle–Granger test.")
         if sample is not None:
             show_sample(sample, tests, evidence, reason)
+        elif state.splits is None:
+            st.warning(reason)
     return sample, reason
 
 
@@ -828,7 +841,7 @@ def profile_chart(panel, values, label, key, *, bars=True):
     axis, meta = "Instrument", panel["meta"]
     if panel["market"] == "Yield curve":
         axis = "Maturity"
-        values = values.set_axis([f"{t:g}Y" if t >= 1 else f"{12*t:g}M" for t in meta.Maturity])
+        values = values.set_axis(meta.Maturity.map(tenor))
     elif panel["market"] == "Swap forwards":
         length = meta.End - meta.Start
         if np.allclose(length, length.iloc[0]):
@@ -956,31 +969,48 @@ def explore_external(panel, b):
             rolling_chart(y, x, "explore_roll")
 
 
+def variance_percent(value):
+    return "<0.001%" if 0 < value < .001 else f"{value:.3f}%"
+
+
 def show_structure(panel, b):
     factors, v, unit = b["factors"], b["loadings"], panel["unit"]
-    st.subheader("Fraction of total variance")
-    shares = b["shares"].set_axis([str(i+1) for i in range(len(b["values"]))])
-    figure = diagnostics.profile(shares.to_frame("Share"), "Component number", "Variance share")
-    figure["yAxis"].update(min=0, max=1)
-    pca_chart(figure, "Variance shares of components in descending eigenvalue order", 245, key="pc_variance")
-    st.caption(chart_period(b["x"]))
+    st.subheader("Explained variance")
+    shares = 100 * b["shares"]
+    bars = shares.set_axis([str(i + 1) for i in range(len(shares))]).to_frame("Explained variance")
+    figure = diagnostics.profile(bars, "Component number", "Explained variance")
+    figure["color"] = list(diagnostics.PALETTE)
+    figure["series"][0]["colorBy"] = "data"
+    figure["yAxis"].update(min=0, max=100, axisLabel=dict(formatter="{value}%"))
+    figure["dataset"]["source"]["Percentage"] = shares.map(variance_percent).to_numpy()
+    figure["tooltip"].update(trigger="item", formatter="Factor {b} · {@Percentage}")
+    pca_chart(figure, "Percentage of variance explained by each component", 245, key="pc_variance")
+    eigenvalue = "Eigenvalue" if unit == "dimensionless" else f"Eigenvalue ({unit}²)"
+    table = pd.DataFrame({eigenvalue: b["values"], "Explained variance": shares,
+                          "Cumulative explained variance": 100 * b["shares"].cumsum()})
+    table = table.rename(index=factor_name).reset_index()
+    st.dataframe(table.style.format({
+        eigenvalue: lambda x: f"{x:.3g}" if 0 < x < .005 else f"{x:.2f}",
+        "Explained variance": variance_percent, "Cumulative explained variance": variance_percent,
+    }), hide_index=True, row_height=28, alt="Eigenvalues and individual and cumulative explained variance")
     if b["rank"] < len(shares):
         st.warning(f"Only {b['rank']} of {len(shares)} directions have measurable variance.")
-    with st.expander("Eigenvalues and cumulative shares"):
-        table = pd.DataFrame({f"Eigenvalue ({unit}²)": b["values"], "Share": b["shares"],
-                              "Cumulative": b["shares"].cumsum()}).rename(index=factor_name)
-        st.dataframe(table, column_config={c: st.column_config.NumberColumn(format="%.7g") for c in table},
-                     alt="Eigenvalues with individual and cumulative variance fractions")
     if factors:
-        st.subheader("Factor sensitivities")
+        st.subheader("Eigenvectors")
         shown = factors[:3]
         if len(factors) > 3:
             extra = st.selectbox("Additional factor", factors[3:], index=None, key="pc_extra",
                                  format_func=factor_name, persist_state="session", width=250)
             if extra:
                 shown.append(extra)
-        profile_chart(panel, v[shown].rename(columns=factor_name), "Sensitivity", "pc_loadings_chart")
-        st.caption(f"{chart_period(b['x'])} · Quote response per unit increase in the factor.")
+        loadings = v[shown].rename(columns=factor_name).rename_axis("Instrument")
+        if panel["market"] == "Yield curve":
+            loadings = loadings.set_axis(panel["meta"].Maturity.map(tenor))
+        figure = diagnostics.profile(loadings, loadings.index.name, "Sensitivity")
+        pca_chart(figure, "Factor sensitivities in instrument order", key="pc_loadings_chart")
+        st.dataframe(loadings, row_height=28, alt="Normalized eigenvectors in chart order",
+                     column_config={c: st.column_config.NumberColumn(format="%+.3f") for c in loadings})
+        st.caption("Dimensionless coefficients · Quote response per unit increase in the factor.")
     factor_details(panel, b)
 
 
@@ -1109,8 +1139,7 @@ def show_residuals(panel, b):
         state.pc_projection = (k, *pca.reconstruct(b, k))
     _, fitted, residual = state.pc_projection
     x, unit = b["x"], panel["unit"]
-    date = st.selectbox("Display date", list(x.index[::-1]), format_func=lambda d: f"{d:%Y-%m-%d}",
-                        key="pc_display_date", persist_state="session", width=220)
+    date = sampled_date("Display date", x.index[::-1], "pc_display_date")
     st.subheader(f"Residuals after {k} factor{'s' if k != 1 else ''}")
     profile_chart(panel, residual.loc[date].to_frame("Residual"), f"Residual ({unit})", "pc_residuals")
     interval = f"{date:%Y-%m-%d}"
@@ -1118,7 +1147,7 @@ def show_residuals(panel, b):
         previous = b["levels"].index[x.index.get_loc(date)]
         interval = f"Unusual moves from {previous:%Y-%m-%d} to {date:%Y-%m-%d}"
     st.caption(f"{panel['frequency'] or 'Frequency unknown'} · {interval} · Observed minus reconstructed "
-               f"· As of {panel['asof']:%Y-%m-%d}")
+               f"· End date (as of) {panel['asof']:%Y-%m-%d}")
     if k == 0:
         st.caption("With no retained factors, each residual measures deviation from the sample mean.")
     if view == DIRECTIONAL:
@@ -1247,7 +1276,7 @@ def show_position(panel, b, draft):
         st.dataframe(table, column_config={key: st.column_config.NumberColumn(format="%.17g") for key in table},
                      alt="Fixed centre and effect of each isolated one-unit quote rise")
     history_chart(draft["position"], panel["unit"])
-    st.caption(f"{period(draft['position'])} · {panel['frequency']} · Fixed weights applied retrospectively.")
+    st.caption("Fixed weights applied retrospectively.")
     if panel["market"] in ("FX", "Commodities", "Volatility surface"):
         st.caption("Quote exposure only. Contract sizes, vega and currency P&L require instrument terms.")
 
@@ -1355,7 +1384,6 @@ def block_comparison(panel, b, draft, pc):
     values = pd.DataFrame(rows).T
     if values.notna().any().any():
         figure = diagnostics.profile(values, "Period", f"{factor_name(pc)} sensitivity")
-        figure["color"] = [f"rgb({v},{v},{v})" for v in np.linspace(40, 208, len(values.columns), dtype=int)]
         pca_chart(figure, f"Sign-aligned {factor_name(pc)} sensitivities by instrument and calendar block",
                   key="pc_blocks_chart")
         partial = " · * Partial block" if ordered.Partial.any() else ""
@@ -1548,6 +1576,13 @@ def confirm_position(panel, draft):
 
 def show_individual(panel):
     levels = panel["levels"]
+    if panel["market"] == "Yield curve":
+        st.subheader("Observed yield curve")
+        date = sampled_date("Curve date", levels.index[::-1], "pc_curve_date")
+        years = panel["meta"].Maturity
+        yields = levels.loc[date, years.index] / 100
+        curve = diagnostics.observed_curve(years, yields, years.map(tenor))
+        pca_chart(curve, f"Observed yields in percent on {date:%Y-%m-%d}", 245, key="pc_observed_curve")
     name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
     show_history(describe_position(levels[name].copy(), panel))
 
@@ -2496,7 +2531,7 @@ def load_pca():
         reset_panel()
         if panel is None:
             return
-        state.basis = pca.fit(panel["window"], panel["mode"] == "Changes")
+        state.basis = pca.fit(panel["levels"], panel["mode"] == "Changes")
     elif panel["equal_time"] != old["equal_time"]:
         clear_results()
         state.pop("pc_monitor", None)
@@ -2548,7 +2583,7 @@ def render_page(sample):
             st.caption(f"{len(b['x']):,} changes between successive observations, dated by the second quote.")
         if b["tied"]:
             st.warning("Tied factors · " + ", ".join(b["tied"]) + ". Only their joint space is identified.")
-        if not data.regular(panel["window"].index, panel["frequency"]):
+        if not data.regular(panel["levels"].index, panel["frequency"]):
             st.caption("Irregular intervals · " + ("Each interval counts as one step." if panel["equal_time"]
                        else "For time calculations, check the frequency and gaps on Sources."))
         if page in ("exposure", "stability"):

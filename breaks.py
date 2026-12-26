@@ -8,6 +8,7 @@ import numpy as np
 
 
 SPECIFICATION = "AR(1) adaptive Student-t mBIC 2.75 D>2 v2"
+MIN_OBSERVATIONS = 150
 LIMIT = .99999
 
 
@@ -343,8 +344,9 @@ def level_breaks(full):
     x = np.asarray(full, dtype=float)
     if x.ndim != 1 or not np.isfinite(x).all():
         raise ValueError("a finite one-dimensional series is required")
-    if len(x) < 150:
-        raise ValueError("fewer than 150 observations in the full history")
+    if len(x) < MIN_OBSERVATIONS:
+        raise ValueError(f"AR mBIC requires {MIN_OBSERVATIONS} spread observations. "
+                         f"The selected period contains {len(x)}.")
     h = (3 * len(x) + 10) // 20
     try:
         with np.errstate(over="raise", divide="raise", invalid="raise"):

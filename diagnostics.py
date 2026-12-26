@@ -16,6 +16,7 @@ import models
 
 INK = "#252b2e"
 ACCENT = "#116964"
+PALETTE = ("#225E91", "#B65119", "#148071", "#7853A2", "#A03C59", "#867120", "#357F99", "#5A7542")
 
 
 STATIONARITY_SPECIFICATION = "ADF-AIC / KPSS-AR(1)-Bartlett-auto-v1"
@@ -129,7 +130,7 @@ def stationarity_gate(tests, splits, bounds):
     if bounds is None or bounds[0] >= bounds[1]:
         return evidence, "Select a period containing observations."
     if splits is None:
-        return evidence, "Level break analysis is unavailable for the full history."
+        return evidence, "Level break analysis is unavailable for the selected period."
     start, end = bounds
     if any(start < t < end for t in splits):
         return evidence, "Select a period within one estimated segment. This sample spans a level break."
@@ -201,7 +202,7 @@ def _axes(x_axis, y_label, scale=False):
     """Keep grid margins consistent so related figures line up vertically."""
     if len(y_label) > 50:
         y_label = fill(y_label, width=36)
-    axis = dict(splitLine=dict(show=True, lineStyle=dict(color="#D7D7D7", width=.7)),
+    axis = dict(splitLine=dict(show=True, lineStyle=dict(color="#DFE5E8", width=.8)),
                 axisLine=dict(onZero=False, lineStyle=dict(color="#51565A")))
     return dict(
         animation=False, useUTC=True, backgroundColor="white",
@@ -438,14 +439,21 @@ def _lines(values, x_label, y_label, dashed=()):
     return figure
 
 
-def _latest(x, y):
+def _latest(x, y, color=ACCENT):
     return dict(symbol="circle", symbolSize=10, label=dict(show=False),
-                itemStyle=dict(color=ACCENT, borderColor="white", borderWidth=1.5),
+                itemStyle=dict(color=color, borderColor="white", borderWidth=1.5),
                 data=[dict(name="Latest", coord=[x, y])])
+
+
+def _series_index(name, position):
+    """Keep a factor's colour and line pattern when displayed alone or on a second axis."""
+    label, _, number = str(name).partition(" ")
+    return int(number) - 1 if label == "Factor" and number.isdecimal() else position
 
 
 def timeline(values, label, right=None):
     """Compare raw levels on one time axis. The final series may have a separate scale."""
+    styles = [_series_index(c, i) for i, c in enumerate(values.columns)]
     if right:
         names = [f"{c} ({'right' if i == len(values.columns)-1 else 'left'})"
                  for i, c in enumerate(values.columns)]
@@ -463,11 +471,28 @@ def timeline(values, label, right=None):
     figure["series"][0]["markLine"] = zero_line()
     for i, line in enumerate(figure["series"]):
         line["yAxisIndex"] = int(bool(right) and i == len(values.columns)-1)
-        line["lineStyle"].update(width=[1.9, 1.3, 1.9][i], type=["solid", "dashed", "solid"][i])
+        color = INK if right and len(values.columns) == 2 and i == 0 else PALETTE[styles[i] % len(PALETTE)]
+        line["itemStyle"] = dict(color=color)
+        line["lineStyle"].update(color=color, width=1.7, type=("solid", "dashed", "dotted")[styles[i] % 3])
         y = values.iloc[-1, i]
         if pd.notna(y):
-            line["markPoint"] = _latest(values.index[-1].timestamp() * 1000, y)
-    figure.update(color=[INK, "#555d61", "#92999c"], tooltip=dict(trigger="axis", confine=True))
+            line["markPoint"] = _latest(values.index[-1].timestamp() * 1000, y, color)
+    figure.update(tooltip=dict(trigger="axis", confine=True))
+    return figure
+
+
+def observed_curve(years, yields, tenors):
+    """Use actual maturities for horizontal distance and mark only observed yields."""
+    points = pd.DataFrame({"Years": years, "Yield": yields, "Tenor": tenors}).sort_values("Years")
+    axis = dict(type="value", scale=True, name="Maturity (years)", nameLocation="middle", nameGap=32)
+    figure = _axes(axis, "Yield (%)", scale=True)
+    figure["grid"].update(left=76, right=30, top=30)
+    line = dict(type="line", encode=dict(x=0, y=1), smooth=False, showSymbol=True, symbol="circle",
+                symbolSize=7, itemStyle=dict(color=PALETTE[0]), lineStyle=dict(width=1.8),
+                label=dict(show=True, position="top", distance=9, formatter="{@Tenor}", color=INK),
+                labelLayout=dict(hideOverlap=True))
+    figure.update(dataset=dict(source=points.reset_index(drop=True)), series=[line],
+                  tooltip=dict(trigger="item", confine=True, formatter="{@Tenor} · {@Yield}%"))
     return figure
 
 
@@ -477,18 +502,17 @@ def profile(values, axis, label, bars=True):
     figure["grid"].update(left=76, right=24, top=44)
     figure["xAxis"].update(type="category", axisLabel=dict(hideOverlap=True), splitLine=dict(show=False))
     figure["yAxis"].update(scale=not bars, nameGap=50)
-    figure.update(color=[INK, "white", "#b4b8ba", "#676e71"], tooltip=dict(trigger="axis", confine=True))
+    colors = [PALETTE[_series_index(c, i) % len(PALETTE)] for i, c in enumerate(values.columns)]
+    figure.update(color=colors, tooltip=dict(trigger="axis", confine=True))
     if len(values.columns) == 1:
         figure.pop("legend")
         figure["grid"]["top"] = 16
-        figure["color"] = ["#b4b8ba"]
     if bars:
         for line in figure["series"]:
             line.update(type="bar", barGap="5%", barMaxWidth=85,
-                        itemStyle=dict(borderColor=INK, borderWidth=1))
+                        itemStyle=dict(borderColor=INK, borderWidth=.4))
         figure["series"][0]["markLine"] = zero_line()
     else:
-        figure["color"] = [INK, "#697579"]
         for line, style in zip(figure["series"], ("solid", "dashed")):
             line.update(showSymbol=True, symbolSize=6, lineStyle=dict(type=style, width=1.6))
     return figure
