@@ -1565,6 +1565,13 @@ def compare_series(panel):
             pca_chart(chart, f"{y} against {x} by observation date", key="pc_quote_pair")
 
 
+def correlation_color(r):
+    if pd.isna(r):
+        return ""
+    hue = 210 if r > 0 else 0
+    return f"background-color: hsl({hue}, 75%, {100 - 14 * abs(r):.1f}%); color: {diagnostics.INK}"
+
+
 def show_individual(panel):
     levels = panel["levels"]
     if panel["market"] == "Yield curve":
@@ -1576,6 +1583,12 @@ def show_individual(panel):
         pca_chart(curve, f"Observed yields in percent on {date:%Y-%m-%d}", 245, key="pc_observed_curve")
     name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
     show_history(describe_position(levels[name].copy(), panel))
+    with st.expander("Correlation matrix", key="pc_correlations", on_change="rerun") as correlations:
+        if correlations.open:
+            matrix = state.basis["x"].corr(method="pearson")
+            st.dataframe(matrix.style.apply(lambda col: col.map(correlation_color)), row_height=28,
+                         column_config={c: st.column_config.NumberColumn(format="%.2f") for c in matrix},
+                         alt="Pearson correlations between PCA input series")
     compare_series(panel)
 
 

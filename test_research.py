@@ -1895,11 +1895,14 @@ class PCAWorkflowChecks(unittest.TestCase):
         for key, expected in (("levels", series), ("changes", diag.changes(series))):
             pd.testing.assert_series_equal(observed(app.echarts_chart(key=key)), expected, check_names=False)
             self.assertIn(diag.summary(expected), [t.value for t in app.text])
-        comparison, = app.main.expander
+        matrix, comparison = app.main.expander
+        self.assertEqual(matrix.label, "Correlation matrix")
+        self.assertFalse(matrix.proto.expanded)
         self.assertEqual(comparison.label, "Compare two series")
         self.assertFalse(comparison.proto.expanded)
-        app.session_state["pc_compare"] = True
+        app.session_state["pc_correlations"] = app.session_state["pc_compare"] = True
         app.run()
+        pd.testing.assert_frame_equal(app.expander(key="pc_correlations").dataframe[0].value, b["x"].corr())
         app.selectbox(key="pc_quotes_x").select("DGS2").run()
         self.assertNotIn("DGS2", app.selectbox(key="pc_quotes_y").options)
         app.selectbox(key="pc_quotes_y").select("DGS10").run()
