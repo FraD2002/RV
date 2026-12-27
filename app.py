@@ -549,7 +549,15 @@ def title(key):
 
 def header():
     _, _, help_text = PAGES[page]
-    if state.get("panel", {}).get("market") != "Yield curve":
+    panel = state.get("panel", {})
+    if panel.get("mode") == "Changes":
+        if page == "idea":
+            help_text = ("Choose a shock one standard deviation above or below the factor’s sample mean. "
+                         "All other factors are held fixed.")
+        elif page == "maturities":
+            help_text = ("Compare observed changes with changes reconstructed from the retained factors. "
+                         "Choose the maturities that best express your view.")
+    if panel.get("market") != "Yield curve":
         help_text = help_text.replace("maturity", "instrument").replace("maturities", "instruments")
         help_text = help_text.replace("yields", "quotes").replace("curve reconstructed", "quotes reconstructed")
     with st.container(horizontal=True, vertical_alignment="center", wrap=False, key="page_header"):
@@ -589,7 +597,7 @@ def context_line():
         legs = [name for name in panel["levels"] if name in state.get("pc_legs", [])]
         names = "–".join(leg_labels(panel, legs))
         if view.startswith("PC"):
-            st.caption(f"{factor_name(view)} · {state.pc_direction} · {names} {trade_shape(panel, len(legs))}")
+            st.caption(f"{factor_name(view)} · {direction_label()} · {names} {trade_shape(panel, len(legs))}")
         else:
             st.caption(f"{view} · {names}" if names else view)
     elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
@@ -816,6 +824,7 @@ EXISTING = "Existing portfolio"
 DIRECTIONAL = "Directional bond selection"
 CONDOR = "Residual after three factors"
 FACTOR_DIRECTIONS = {"Increase": 1, "Decrease": -1}
+SHOCK_LABELS = {"Increase": "Positive shock (+1 SD)", "Decrease": "Negative shock (−1 SD)"}
 
 
 def pca_chart(figure, alt, height=290, *, key=None):
@@ -824,6 +833,10 @@ def pca_chart(figure, alt, height=290, *, key=None):
 
 def factor_name(name):
     return "Factor " + name[2:] if name and name.startswith("PC") and name[2:].isdigit() else name
+
+
+def direction_label():
+    return SHOCK_LABELS[state.pc_direction] if state.basis["changes"] else state.pc_direction
 
 
 def chart_period(frame):
@@ -1153,23 +1166,27 @@ def view_input(panel, b):
         view = st.selectbox("View", [*options, EXISTING], index=None, key="pc_view", persist_state="session",
                             placeholder="Choose a factor or portfolio", format_func=factor_name, on_change=reset_view)
         if view in b["factors"]:
-            st.selectbox("Factor direction", list(FACTOR_DIRECTIONS), index=None, key="pc_direction",
-                         placeholder="Choose a direction", persist_state="session", on_change=reset_view,
-                         kwargs={"keep_direction": True})
+            label = "shock" if b["changes"] else "direction"
+            st.selectbox(f"Factor {label}", list(FACTOR_DIRECTIONS), index=None, key="pc_direction",
+                         placeholder=f"Choose a {label}", format_func=SHOCK_LABELS.get if b["changes"] else str,
+                         persist_state="session", on_change=reset_view, kwargs={"keep_direction": True})
 
 
 def implied_yields(panel, loading, move):
+    changes = panel["mode"] == "Changes"
+    column = "Yield contribution (bp)" if changes else "Yield change"
     table = pd.DataFrame({
         "Maturity": panel["meta"].Maturity.map(tenor),
         "Eigenvector": loading,
-        "Yield change": move,
+        column: move,
         "Bond price": np.sign(move).map({-1: "↑", 0: "—", 1: "↓"}),
     })
     colors = {"↑": "color: #15803d", "↓": "color: #dc2626", "—": ""}
-    formats = {"Eigenvector": "%+.3f", "Yield change": "%+.2f bp"}
+    formats = {"Eigenvector": "%+.3f", column: "%+.3f" if changes else "%+.2f bp"}
+    description = "Yield contributions" if changes else "Implied yield changes"
     st.dataframe(table.style.apply(lambda col: col.map(colors), subset=["Bond price"]),
                  column_config={k: st.column_config.NumberColumn(format=v) for k, v in formats.items()},
-                 hide_index=True, row_height=28, alt="Implied yield changes and bond price direction by maturity")
+                 hide_index=True, row_height=28, alt=f"{description} and bond price direction by maturity")
 
 
 def show_idea(panel, b):
@@ -1180,7 +1197,7 @@ def show_idea(panel, b):
     view = complete_view()
     table = factor_summary(b).assign(View="No view")
     if view in b["factors"]:
-        table.at[view, "View"] = state.pc_direction
+        table.at[view, "View"] = direction_label()
     with summary:
         st.subheader("Factor summary")
         factor_table(panel, table, {"Z": "Z-score"}, "Historical statistics and your view on each factor")
@@ -1192,14 +1209,17 @@ def show_idea(panel, b):
     sign = FACTOR_DIRECTIONS[direction]
     loading = b["loadings"][view]
     move = loading * (sign * table.at[view, "SD"])
-    label = "Yield change" if panel["market"] == "Yield curve" else "Quote change"
-    caption = f"{name} {'rises' if sign > 0 else 'falls'} by one standard deviation. All other factors are held fixed."
+    is_yield = panel["market"] == "Yield curve"
     if b["changes"]:
         label = "Contribution to change"
-        caption += " Bars show contributions to one interval’s quote changes relative to the sample mean change."
+        quote = "yield" if is_yield else "quote"
+        caption = f"Contributions to {quote} changes from the selected factor shock, holding all other factors fixed."
+    else:
+        label = "Yield change" if is_yield else "Quote change"
+        caption = f"{name} {'rises' if sign > 0 else 'falls'} by one standard deviation. All other factors are held fixed."
     unit = "percentage points" if panel["unit"] == "%" else panel["unit"]
     profile_chart(panel, move.to_frame(name), f"{label} ({unit})", "pc_idea_chart")
-    if panel["market"] == "Yield curve" and not b["changes"]:
+    if is_yield:
         implied_yields(panel, loading, move)
     st.caption(caption)
 
@@ -1221,7 +1241,7 @@ def trade_context(view, panel=None):
     if not view.startswith("PC"):
         return view
     legs = required_legs(view)
-    parts = [factor_name(view), state.pc_direction]
+    parts = [factor_name(view), direction_label()]
     if panel:
         parts.append(trade_shape(panel, legs))
     hedges = {1: "No earlier factors to hedge", 2: "Hedge Factor 1", 3: "Hedge Factors 1 and 2"}

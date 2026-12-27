@@ -2439,6 +2439,37 @@ class PCAWorkflowChecks(unittest.TestCase):
             self.assertNotIn("basis", state)
             self.assertTrue(blocked(app, "structure", "spread"))
 
+    def test_factor_scenarios_by_mode(self):
+        app = self.treasury()
+        for mode in ("Changes", "Levels"):
+            app.selectbox(key="pca_mode").select(mode).run()
+            click(app, "idea")
+            self.assertIsNone(app.selectbox(key="pc_view").value)
+            self.assertNotIn("pc_direction", app.session_state)
+            b = app.session_state["basis"]
+            changes = mode == "Changes"
+            labels = ["Positive shock (+1 SD)", "Negative shock (−1 SD)"] if changes else ["Increase", "Decrease"]
+            column = "Yield contribution (bp)" if changes else "Yield change"
+            for pc in ("PC3", "PC4"):
+                app.selectbox(key="pc_view").select(pc).run()
+                direction = app.selectbox(key="pc_direction")
+                self.assertIsNone(direction.value)
+                self.assertEqual(direction.options, labels)
+                direction.select("Decrease").run()
+                self.assertEqual(app.dataframe[0].value.View.at[f"Factor {pc[2:]}"], labels[1])
+                yields = app.dataframe[1].value
+                self.assertEqual(list(yields), ["Maturity", "Eigenvector", column, "Bond price"])
+                expected = -b["loadings"][pc] * np.sqrt(b["values"][pc])
+                np.testing.assert_array_equal(yields.Eigenvector, b["loadings"][pc])
+                np.testing.assert_allclose(yields[column], expected)
+                np.testing.assert_array_equal(yields[column], plotted(app.echarts_chart(key="pc_idea_chart")).iloc[:, 1])
+                arrows = ["↑" if x < 0 else "↓" if x > 0 else "—" for x in expected]
+                self.assertEqual(yields["Bond price"].tolist(), arrows)
+            click(app, "next_maturities")
+            self.assertEqual(any("Relative value" in t.value for t in app.dataframe), not changes)
+            self.assertTrue(any(labels[1] in m.value for m in app.markdown))
+            click(app, "sources")
+
     def test_changes_and_existing_portfolio(self):
         app = self.panel()
         click(app, "sources")
@@ -2454,7 +2485,8 @@ class PCAWorkflowChecks(unittest.TestCase):
         b = app.session_state["basis"]
         chart = app.echarts_chart(key="pc_idea_chart")
         self.assertEqual(chart.spec["yAxis"]["name"], "Contribution to change (bp)")
-        self.assertEqual(len(app.dataframe), 1)
+        self.assertEqual(app.dataframe[0].value.View.at["Factor 2"], "Positive shock (+1 SD)")
+        np.testing.assert_array_equal(app.dataframe[1].value["Yield contribution (bp)"], plotted(chart)["Factor 2"])
         np.testing.assert_allclose(plotted(chart)["Factor 2"], b["loadings"].PC2 * np.sqrt(b["values"].PC2))
         click(app, "next_maturities")
         self.assertFalse(app.dataframe)
