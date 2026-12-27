@@ -1921,8 +1921,10 @@ class PCAWorkflowChecks(unittest.TestCase):
         app.date_input(key="pca_start").set_value(start or self.start).run()
         return app
 
-    def panel(self, start=None, legs=None):
+    def panel(self, start=None, legs=None, *, changes=False):
         app = self.treasury(start)
+        if changes:
+            app.selectbox(key="pca_mode").select("Changes").run()
         click(app, "next_structure")
         self.assertEqual(len(plotted(app.echarts_chart(key="pc_variance"))), 4)
         click(app, "next_factors")
@@ -2392,6 +2394,77 @@ class PCAWorkflowChecks(unittest.TestCase):
         for key in ("pc_legs", "draft", "confirmed", "tests", "bounds", "side"):
             self.assertNotIn(key, state)
 
+    def test_hedge_stability(self):
+        for changes in (False, True):
+            app = self.panel(legs=["DGS2", "DGS5", "DGS10"], changes=changes)
+            state = app.session_state
+            draft, b = state["draft"], state["basis"]
+            select(app, "Direction", "Long spread")
+            click(app, "next_exposure")
+            click(app, "next_stability")
+            selector, = app.selectbox
+            self.assertEqual(selector.value, "PC1")
+            self.assertEqual(selector.options, ["Factor 1", "Factor 2", "Factor 3", "Factor 4"])
+            selector.select("PC2").run()
+            self.assertNotIn("blocks", draft)
+            full = plotted(app.echarts_chart(key="pc_stability_P_full"))
+            recent = plotted(app.echarts_chart(key="pc_stability_P_recent"))
+            self.assertEqual((len(full), len(recent)), (91 if changes else 92, 27))
+            self.assertEqual(recent.Label.iloc[[0, -1]].tolist(), ["2024-07-05", "2024-12-31"])
+            pd.testing.assert_frame_equal(full.loc[full.Recent == 1].reset_index(drop=True), recent)
+            np.testing.assert_array_equal(full.iloc[:, 1], b["scores"].PC2)
+            y = draft["position"]
+            np.testing.assert_array_equal(full.iloc[:, 2], y.diff().iloc[1:] if changes else y)
+            self.assertEqual(full.columns[2], "Weekly change in spread (bp)" if changes else "Spread (bp)")
+            corr = app.dataframe[0].value
+            self.assertEqual(list(corr), ["Factor", "Full sample", "Last six months"])
+            self.assertAlmostEqual(corr.at[1, "Full sample"], 0.)
+            self.assertAlmostEqual(corr.at[1, "Last six months"], .40369144 if changes else .84966054)
+            if not changes:
+                self.assertIn("Correlation +0.850 · Slope +0.249 · R² 72.19%", [c.value for c in app.caption])
+
+            state["pc_blocks"] = True
+            app.run()
+            self.assertFalse(app.exception)
+            summary = app.dataframe[1].value
+            self.assertEqual(summary.Period.tolist(), ["Full sample", "2023*", "2024"])
+            self.assertEqual(summary.Observations.tolist(), [91, 38, 52] if changes else [92, 39, 53])
+            expected = ([[-.041177, -.325109], [.032139, .158901]] if changes else
+                        [[-.131130, -2.157302], [.158039, 2.515043]])
+            np.testing.assert_allclose(summary.iloc[:, 2:], [[0., 0.], *expected], atol=1e-6)
+            with patch.object(pca, "fit", side_effect=AssertionError):
+                app.selectbox(key="pc_stability_factor").select("PC3").run()
+                bars = plotted(app.echarts_chart(key="pc_blocks_chart"))
+                self.assertEqual(list(bars)[1:], ["2Y", "5Y", "7Y", "10Y"])
+                self.assertTrue((bars.iloc[:, 1:].to_numpy() @ b["loadings"].PC3.to_numpy() > 0).all())
+            app.segmented_control(key="pc_years").set_value(5).run()
+            self.assertEqual(len(app.echarts_chart), 2)
+            self.assertTrue(any("two periods" in item.value for item in app.info))
+            self.assertIs(draft, state["draft"])
+            self.assertEqual((state["pc_view"], state["pc_direction"], state["side"]),
+                             ("PC3", "Decrease", "Long spread"))
+            click(app, "hedge")
+            select(app, "Direction", "Short spread")
+            click(app, "stability")
+            app.selectbox(key="pc_stability_factor").select("PC2").run()
+            pd.testing.assert_frame_equal(app.dataframe[0].value, corr)
+            pd.testing.assert_frame_equal(plotted(app.echarts_chart(key="pc_stability_P_recent")), recent)
+            click(app, "pc_confirm")
+            pd.testing.assert_series_equal(state["confirmed"]["series"], y)
+
+    def test_short_stability_windows(self):
+        self.end = date(2024, 1, 5)
+        app = self.panel(date(2023, 10, 1), changes=True)
+        click(app, "stability")
+        app.session_state["pc_blocks"] = True
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual([c.key for c in app.echarts_chart], ["pc_stability_P_full"])
+        self.assertTrue(app.dataframe[0].value["Last six months"].isna().all())
+        self.assertTrue(any("coincide" in i.value for i in app.info))
+        self.assertEqual(app.dataframe[1].value.Observations.iat[-1], 0)
+        click(app, "pc_confirm")
+
     def test_short_history_gate_and_draft(self):
         with patch.object(breaks, "level_breaks", wraps=breaks.level_breaks) as detect:
             app = self.panel(date(2022, 3, 4))
@@ -2552,6 +2625,8 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertTrue(any("Final residual" in h.value for h in app.subheader))
         click(app, "stability")
         self.assertEqual(len(app.echarts_chart), 4)
+        np.testing.assert_allclose(plotted(app.echarts_chart(key="pc_stability_e_full")).iloc[:, 2],
+                                   state["draft"]["series"])
         click(app, "pc_confirm")
         position = state["confirmed"]
         y = pca.project(state["panel"]["levels"], b["center"], position["weights"])
@@ -2675,8 +2750,14 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "maturities")
         app.selectbox(key="pc_display_date").select(state["basis"]["x"].index[4]).run()
         click(app, "stability")
+        app.selectbox(key="pc_stability_factor").select("PC4").run()
+        state["pc_blocks"] = True
+        app.run()
+        app.segmented_control(key="pc_years").set_value(5).run()
         self.assertEqual(app.button(key="next_spread").label, "View spread")
-        self.assertIn("execution_result", state)
+        self.assertIs(state["execution_result"], result)
+        self.assertIs(state["confirmed"], confirmed)
+        self.assertIs(state["fit"], fit)
         click(app, "hedge")
         self.assertEqual(state["carry"], .5)
         select(app, "Direction", "Short spread")
@@ -3457,18 +3538,30 @@ class PCAChecks(unittest.TestCase):
         w = pca.weights(b, {"infl": 1, "tbilrate": -1})
         s = pca.project(self.levels, b["center"], w)
         recent = pca.regressions(b, s, recent=True).loc["PC3"]
-        sample = s.loc[s.index[-1] - pd.DateOffset(months=6):]
-        self.assertEqual(recent["N"], len(sample))
-        self.assertAlmostEqual(recent["Correlation"], sample.corr(f))
+        self.assertEqual((recent["Start"], recent["N"]), (s.index[-2], 2))
+        self.assertTrue(recent["Reason"])
+        self.assertTrue(recent[["Correlation", "Slope", "R²"]].isna().all())
         self.assertAlmostEqual(pca.rolling(f, s, 12).iloc[-1], f.iloc[-12:].corr(s))
         rows, profiles = pca.stability(b, w, 5)
         first = rows.iloc[0]
         self.assertGreaterEqual(first["Alignment"], 0)
         self.assertAlmostEqual(first["Exposure"], w @ profiles[first["Block"]]["PC1"])
-        self.assertTrue(rows["Partial"].iat[-1])
-        b["scores"].loc[sample.index, "PC3"] = 1.
-        self.assertTrue(pca.regressions(b, s, recent=True).loc["PC3", "Reason"])
-        self.assertTrue(np.isnan(pca.rolling(b["scores"]["PC3"], s, len(sample)).iloc[-1]))
+        blocks = rows.drop_duplicates("Block")
+        self.assertEqual(blocks.Start.tolist(), s.index[::20].tolist())
+        self.assertEqual(blocks.End.tolist(), [*s.index[19::20], s.index[-1]])
+        self.assertEqual(blocks.N.tolist(), [20] * 10 + [3])
+        self.assertEqual(blocks.Partial.tolist(), [False] * 10 + [True])
+        self.assertNotIn("PC4", profiles[blocks.Block.iat[-1]])
+
+    def test_tied_block_keeps_joint_risk(self):
+        levels = TIED_LEVELS.set_axis(self.levels.index[:4])
+        rows, profiles = pca.stability(pca.fit(levels), {0: 1}, 1)
+        self.assertEqual(list(profiles[rows.Block.iat[0]]), ["PC3"])
+        tied = rows.set_index("Factor").loc[["PC1", "PC2"]]
+        self.assertTrue(tied[["Exposure", "1 SD", "Alignment"]].isna().all().all())
+        self.assertTrue(tied.Note.str.contains("tied", case=False).all())
+        self.assertAlmostEqual(tied.at["PC1", "Joint risk"], levels[0].std())
+        self.assertTrue(np.isnan(tied.at["PC2", "Joint risk"]))
 
     def test_factor_correlation_windows(self):
         scores = pca.fit(self.levels)["scores"]
@@ -3477,10 +3570,16 @@ class PCAChecks(unittest.TestCase):
         self.assertIsNone(matrix)
         self.assertTrue(pca.rolling_factors(scores.iloc[:, :2], 6).isna().all())
         for freq, end in (("D", "2024-08-31"), ("W-FRI", "2024-07-26")):
-            scores.index = pd.date_range(end=end, periods=len(scores), freq=freq)
+            levels = self.levels.set_axis(pd.date_range(end=end, periods=len(scores), freq=freq))
+            b = pca.fit(levels)
+            scores = b["scores"]
             lower = scores.index - pd.DateOffset(months=6)
             self.assertIn(lower[-1], scores.index)
             recent = scores.loc[scores.index > lower[-1]]
+            spread = levels.infl - levels.tbilrate
+            fit = pca.regressions(b, spread, recent=True).loc["PC3"]
+            self.assertEqual((fit["Start"], fit["N"]), (recent.index[0], len(recent)))
+            self.assertAlmostEqual(fit["Correlation"], spread.corr(recent.PC3))
             dates, matrix = pca.recent_correlations(scores, 6)
             pd.testing.assert_index_equal(dates, recent.index)
             pd.testing.assert_frame_equal(matrix, recent.corr())
@@ -3492,6 +3591,8 @@ class PCAChecks(unittest.TestCase):
 
         scores.loc[dates, "PC1"] = 1.
         scores.loc[dates[-1], "PC1"] = np.nextafter(1., 2.)
+        self.assertTrue(pca.regressions(b, spread, recent=True).loc["PC1", "Reason"])
+        self.assertTrue(np.isnan(pca.rolling(scores.PC1, spread, len(dates)).iloc[-1]))
         _, matrix = pca.recent_correlations(scores, 6)
         self.assertTrue(matrix.PC1.isna().all() and matrix.loc["PC1"].isna().all())
         self.assertAlmostEqual(matrix.loc["PC2", "PC3"], recent.PC2.corr(recent.PC3))

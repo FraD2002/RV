@@ -424,7 +424,9 @@ def regressions(b, position, recent=False, *, fits=None):
     sample = b["scores"].iloc[:, :b["rank"]].loc[y.dropna().index]
     full_count = len(sample)
     if recent:
-        sample = sample.loc[b["x"].index[-1] - pd.DateOffset(months=6):]
+        start = b["x"].index[-1] - pd.DateOffset(months=6)
+        sample = sample.loc[sample.index > start]
+        flat = _constant(y.loc[sample.index], y.abs().max())
     rows = {}
     for factor, score in sample.items():
         row = rows[factor] = {"Start": sample.index.min(), "End": sample.index.max(), "N": len(sample),
@@ -432,8 +434,8 @@ def regressions(b, position, recent=False, *, fits=None):
         if recent and full_count == len(sample):
             row["Reason"] = "The recent and full windows coincide."
             continue
-        if recent and _constant(score, b["scores"][factor].abs().max()):
-            row["Reason"] = "No measurable factor variation in the recent window."
+        if recent and len(sample) >= 3 and (flat or _constant(score, b["scores"][factor].abs().max())):
+            row["Reason"] = "No measurable variation in the recent " + ("spread." if flat else "factor.")
             continue
         try:
             fit = regress(y, score)
@@ -469,49 +471,59 @@ def exposures(b, supplied, *, fits=None):
 
 
 def stability(b, supplied, years):
-    """Refit in trailing calendar blocks and project the original weights on each basis."""
+    """Refit in disjoint calendar blocks and project the original weights on each basis."""
     if years not in (1, 5):
         raise ValueError("Use one-year or five-year blocks.")
     levels = b["levels"]
     dates = levels.index
-    cadence = dates.to_series().diff().median()
+    # Allow for weekends and holidays at either year boundary.
+    cadence = max(pd.Timedelta(days=4), dates.to_series().diff().median())
     w = weights(b, supplied)
     reference = b["loadings"]
     base = (w @ reference) * np.sqrt(b["values"])
     rows, profiles = [], {}
-    end = dates[-1]
-    while end >= dates[0]:
-        lower = end - pd.DateOffset(years=years)
-        block = levels.loc[(dates > lower) & (dates <= end)]
-        end = lower
-        if block.empty:
-            continue
+    starts = dates.year - (dates.year - dates[0].year) % years
+    for year, block in levels.groupby(starts):
         first, last = block.index[[0, -1]]
-        name = f"{first.date()} – {last.date()}"
+        name = str(year) if last.year == year else f"{year}–{last.year}"
+        partial = first - pd.Timestamp(year, 1, 1) > cadence or pd.Timestamp(year + years - 1, 12, 31) - last > cadence
         info = {"Block": name, "Start": first, "End": last, "N": len(block) - int(b["changes"]),
-                "Partial": dates[0] > lower + cadence}
+                "Partial": partial}
         try:
             local = fit(block, b["changes"])
         except ValueError as error:
-            rows.append({**info, "Note": str(error)})
+            rows.append({**info, "Factor": None, "Note": str(error)})
             continue
         pcs = reference.columns[:min(local["rank"], b["rank"])]
         v = local["loadings"][pcs]
-        similarities = reference[pcs].T @ v
+        similarities = reference.iloc[:, :b["rank"]].T @ v
         signs = np.where(np.diag(similarities) < 0, -1, 1)
         aligned = profiles[name] = v * signs
         beta = w @ aligned
         risk = beta * np.sqrt(local["values"][pcs])
+        splits = set(local["tied_splits"]) | set(b["tied_splits"])
         for i, pc in enumerate(pcs):
-            closest = similarities[pc].abs().idxmax()
-            note = "" if closest == pc else f"Closer to {closest}. Check for rotation or a swap."
+            matches = similarities[pc].abs()
+            alignment = matches[pc]
+            closest = matches.idxmax()
+            note = "" if closest == pc else f"Closer to Factor {closest[2:]}. Check for rotation or a swap."
+            if (matches.max() - matches <= len(w) * _EPS).sum() > 1:
+                note = "The closest original factor is ambiguous."
             if pc in local["tied"] or pc in b["tied"]:
                 note = "Tied eigenvalues. Individual loadings are not unique."
-            # Combined risk is unchanged by a rotation within a tied pair.
-            pair = pcs[i:i+2]
-            rows.append({**info, "Factor": pc, "Exposure": beta[pc], "1 SD": risk[pc],
-                         "Alignment": abs(similarities.loc[pc, pc]), "Note": note,
+                alignment = np.nan
+            elif alignment <= len(w) * _EPS:
+                note = "Possible factor swap. The loading sign cannot be aligned."
+                alignment = np.nan
+            if pd.isna(alignment):
+                del aligned[pc]
+            # A joint result must not split a tied group in either basis.
+            pair = pcs[i:i+2] if i not in splits and i + 2 not in splits else []
+            rows.append({**info, "Factor": pc, "Exposure": beta[pc] if pc in aligned else np.nan,
+                         "1 SD": risk[pc] if pc in aligned else np.nan, "Alignment": alignment, "Note": note,
                          "Pair": " + ".join(pair) if len(pair) == 2 else "",
                          "Joint risk": np.linalg.norm(risk[pair]) if len(pair) == 2 else np.nan,
                          "Base joint risk": np.linalg.norm(base[pair]) if len(pair) == 2 else np.nan})
+        for pc in reference.columns[len(pcs):b["rank"]]:
+            rows.append({**info, "Factor": pc, "Note": "Too few independent observations for this factor."})
     return pd.DataFrame(rows), profiles

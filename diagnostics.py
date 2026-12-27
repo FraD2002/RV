@@ -521,7 +521,7 @@ def profile(values, axis, label, bars=True):
     return figure
 
 
-def scatter(x, y, xlabel, ylabel, fit=None, limits=None):
+def scatter(x, y, xlabel, ylabel, fit=None, limits=None, *, recent=None):
     """Label instruments directly and show observation dates on hover."""
     figure = _axes(dict(type="value", scale=True, name=xlabel, nameLocation="middle", nameGap=30),
                    ylabel, scale=True)
@@ -547,6 +547,13 @@ def scatter(x, y, xlabel, ylabel, fit=None, limits=None):
         figure["series"].append(dict(type="line", data=ends, showSymbol=False, color=INK,
                                      lineStyle=dict(width=1.5), silent=True))
         points["markPoint"] = _point(x.iloc[-1], y.iloc[-1])
+        if recent is not None:
+            points["encode"]["tooltip"] = [1, 2]
+            points["markPoint"].update(silent=True, symbolSize=13,
+                itemStyle=dict(color="transparent", borderColor=INK, borderWidth=2))
+            frame["Recent"] = x.index.isin(recent).astype(int)
+            figure["visualMap"] = dict(type="piecewise", show=False, seriesIndex=0, dimension=3,
+                                        pieces=[dict(value=0, color="#89939e"), dict(value=1, color=ACCENT)])
     return figure
 
 
