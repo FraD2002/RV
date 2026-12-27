@@ -345,6 +345,10 @@ class PCADataChecks(unittest.TestCase):
             self.assertEqual(list(app.dataframe[0].value), ["Instrument", "Quote coefficient"])
             self.assertIn(r"P_t = -2\tilde q_{\text{DGS7},t}", app.latex[0].value)
             self.assertIn("expressed in %", app.caption[-1].value)
+            click(app, "next_exposure")
+            self.assertEqual(list(app.dataframe[1].value), ["Factor", "PCA-neutral R²", "Parallel-neutral R²"])
+            self.assertEqual(app.dataframe[1].value.Factor.tolist(), ["Factor 3"])
+            self.assertEqual(len(app.echarts_chart), 3)
 
             click(app, "sources")
             app.selectbox(key="pca_market").select("Yield curve").run()
@@ -2281,6 +2285,61 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertEqual(len(app.dataframe), 2)
         self.assertFalse(app.warning or app.main.expander)
 
+    def test_factor_exposure(self):
+        legs = ["DGS2", "DGS5", "DGS10"]
+        app = self.panel(legs=legs)
+        select(app, "Direction", "Long spread")
+        click(app, "next_exposure")
+        self.assertEqual(app.caption[0].value, "Factor 3 · Decrease · 2Y–5Y–10Y Butterfly")
+        self.assertEqual([h.value for h in app.subheader],
+                         ["Historical butterfly", "Factor regressions", "Explained variance"])
+        self.assertEqual([h.value for h in app.main.markdown], ["**PCA-neutral**", "**DV01-neutral**"])
+        self.assertIn("two wings", app.main.markdown[1].proto.help)
+        history = plotted(app.echarts_chart(key="pc_position_history"))
+        self.assertEqual(len(history), 92)
+        summary, shares = (table.value for table in app.dataframe)
+        self.assertEqual(list(summary), ["Current (bp)", "Mean (bp)", "Std. dev. (bp)", "Z-score"])
+        np.testing.assert_allclose(summary.iloc[0], [-5.565067, 0, 3.310726, -1.680920], atol=1e-6)
+        self.assertEqual(list(shares), ["Factor", "PCA-neutral R²", "DV01-neutral R²"])
+        self.assertEqual(shares.Factor.tolist(), [f"Factor {i}" for i in range(1, 5)])
+        np.testing.assert_allclose(shares["PCA-neutral R²"], [0, 0, .99714979, .00285021], atol=1e-8)
+        np.testing.assert_allclose(shares["DV01-neutral R²"], [.05539078, .60185937, .34069319, .00205666], atol=1e-8)
+        np.testing.assert_allclose(shares.iloc[:, 1:].sum(), 1.)
+        for pc in ("PC1", "PC2"):
+            self.assertEqual(app.echarts_chart(key=f"pc_exposure_P_{pc}").spec["title"]["subtext"],
+                             "y = 0.000 · R² = 0.000")
+        with (patch.object(pca, "fit", side_effect=AssertionError),
+              patch.object(pca, "regressions", side_effect=AssertionError)):
+            app.selectbox(key="pc_scatter").select("PC4").run()
+            self.assertEqual(len(app.echarts_chart), 9)
+            click(app, "hedge")
+            select(app, "Direction", "Short spread")
+            click(app, "next_exposure")
+            pd.testing.assert_frame_equal(history, plotted(app.echarts_chart(key="pc_position_history")))
+            pd.testing.assert_frame_equal(summary, app.dataframe[0].value)
+            pd.testing.assert_frame_equal(shares, app.dataframe[1].value)
+
+        click(app, "hedge")
+        app.checkbox(key="pc_restrict").check().run()
+        click(app, "next_exposure")
+        original = app.dataframe[1].value["Restricted hedge R²"]
+        np.testing.assert_allclose(original.iloc[:2], [6.27294e-6, 1.499363e-5], rtol=1e-6)
+        self.assertIn("-0.000122x", app.echarts_chart(key="pc_exposure_P_PC1").spec["title"]["subtext"])
+        self.assertEqual(app.main.expander[0].label, "Restricted PCA factors")
+        np.testing.assert_allclose(app.dataframe[2].value["R²"], [0., 0., 1.], atol=1e-14)
+
+        click(app, "idea")
+        app.selectbox(key="pc_view").select("PC4").run()
+        app.selectbox(key="pc_direction").select("Increase").run()
+        click(app, "next_maturities")
+        app.multiselect(key="pc_legs").set_value(self.legs + ["DGS10"]).run()
+        click(app, "next_hedge")
+        app.selectbox(key="pc_anchor").select("DGS5").run()
+        click(app, "next_exposure")
+        self.assertNotIn("pc_scatter", [s.key for s in app.selectbox])
+        self.assertEqual(len(app.echarts_chart), 9)
+        self.assertTrue(app.echarts_chart(key="pc_exposure_P_PC4"))
+
     def test_butterfly_comparisons_and_dates(self):
         app = self.panel()
         state = app.session_state
@@ -2307,11 +2366,14 @@ class PCAWorkflowChecks(unittest.TestCase):
             np.testing.assert_allclose(draft["benchmark"][legs], [.5, -1, .5])
             conventional = pca.project(b["levels"], b["center"], pca.weights(b, draft["benchmark"]))
             for pc in ("PC1", "PC2", "PC3"):
+                limits = []
                 for tag, y in (("P", draft["position"]), ("C", conventional)):
                     chart = app.echarts_chart(key=f"pc_exposure_{tag}_{pc}")
+                    limits.append(chart.spec["yAxis"])
                     points = plotted(chart)
                     np.testing.assert_allclose(points.iloc[:, 1], b["scores"][pc])
                     np.testing.assert_allclose(points.iloc[:, 2], y.loc[b["scores"].index])
+                self.assertEqual(*limits)
             click(app, "stability")
             self.assertNotIn("pc_roll", [e.key for e in app.expander])
             for key, start in (("full", self.start), ("recent", date(2024, 6, 30))):
@@ -2396,6 +2458,16 @@ class PCAWorkflowChecks(unittest.TestCase):
         np.testing.assert_allclose(plotted(chart)["Factor 2"], b["loadings"].PC2 * np.sqrt(b["values"].PC2))
         click(app, "next_maturities")
         self.assertFalse(app.dataframe)
+        app.multiselect(key="pc_legs").set_value(self.legs[:2]).run()
+        click(app, "next_hedge")
+        click(app, "next_exposure")
+        levels = plotted(app.echarts_chart[0]).iloc[:, 1]
+        self.assertEqual(len(levels), 92)
+        chart = app.echarts_chart(key="pc_exposure_P_PC2")
+        self.assertEqual(chart.spec["xAxis"]["name"], "Factor 2 change (bp)")
+        self.assertEqual(chart.spec["yAxis"]["name"], "Spread change (bp)")
+        np.testing.assert_allclose(plotted(chart).iloc[:, 1], b["scores"].PC2)
+        np.testing.assert_allclose(plotted(chart).iloc[:, 2], levels.diff().iloc[1:])
         click(app, "idea")
         app.selectbox(key="pc_view").select("Existing portfolio").run()
         self.assertNotIn("pc_direction", [w.key for w in app.selectbox])
@@ -2408,6 +2480,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertIsNone(app.selectbox(key="side").value)
         click(app, "exposure")
         self.assertEqual(len(app.echarts_chart), 4)
+        self.assertEqual(list(app.dataframe[1].value), ["Factor", "Portfolio R²"])
         np.testing.assert_allclose(plotted(app.echarts_chart[0]).iloc[:, 1], app.session_state["draft"]["position"])
         click(app, "stability")
         click(app, "pc_confirm")
