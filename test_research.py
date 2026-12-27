@@ -2313,7 +2313,7 @@ class PCAWorkflowChecks(unittest.TestCase):
                              "y = 0.000 · R² = 0.000")
         with (patch.object(pca, "fit", side_effect=AssertionError),
               patch.object(pca, "regressions", side_effect=AssertionError)):
-            app.selectbox(key="pc_scatter").select("PC4").run()
+            app.multiselect(key="pc_regression_factors").set_value(["PC1", "PC2", "PC3", "PC4"]).run()
             self.assertEqual(len(app.echarts_chart), 9)
             click(app, "hedge")
             select(app, "Direction", "Short spread")
@@ -2339,7 +2339,7 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "next_hedge")
         app.selectbox(key="pc_anchor").select("DGS5").run()
         click(app, "next_exposure")
-        self.assertNotIn("pc_scatter", [s.key for s in app.selectbox])
+        self.assertIn("PC4", app.multiselect(key="pc_regression_factors").value)
         self.assertEqual(len(app.echarts_chart), 9)
         self.assertTrue(app.echarts_chart(key="pc_exposure_P_PC4"))
         click(app, "next_stability")
@@ -2413,8 +2413,9 @@ class PCAWorkflowChecks(unittest.TestCase):
             click(app, "next_stability")
             self.assertEqual(app.segmented_control(key="pc_stability_view").value, "Spread correlations")
             self.assertFalse(app.main.expander or app.dataframe)
-            selector, = app.selectbox
-            self.assertEqual((selector.label, selector.options), ("Further factor", ["Factor 4"]))
+            selector = app.multiselect(key="pc_regression_factors")
+            self.assertEqual(selector.options, b["factors"])
+            self.assertEqual(selector.value, ["PC1", "PC2", "PC3"])
             self.assertNotIn("blocks", draft)
             self.assertEqual([c.key for c in app.echarts_chart],
                              [f"pc_stability_P_{period}_PC{i}" for i in (1, 2, 3) for period in ("full", "recent")])
@@ -2428,9 +2429,13 @@ class PCAWorkflowChecks(unittest.TestCase):
 
             left, right = factor_two()
             full, recent = plotted(left), plotted(right)
-            for axis in ("xAxis", "yAxis"):
-                self.assertEqual(left.spec[axis], right.spec[axis])
-            for chart in (left, right):
+            for chart, data in ((left, full), (right, recent)):
+                line = np.asarray(chart.spec["series"][1]["data"])
+                for i, axis in enumerate(("xAxis", "yAxis")):
+                    values = np.r_[data.iloc[:, i + 1], line[:, i]]
+                    pad = np.ptp(values) * .06
+                    np.testing.assert_allclose([chart.spec[axis][k] for k in ("min", "max")],
+                                               [values.min() - pad, values.max() + pad])
                 self.assertEqual(chart.spec["series"][0]["markPoint"]["data"][0]["coord"],
                                  recent.iloc[-1, 1:3].tolist())
             self.assertEqual((len(full), len(recent)), (91 if changes else 92, 27))
@@ -2445,13 +2450,13 @@ class PCAWorkflowChecks(unittest.TestCase):
             equation = right.spec["title"]["subtext"]
             with (patch.object(pca, "fit", side_effect=AssertionError),
                   patch.object(pca, "regressions", side_effect=AssertionError)):
-                selector.select("PC4").run()
+                selector.set_value(b["factors"]).run()
                 self.assertEqual(len(app.echarts_chart), 8)
                 self.assertTrue(app.echarts_chart(key="pc_stability_P_recent_PC4"))
             if changes:
                 self.assertIn("Correlation = +0.404", equation)
             else:
-                self.assertEqual(right.spec["title"]["text"], "Butterfly vs Factor 2")
+                self.assertEqual(right.spec["title"]["text"], "Butterfly vs Factor 2 · Last 6 months")
                 self.assertEqual(equation, "y = 0.249x + 6.073 · R² = 0.722 · Correlation = +0.850")
                 for months, n, expected in [(6, 27, [.849661, .248828, .721923]),
                                             (3, 14, [.588268, .160142, .346059]),
@@ -2501,7 +2506,7 @@ class PCAWorkflowChecks(unittest.TestCase):
                 self.assertEqual(list(bars)[1:], ["2Y", "5Y", "7Y", "10Y"])
                 self.assertTrue((bars.iloc[:, 1:].to_numpy() @ b["loadings"].PC3.to_numpy() > 0).all())
             app.segmented_control(key="pc_stability_view").set_value("Spread correlations").run()
-            self.assertEqual(app.selectbox(key="pc_stability_extra").value, "PC4")
+            self.assertEqual(app.multiselect(key="pc_regression_factors").value, b["factors"])
             self.assertIs(b, state["basis"])
             self.assertIs(draft, state["draft"])
             self.assertEqual((state["pc_view"], state["pc_direction"], state["side"]),
@@ -2514,6 +2519,32 @@ class PCAWorkflowChecks(unittest.TestCase):
             pd.testing.assert_frame_equal(plotted(window), recent)
             click(app, "pc_confirm")
             pd.testing.assert_series_equal(state["confirmed"]["series"], y)
+
+    def test_display_all_or_selected_factors(self):
+        self.legs = ["DGS3MO", "DGS6MO", "DGS1", "DGS2", "DGS3", "DGS5", "DGS7"]
+        self.end = date(2025, 12, 31)
+        app = self.treasury(date(2000, 1, 1))
+        click(app, "idea")
+        app.selectbox(key="pc_view").select("PC3").run()
+        app.selectbox(key="pc_direction").select("Decrease").run()
+        click(app, "maturities")
+        app.multiselect(key="pc_legs").set_value(["DGS2", "DGS5", "DGS10"]).run()
+        click(app, "hedge")
+        select(app, "Direction", "Long spread")
+        click(app, "exposure")
+        factors = [f"PC{i}" for i in range(1, 9)]
+        app.multiselect(key="pc_regression_factors").set_value(factors).run()
+        self.assertEqual(len(app.echarts_chart), 17)
+        click(app, "stability")
+        self.assertEqual(len(app.echarts_chart), 16)
+        with (patch.object(pca, "fit", side_effect=AssertionError),
+              patch.object(pca, "regressions", side_effect=AssertionError)):
+            app.multiselect(key="pc_regression_factors").set_value(["PC8", "PC4", "PC7"]).run()
+            self.assertEqual([c.key for c in app.echarts_chart],
+                             [f"pc_stability_P_{k}_PC{i}" for i in (4, 7, 8) for k in ("full", "recent")])
+            self.assertEqual([m.value for m in app.main.markdown][:2], ["**Full sample**", "**Last 6 months**"])
+            app.multiselect(key="pc_regression_factors").set_value([]).run()
+            self.assertFalse(app.exception or app.echarts_chart)
 
     def test_short_stability_windows(self):
         app = self.panel(date(2024, 12, 1), changes=True)

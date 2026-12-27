@@ -434,6 +434,7 @@ def reset_view(*, keep_direction=False):
     state.pop("pc_legs", None)
     if not keep_direction:
         state.pop("pc_direction", None)
+        state.pop("pc_regression_factors", None)
 
 
 def reset_source():
@@ -1615,11 +1616,10 @@ def exposure_row(pc, name, unit, changes, comparisons, first=False, *, key="pc_e
     pairs = [fits[pc] for _, _, fits in comparisons.values() if stability or "slope" in fits[pc]]
     if not pairs:
         return
-    limits = regression_limits([pair["y"] for pair in pairs])
-    xlimits = regression_limits([pairs[0]["x"]]) if stability else None
+    shared = None if stability else regression_limits([pair["y"] for pair in pairs])
     x = f"{factor_name(pc)}{' change' if changes else ''}"
     y = f"{name}{' change' if changes else ''}"
-    grid = st.grid(len(comparisons), min_column_width=315)
+    grid = st.grid(len(comparisons), min_column_width=392 if stability else 315)
     for symbol, (label, table, fits) in comparisons.items():
         with grid.cell():
             fit = fits[pc]
@@ -1641,11 +1641,20 @@ def exposure_row(pc, name, unit, changes, comparisons, first=False, *, key="pc_e
             if reason and not stability:
                 st.caption(reason)
                 continue
+            limits, xlimits = shared, None
+            if stability:
+                xlimits = regression_limits([fit["x"]])
+                ys = [fit["y"]]
+                if not reason:
+                    ys.append(fit["intercept"] + fit["slope"] * fit["x"])
+                limits = regression_limits(ys)
             figure = diagnostics.scatter(fit["x"], fit["y"], f"{x} ({unit})", f"{y} ({unit})",
                                          None if reason else fit, limits, xlimits=xlimits, recent=recent)
             points = figure["series"][0]
             points["symbolSize"] = 7
             title = f"{y} vs {x}"
+            if stability and not first:
+                title += f" · {label}"
             equation = "y = — · R² = —" if reason else exposure_equation(fit)
             if stability:
                 corr = "—" if reason else signed_stat(fit["corr"])
@@ -1656,7 +1665,7 @@ def exposure_row(pc, name, unit, changes, comparisons, first=False, *, key="pc_e
             figure["title"] = dict(text=title, subtext=equation, left="center", itemGap=5,
                                    textStyle=dict(fontSize=13), subtextStyle=dict(fontSize=12, color=diagnostics.INK))
             figure["grid"]["top"] = 56
-            pca_chart(figure, f"{label} · {title} · {equation}", 268, key=f"{key}_{symbol}_{pc}")
+            pca_chart(figure, f"{label} · {title} · {equation}", 350 if stability else 268, key=f"{key}_{symbol}_{pc}")
             if reason:
                 st.caption(reason)
 
@@ -1685,18 +1694,12 @@ def position_name(panel, draft):
     return "Portfolio" if draft["view"] == EXISTING else trade_shape(panel, len(draft["legs"]))
 
 
-def exposure_factors(factors, view, key):
-    yield from factors[:3]
-    if view in factors[3:]:
-        yield view
-    extra = [pc for pc in factors[3:] if pc != view]
-    if extra:
-        if state.get(key) == view:
-            del state[key]
-        pc = st.selectbox("Further factor", extra, index=None, key=key, format_func=factor_name,
-                          persist_state="session", width=250)
-        if pc:
-            yield pc
+def exposure_factors(factors, view):
+    default = factors[:3] + ([view] if view in factors[3:] else [])
+    selected = st.multiselect("Factors to display", factors, default, wrap=True,
+                              key="pc_regression_factors", persist_state="session", select_all=True,
+                              placeholder="Select one or more factors")
+    return [pc for pc in factors if pc in selected]
 
 
 def show_exposure(panel, b, draft):
@@ -1726,8 +1729,8 @@ def show_exposure(panel, b, draft):
 
     st.subheader("Factor regressions" if local is None else "Factor regressions · Original PCA")
     change_unit = diagnostics.change_unit(draft["position"]) if b["changes"] else unit
-    for pc in exposure_factors(factors, view, "pc_scatter"):
-        exposure_row(pc, name, change_unit, b["changes"], comparisons, first=pc == factors[0])
+    for i, pc in enumerate(exposure_factors(factors, view)):
+        exposure_row(pc, name, change_unit, b["changes"], comparisons, first=i == 0)
 
     explained_variance(comparisons, factors, view)
     if local is not None:
@@ -1900,37 +1903,35 @@ def stability_rows(b, series, name, symbol, full, months, title, factors):
             comparisons["recent"] = title, table, fits
 
     unit = diagnostics.change_unit(series) if b["changes"] else series.attrs["unit"]
-    shown = []
-    for pc in factors:
-        exposure_row(pc, name, unit, b["changes"], comparisons, first=not shown,
+    for i, pc in enumerate(factors):
+        exposure_row(pc, name, unit, b["changes"], comparisons, first=i == 0,
                      key=f"pc_stability_{symbol}", recent=recent)
-        shown.append(pc)
-    return shown
 
 
 def hedge_details(panel, b, draft):
     if not b["factors"]:
         st.info("Individual factor comparisons require an identifiable factor.")
         return
-    control = st.container()
     view = st.segmented_control("View", ["Spread correlations", "Eigenvectors over time"],
                                 default="Spread correlations", required=True, key="pc_stability_view",
                                 label_visibility="collapsed")
     if view == "Eigenvectors over time":
-        pc = control.selectbox("Factor to check", b["factors"], format_func=factor_name,
-                               key="pc_stability_factor", persist_state="session", width=250)
+        pc = st.selectbox("Factor to check", b["factors"], format_func=factor_name,
+                           key="pc_stability_factor", persist_state="session", width=250)
         block_comparison(panel, b, draft, pc)
         return
-    with control:
+    with st.container(horizontal=True):
         months = correlation_window(b["scores"].index)
+        shown = exposure_factors(b["factors"], draft["view"])
+    if not shown:
+        return
     title = "Last month" if months == 1 else f"Last {months} months"
     legend = f'<span style="color:{diagnostics.ACCENT}">◆</span> {title} &nbsp; ' if months else ""
-    st.caption(legend + "◯ Latest matched observation", unsafe_allow_html=True)
+    st.caption(legend + "◯ Latest observation · Each chart uses its own axis limits", unsafe_allow_html=True)
     if draft["external"]:
         st.markdown("**Internal basket P**")
-    factors = exposure_factors(b["factors"], draft["view"], "pc_stability_extra")
-    shown = stability_rows(b, draft["position"], position_name(panel, draft), "P",
-                           (draft["risk"], draft["fits"]), months, title, factors)
+    stability_rows(b, draft["position"], position_name(panel, draft), "P",
+                   (draft["risk"], draft["fits"]), months, title, shown)
     if draft["external"]:
         st.markdown("**Final residual e**")
         stability_rows(b, draft["series"], "Residual", "e", matched_fits(b, draft["series"]), months, title, shown)
