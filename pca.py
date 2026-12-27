@@ -354,13 +354,27 @@ def _score_corr(values, scale):
     return corr
 
 
+def window_bounds(dates):
+    """The excluded boundary must be on or after the first date and before the third last."""
+    if len(dates) < 4:
+        return None
+    end = dates[-1]
+
+    def whole_months(date):
+        return (end.year - date.year) * 12 + end.month - date.month - int(end.day < date.day)
+
+    low, high = whole_months(dates[-3]) + 1, whole_months(dates[0])
+    return (low, high) if low <= high else None
+
+
+def _recent(scores, months):
+    start = scores.index[-1] - pd.DateOffset(months=months)
+    return scores.loc[scores.index > start]
+
+
 def recent_correlations(scores, months):
     """Return the included score dates and the latest genuine subperiod matrix."""
-    first, last = scores.index[[0, -1]]
-    if months > (last.year - first.year) * 12 + last.month - first.month:
-        return scores.index, None
-    start = last - pd.DateOffset(months=months)
-    recent = scores.loc[scores.index > start]
+    recent = _recent(scores, months)
     if len(recent) < 3 or len(recent) == len(scores):
         return recent.index, None
     matrix = _score_corr(recent.to_numpy(), scores.abs().max().to_numpy())
@@ -416,34 +430,33 @@ def external_shock(b, index, shock, start=None):
     return b["loadings"][slopes.index] @ (slopes * shock), slopes
 
 
-def regressions(b, position, recent=False, *, fits=None):
+def regressions(b, position, months=None, *, fits=None):
     """Compare fixed scores with levels or matched changes, optionally saving the fits for plotting."""
     y = position.reindex(b["levels"].index)
     if b["changes"]:
         y = y.diff()
-    sample = b["scores"].iloc[:, :b["rank"]].loc[y.dropna().index]
-    full_count = len(sample)
-    if recent:
-        start = b["x"].index[-1] - pd.DateOffset(months=6)
-        sample = sample.loc[sample.index > start]
-        flat = _constant(y.loc[sample.index], y.abs().max())
+    scores = b["scores"].iloc[:, :b["rank"]]
+    sample = scores if months is None else _recent(scores, months)
+    matched = y.loc[sample.index].dropna()
+    sample = sample.loc[matched.index]
+    flat = months is not None and _constant(matched, y.abs().max())
+    duplicate = months is not None and len(sample) == y.count()
     rows = {}
     for factor, score in sample.items():
         row = rows[factor] = {"Start": sample.index.min(), "End": sample.index.max(), "N": len(sample),
                               "Slope": np.nan, "Correlation": np.nan, "R²": np.nan, "Reason": ""}
-        if recent and full_count == len(sample):
-            row["Reason"] = "The recent and full windows coincide."
-            continue
-        if recent and len(sample) >= 3 and (flat or _constant(score, b["scores"][factor].abs().max())):
-            row["Reason"] = "No measurable variation in the recent " + ("spread." if flat else "factor.")
-            continue
         try:
-            fit = regress(y, score)
-            if fits is not None:
-                fits[factor] = fit
+            if duplicate:
+                raise ValueError("The recent and full windows coincide.")
+            if months is not None and len(sample) >= 3 and (flat or _constant(score, scores[factor].abs().max())):
+                raise ValueError("No measurable variation in the recent " + ("spread." if flat else "factor."))
+            fit = regress(matched, score)
             row.update({"Slope": fit["slope"], "Correlation": fit["corr"], "R²": fit["r2"]})
         except ValueError as error:
             row["Reason"] = str(error)
+            fit = dict(x=score, y=matched)
+        if fits is not None:
+            fits[factor] = fit
     return pd.DataFrame.from_dict(rows, orient="index").rename_axis("Factor")
 
 

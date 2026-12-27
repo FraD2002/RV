@@ -538,22 +538,22 @@ def scatter(x, y, xlabel, ylabel, fit=None, limits=None, *, recent=None):
     points: dict = dict(type="scatter", symbol="diamond", symbolSize=6, color="#5b6265",
                         encode=dict(x=1, y=2, itemName=0, tooltip=[0, 1, 2]))
     figure.update(dataset=dict(source=frame), series=[points], tooltip=dict(trigger="item", confine=True))
-    if dated and fit is None:
+    if dated and (fit is None or recent is not None):
         points["encode"]["tooltip"] = [1, 2]  # The date is already the item name.
     elif fit is None:
         points.update(label=dict(show=True, formatter="{b}", position="top"), labelLayout=dict(hideOverlap=True))
-    else:
+    if fit is not None:
         ends = [[a, fit["intercept"] + fit["slope"] * a] for a in (x.min(), x.max())]
         figure["series"].append(dict(type="line", data=ends, showSymbol=False, color=INK,
                                      lineStyle=dict(width=1.5), silent=True))
+    if fit is not None or recent is not None:
         points["markPoint"] = _point(x.iloc[-1], y.iloc[-1])
-        if recent is not None:
-            points["encode"]["tooltip"] = [1, 2]
-            points["markPoint"].update(silent=True, symbolSize=13,
-                itemStyle=dict(color="transparent", borderColor=INK, borderWidth=2))
-            frame["Recent"] = x.index.isin(recent).astype(int)
-            figure["visualMap"] = dict(type="piecewise", show=False, seriesIndex=0, dimension=3,
-                                        pieces=[dict(value=0, color="#89939e"), dict(value=1, color=ACCENT)])
+    if recent is not None:
+        points["markPoint"].update(silent=True, symbolSize=13,
+                                   itemStyle=dict(color="transparent", borderColor=INK, borderWidth=2))
+        frame["Recent"] = x.index.isin(recent).astype(int)
+        figure["visualMap"] = dict(type="piecewise", show=False, seriesIndex=0, dimension=3,
+                                   pieces=[dict(value=0, color="#89939e"), dict(value=1, color=ACCENT)])
     return figure
 
 

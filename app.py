@@ -536,6 +536,10 @@ def period(series, noun="observation"):
     return f"{dates} · {len(series):,} {noun}{'s' if len(series) != 1 else ''}"
 
 
+def short_dates(start, end):
+    return f"{start.day} {start:%b %Y} – {end.day} {end:%b %Y}"
+
+
 def pca_period(levels, mode):
     changes = f" · {len(levels) - 1:,} changes" if mode == "Changes" else ""
     return period(levels, "level") + changes
@@ -607,6 +611,7 @@ def context_line():
             if draft["external"]:
                 label += " · External residual"
             label += f" · {panel['mode']} · {panel['frequency'] or 'Frequency unknown'} · {panel['unit']}"
+            label += " · " + short_dates(*state.basis["x"].index[[0, -1]])
         st.caption(label)
     elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
@@ -1133,19 +1138,28 @@ def monitor_factors(panel, b):
         st.caption("OU estimates require a known frequency. For irregular intervals, select equal observation time on Sources.")
 
 
+def correlation_window(dates):
+    bounds = pca.window_bounds(dates)
+    if bounds is None:
+        st.info("No shorter calendar window contains at least three observations.")
+        return None
+    low, high = bounds
+    value = min(high, max(low, state.get("correlation_months", 6)))
+    months = st.number_input("Window (months)", low, high, value=value, width=180, key="pc_roll_months",
+                             persist_state="session", help="Shared by Factor Histories and Hedge Stability.")
+    state.correlation_months = months
+    return months
+
+
 @st.fragment
 def factor_correlations(scores):
     st.subheader("Correlation between factors")
-    months = st.number_input("Window (months)", 1, value=6, width=180, key="pc_roll_months", persist_state="session")
+    months = correlation_window(scores.index)
+    if months is None:
+        return
     dates, matrix = pca.recent_correlations(scores, months)
     st.caption(period(scores.loc[dates]))
-    if len(dates) == len(scores):
-        st.info("This window includes the entire history. Choose a shorter window to examine a subperiod.")
-        return
-    if matrix is None:
-        st.info("At least three observations are needed in the selected window.")
-    else:
-        correlation_matrix(matrix.rename(index=factor_name, columns=factor_name), "Recent factor correlations")
+    correlation_matrix(matrix.rename(index=factor_name, columns=factor_name), "Recent factor correlations")
     with st.expander("Rolling correlation", key="pc_roll", on_change="rerun") as rolling:
         if rolling.open:
             x, y = pair_inputs(list(scores), "pc_rolling", ("First factor", "Second factor"))
@@ -1536,9 +1550,9 @@ def show_position(panel, b, draft):
 
 
 @cache_result
-def matched_fits(b, position, recent=False):
+def matched_fits(b, position, months=None):
     fits = {}
-    table = pca.regressions(b, position, recent, fits=fits)
+    table = pca.regressions(b, position, months, fits=fits)
     return table, fits
 
 
@@ -1590,7 +1604,7 @@ def exposure_equation(fit):
 
 
 def exposure_row(pc, name, unit, changes, comparisons, first=False):
-    series = [fits[pc]["y"] for _, _, fits in comparisons.values() if pc in fits]
+    series = [fits[pc]["y"] for _, _, fits in comparisons.values() if "slope" in fits[pc]]
     if not series:
         return
     low, high = min(y.min() for y in series), max(y.max() for y in series)
@@ -1606,7 +1620,7 @@ def exposure_row(pc, name, unit, changes, comparisons, first=False):
                     help_text = ("The DV01-neutral butterfly distributes the offsetting yield exposure equally across "
                                  "the two wings. A parallel shift in yields leaves its value unchanged to first order.")
                 st.markdown(f"**{label}**", help=help_text)
-            if pc not in fits:
+            if "slope" not in fits[pc]:
                 st.caption(table.at[pc, "Reason"])
                 continue
             fit = fits[pc]
@@ -1696,67 +1710,97 @@ def show_exposure(panel, b, draft):
         history_chart(draft["series"], unit)
         table, _ = matched_fits(b, draft["series"])
         regression_table(table.loc[factors], "Final residual regressions on original factors")
+    with st.expander("Scenarios", key="pc_scenarios", on_change="rerun") as scenarios:
+        if scenarios.open:
+            if draft["external"]:
+                st.caption("Scenarios apply to the internal basket P only. The external hedge is excluded.")
+            try:
+                show_scenario(panel, b, draft["weights"])
+            except ValueError as exc:
+                st.info(str(exc))
 
 
 def block_comparison(panel, b, draft, pc):
-    years = st.segmented_control("Block length", [1, 5], default=1, required=True,
-                                 format_func=lambda n: "1 year" if n == 1 else "5 years",
-                                 key="pc_years", persist_state="session")
+    st.subheader(f"{factor_name(pc)} loadings")
+    st.caption("We estimate the factor again in each period and keep the original spread weights fixed.")
+    if draft["external"]:
+        st.caption("This comparison uses the internal basket P only.")
+
+    dates = b["levels"].index
+    offsets = dates.year - dates[0].year
+    minimum = 2 + int(b["changes"])  # Two PCA observations per block, before checking rank.
+    lengths = [n for n in (1, 5) if (np.bincount(offsets // n) >= minimum).sum() >= 2]
+    if not lengths:
+        st.info("The sample is too short to estimate the factor in two calendar periods.")
+        return
+    if len(lengths) == 1:
+        years = lengths[0]
+        st.markdown("**Annual**" if years == 1 else "**5 years**")
+    else:
+        years = st.segmented_control("Block length", lengths, default=1, required=True,
+                                     format_func=lambda n: "Annual" if n == 1 else "5 years",
+                                     key="pc_years", persist_state="session")
     blocks = draft.setdefault("blocks", {})
     if years not in blocks:
         blocks[years] = pca.stability(b, draft["weights"], years)
     table, profiles = blocks[years]
-    labels = {r.Block: r.Block + ("*" if r.Partial else "") for r in table.itertuples()}
     selected = table[table.Factor.eq(pc) | table.Factor.isna()]
-    for row in selected.itertuples():
+    unit = diagnostics.change_unit(draft["position"])
+    labels, ranges = {}, {"Full sample": short_dates(dates[0], dates[-1])}
+    for _, row in selected.iterrows():
+        label = row.Block
+        if row.Partial:
+            label = f"{row.End:%b %Y}"
+            if row.Start.year != row.End.year:
+                label = f"{row.Start:%b %Y}–{label}"
+            elif row.Start.month != row.End.month:
+                label = f"{row.Start:%b}–{label}"
+        labels[row.Block] = label
+        ranges[label] = short_dates(row.Start, row.End)
         if row.Note:
-            st.caption(f"{labels[row.Block]} · {row.Note}")
+            note = f"{label} · {row.Note}"
+            if pd.notna(row.get("Alignment")):
+                note += f" Alignment {row.Alignment:.3f}."
+            elif "Pair" in table:
+                pairs = table.loc[table.Block.eq(row.Block) & table.Pair.str.contains(rf"\b{pc}\b", na=False)]
+                for pair, risk in pairs[["Pair", "Joint risk"]].dropna().values:
+                    note += f" Joint risk for {pair} is {risk:.3f} {unit}."
+            st.caption(note)
 
     values = {labels[k]: v[pc] for k, v in profiles.items() if pc in v}
-    names = leg_labels(panel, list(b["levels"]))
-    unit = diagnostics.change_unit(draft["position"])
     if len(values) < 2:
         st.info(f"At least two periods with an identifiable {factor_name(pc)} are needed for comparison.")
-    else:
-        loadings = pd.DataFrame(values).T.set_axis(names, axis=1)
-        figure = diagnostics.profile(loadings, "Period", f"{factor_name(pc)} coefficient")
-        pca_chart(figure, f"Sign-aligned {factor_name(pc)} coefficients by period and instrument",
-                  key="pc_blocks_chart")
+        return
+    loadings = pd.DataFrame(values).T.set_axis(leg_labels(panel, list(b["levels"])), axis=1)
+    figure = diagnostics.profile(loadings, "Period", f"{factor_name(pc)} coefficient")
+    pca_chart(figure, f"Sign-aligned {factor_name(pc)} coefficients by period and instrument", key="pc_blocks_chart")
 
-        columns = ["N", "Exposure", "1 SD"]
-        full = draft["risk"].loc[[pc], columns].set_axis(["Full sample"])
-        rows = selected.dropna(subset=["Exposure"])
-        summary = pd.concat([full, rows.set_index("Block")[columns].rename(index=labels)])
-        move = "Contribution to spread change for +1 SD" if b["changes"] else "Spread move for +1 SD"
-        summary.columns = ["Observations", "Exposure", f"{move} ({unit})"]
-        summary = summary.rename_axis("Period").reset_index()
-        help_text = "Exposure uses the original weights. The move also uses the factor’s standard deviation in each period."
-        st.dataframe(summary.style.format(signed_value, subset=summary.columns[2:]), hide_index=True, row_height=28,
-                     column_config={"Exposure": st.column_config.NumberColumn(help=help_text)},
-                     alt="Sensitivity of the original basket to the selected factor in each period")
-    if table.Partial.any():
-        st.caption(r"\* Partial period. See Details for dates and observation counts.")
-
-    with st.expander("Details"):
-        st.caption("Alignment is the cosine with the original eigenvector after matching signs. "
-                   f"Joint risk is the standard deviation of the pair’s combined contribution in {unit}.")
-        detail = table.rename(columns={"Block": "Period", "N": "Observations", "1 SD": f"Move ({unit})"})
-        detail["Period"] = detail.Period.map(labels)
-        detail["Factor"] = detail.Factor.map(factor_name, na_action="ignore")
-        for column in ("Start", "End"):
-            detail[column] = detail[column].dt.date
-        st.dataframe(detail.drop(columns="Partial"), hide_index=True, placeholder="—", row_height=28,
-                     alt="Period dates, observations, factor exposures, alignment and joint risk")
-        if any(not v.empty for v in profiles.values()):
-            matrices = pd.concat({labels[k]: v.set_axis(names) for k, v in profiles.items()},
-                                 names=["Period", "Instrument"])
-            st.dataframe(matrices.rename(columns=factor_name), placeholder="—", row_height=28,
-                         alt="Sign-aligned eigenvectors by period and instrument")
+    columns = ["N", "1 SD", "Exposure"]
+    full = draft["risk"].loc[[pc], columns].set_axis(["Full sample"])
+    rows = selected.dropna(subset=["Exposure"]).set_index("Block").rename(index=labels)
+    summary = pd.concat([full, rows[columns]]).rename_axis("Period").reset_index()
+    move = "Contribution to spread change for +1 SD" if b["changes"] else "Spread move for +1 SD"
+    move = f"{move} ({unit})"
+    summary.columns = ["Period", "Observations", move, "Exposure"]
+    style = summary.drop(columns="Exposure").style.format(
+        {"Period": lambda name: f"{name} · {ranges[name]}", move: signed_stat})
+    st.dataframe(style, hide_index=True, row_height=28,
+                 column_config={move: st.column_config.NumberColumn(
+                     help="Each row uses the factor’s own standard deviation for that period.")},
+                 alt="Spread sensitivity to a one-standard-deviation move in the selected factor")
+    with st.expander("Factor loadings"):
+        loadings.loc["Full sample"] = b["loadings"][pc].to_numpy()
+        loadings = loadings.reindex(summary.Period).assign(Exposure=summary.Exposure.to_numpy())
+        st.dataframe(loadings.style.format(signed_stat, na_rep="—"), row_height=28,
+                     column_config={"Exposure": st.column_config.NumberColumn(
+                         help="Spread sensitivity to a one-unit increase in the factor.")},
+                     alt=f"Aligned {factor_name(pc)} loadings and spread exposure per unit")
 
 
 def show_scenario(panel, b, weights):
-    st.caption("Conditional quote moves with no assigned probability. Yield changes give neither futures prices "
-               "nor contract sizes.")
+    st.caption("Conditional quote moves with no assigned probability.")
+    if any("future" in name.lower() for name in panel["levels"]):
+        st.caption("Quote moves do not determine futures contract sizes.")
     kind = st.radio("Assumption", ["One factor", "Leading factors", "External shock"], horizontal=True,
                     key="pc_assumption", persist_state="session")
     unit = panel["unit"]
@@ -1807,71 +1851,87 @@ def show_scenario(panel, b, weights):
     st.dataframe(table, alt="Factor-implied moves across the panel")
 
 
-def stability_row(b, series, symbol, unit, pc, table, fits):
-    recent, recent_fits = matched_fits(b, series, recent=True)
+def signed_stat(value):
+    return f"{value:+.3g}" if _ROUNDOFF < abs(value) < .0005 else signed_value(value)
+
+
+def stability_row(b, series, symbol, pc, table, fits, months, title):
     name = "Spread" if symbol == "P" else "Residual"
-    x = f"{factor_name(pc)} ({unit})"
-    y = f"{name} ({unit})"
+    unit = series.attrs["unit"]
+    x, y = f"{factor_name(pc)} ({unit})", f"{name} ({unit})"
     if b["changes"]:
         x = f"{factor_name(pc)} change ({diagnostics.change_unit(series)})"
         y = diagnostics.change_label(series, name.lower())
-    dates = recent_fits[pc]["x"].index if pc in recent_fits else []
-    grid = st.grid(2, min_column_width=315)
-    for key, title, rows, results in (("full", "Full sample", table, fits),
-                                      ("recent", "Last six months", recent, recent_fits)):
-        with grid.cell():
-            st.markdown(f"**{title}**")
-            if pc not in results:
-                if "Start" in rows and rows.at[pc, "N"]:
-                    row = rows.loc[pc]
-                    st.caption(f"{row.Start:%Y-%m-%d} to {row.End:%Y-%m-%d} · {row.N:,} observations")
-                st.info(rows.at[pc, "Reason"])
-                continue
-            fit = results[pc]
-            st.caption(period(fit["x"]))
-            figure = diagnostics.scatter(fit["x"], fit["y"], x, y, fit, recent=dates)
-            pca_chart(figure, f"{title} · {y} against {x} with the latest observation outlined",
-                      height=255, key=f"pc_stability_{symbol}_{key}")
-            st.caption(f"Correlation {signed_value(fit['corr'])} · Slope {signed_value(fit['slope'])} · R² {fit['r2']:.2%}")
 
-    title = f"{name} correlations"
-    st.markdown(f"**{title}**")
-    correlations = pd.DataFrame({"Full sample": table["Correlation"], "Last six months": recent["Correlation"]})
-    correlations = correlations.loc[b["factors"]].rename(index=factor_name).rename_axis("Factor").reset_index()
-    st.dataframe(correlations.style.format(signed_value, subset=correlations.columns[1:], na_rep="—"),
-                 hide_index=True, row_height=28, placeholder="—", alt=f"{title} with each original factor")
+    windows = {"Full sample": (table, fits[pc])}
+    dates = []
+    if months:
+        recent, pairs = matched_fits(b, series, months)
+        if recent.at[pc, "N"] == table.at[pc, "N"]:
+            st.info("The selected window covers all matched observations.")
+        else:
+            dates = pairs[pc]["x"].index
+            windows[title] = recent, pairs[pc]
+
+    grid = st.grid(len(windows), min_column_width=315)
+    for label, (rows, fit) in windows.items():
+        with grid.cell():
+            st.markdown(f"**{label}**")
+            index = fit["x"].index
+            reason = rows.at[pc, "Reason"]
+            if len(index):
+                count = "observation" if len(index) == 1 else "observations"
+                st.caption(f"{short_dates(index[0], index[-1])} · {len(index):,} {count}")
+                figure = diagnostics.scatter(fit["x"], fit["y"], x, y, None if reason else fit, recent=dates)
+                key = "full" if label == "Full sample" else "recent"
+                pca_chart(figure, f"{label} · {y} against {x} with the latest observation outlined",
+                          height=255, key=f"pc_stability_{symbol}_{key}")
+            if reason:
+                st.caption(reason)
+
+    columns = ["Correlation", "Slope", "R²"]
+    stats = pd.DataFrame({label: rows.loc[pc, columns] for label, (rows, _) in windows.items()}).T.astype(float)
+    help_text = {"Correlation": f"Signed Pearson correlation with {factor_name(pc)}.",
+                 "Slope": f"Estimated {name.lower()} sensitivity to a one-unit increase in {factor_name(pc)}.",
+                 "R²": "Variation explained by this regression. Recent values across factors need not add to 100%."}
+    style = stats.rename_axis("Period").reset_index().style.format(
+        {"Correlation": signed_stat, "Slope": signed_stat, "R²": exposure_percent}, na_rep="—")
+    st.dataframe(style, hide_index=True, row_height=28, placeholder="—",
+                 column_config={k: st.column_config.NumberColumn(help=v) for k, v in help_text.items()},
+                 alt=f"{name} regression on {factor_name(pc)} by period")
+    with st.expander("All factors"):
+        correlations = pd.DataFrame({label: rows["Correlation"] for label, (rows, _) in windows.items()})
+        correlations = correlations.loc[b["factors"]].rename(index=factor_name).rename_axis("Factor")
+        st.dataframe(correlations.style.format(signed_stat, na_rep="—"), row_height=28,
+                     placeholder="—", alt=f"{name} correlations with each original factor")
 
 
 def hedge_details(panel, b, draft):
-    factors, unit = b["factors"], panel["unit"]
-    st.subheader("Spread correlation with factors", help=(
-        "Both regressions use the original PCA and reference weights. Teal points show the last six months. "
-        "The outline marks the latest matched observation."))
-    if not factors:
+    if not b["factors"]:
         st.info("Individual factor comparisons require an identifiable factor.")
         return
-    pc = st.selectbox("Compare exposure to", factors, format_func=factor_name,
-                      key="pc_stability_factor", persist_state="session", width=280)
+    with st.container(horizontal=True):
+        pc = st.selectbox("Factor to check", b["factors"], format_func=factor_name,
+                          key="pc_stability_factor", persist_state="session", width=250)
+        window = st.container()
+    view = st.segmented_control("View", ["Spread correlations", "Eigenvectors over time"],
+                                default="Spread correlations", required=True, key="pc_stability_view",
+                                label_visibility="collapsed")
+    if view == "Eigenvectors over time":
+        block_comparison(panel, b, draft, pc)
+        return
+    with window:
+        months = correlation_window(b["scores"].index)
+    title = "Last month" if months == 1 else f"Last {months} months"
+    legend = f'<span style="color:{diagnostics.ACCENT}">◆</span> {title} &nbsp; ' if months else ""
+    st.caption(legend + "◯ Latest matched observation", unsafe_allow_html=True)
     if draft["external"]:
         st.markdown("**Internal basket P**")
-    stability_row(b, draft["position"], "P", unit, pc, draft["risk"], draft["fits"])
+    stability_row(b, draft["position"], "P", pc, draft["risk"], draft["fits"], months, title)
     if draft["external"]:
         st.markdown("**Final residual e**")
         table, fits = matched_fits(b, draft["series"])
-        stability_row(b, draft["series"], "e", unit, pc, table, fits)
-    with st.expander("Eigenvectors over time", key="pc_blocks", on_change="rerun") as blocks:
-        if blocks.open:
-            if draft["external"]:
-                st.caption("This comparison uses the internal basket P only.")
-            block_comparison(panel, b, draft, pc)
-    with st.expander("Scenarios", key="pc_scenarios", on_change="rerun") as scenarios:
-        if scenarios.open:
-            if draft["external"]:
-                st.caption("Scenarios apply to the internal basket P only. The external hedge is excluded.")
-            try:
-                show_scenario(panel, b, draft["weights"])
-            except ValueError as exc:
-                st.info(str(exc))
+        stability_row(b, draft["series"], "e", pc, table, fits, months, title)
 
 
 def hedge_external(panel, draft):
