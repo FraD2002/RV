@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-import breaks
 import data
 import diagnostics
 import execution
@@ -47,8 +46,9 @@ PAGES = {
         "Check whether the spread moved with a factor you intended to hedge. Then see how the same "
         "weights would respond if the shape of that factor changed."),
     "spread": ("Mean Reversion", "Spread",
-        "Choose the period for the confirmed spread. Check for changes in its mean and examine the "
-        "evidence for stationarity."),
+        "Check the confirmed spread for stationarity over the dates selected on Sources. "
+        "The same estimated weights apply throughout. Estimating the weights affects inference. "
+        "A pass does not establish cointegration or future profitability."),
     "diagnostics": ("Mean Reversion", "Diagnostics",
         "Compare the average change and the variability of changes at different starting levels of "
         "the spread."),
@@ -277,7 +277,7 @@ def observation_clock(levels, frequency, identity):
     if not missing:
         return False
     st.warning(f"{missing:,} missing period{'s' if missing != 1 else ''} in the {source}, including any holidays. "
-               "Use a regular segment or specify equal observation time.")
+               "Adjust the dates or specify equal observation time.")
     return st.checkbox("Treat successive observations as equally spaced", key="pca_equal_time",
                        persist_state="session", help="Count each interval as one period, including gaps.")
 
@@ -408,7 +408,8 @@ def clear_confirmation():
         state.pop("pca_schedule", None)
         state.pop("pca_equal_time", None)
     drop_keys("bond_cash", "bond_scale")
-    reset_source()
+    state.pop("tests", None)
+    clear_results()
 
 
 def revoke():
@@ -435,55 +436,6 @@ def reset_view(*, keep_direction=False):
     if not keep_direction:
         state.pop("pc_direction", None)
         state.pop("pc_regression_factors", None)
-
-
-def reset_source():
-    clear_results()
-    for key in ("inputs", "analysis_period", "dates", "bounds",
-                "splits", "periods", "detector_error", "tests"):
-        state.pop(key, None)
-
-
-def select_period(full):
-    first, last = full.index[0].date(), full.index[-1].date()
-    ranges = {"Full selected period": (first, last)}
-    if state.splits:
-        for row in state.periods.itertuples():
-            ranges[f"{row.Start} to {row.End}"] = (row.Start, row.End)
-    options = [*ranges, "Custom dates"]
-    default = len(ranges) - 1  # Latest confirmed period, or full history if none.
-    if page == "spread":
-        selected = st.selectbox("Analysis period", options, index=default,
-                                key="analysis_period", persist_state="session")
-    else:
-        selected = state.get("analysis_period", options[default])
-    if selected == "Custom dates":
-        dates = state.get("dates", ())
-        if page == "spread":
-            dates = st.date_input(
-                "Date range (inclusive)", [], min_value=first, max_value=last, format="YYYY-MM-DD",
-                key="dates", persist_state="session", quick_select_options=False, width=320,
-            )
-        if len(dates) != 2:
-            if page == "spread":
-                st.info("Select both a start and an end date.")
-            return None
-    else:
-        dates = ranges[selected]
-    sample = data.date_span(full, *dates)
-    if sample.empty:
-        if page == "spread":
-            st.info("No spread observations in this date range.")
-        return None
-    return sample
-
-
-def selected_tests(sample, *, differences=False):
-    # The cache belongs to one source identity. Different calendar inputs can retain identical rows.
-    key = (state.bounds, differences)
-    if key not in state.tests:
-        state.tests[key] = diagnostics.stationarity(sample)
-    return state.tests[key]
 
 
 def clear_execution():
@@ -616,7 +568,10 @@ def context_line():
         st.caption(label)
     elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
-        st.caption(f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}")
+        label = f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}"
+        if "confirmed" in state and (page == "spread" or page in RESEARCH):
+            label += " · " + period(state.confirmed["series"])
+        st.caption(label)
     else:
         st.caption(f"{panel['market']} · {panel['mode']} · {panel['unit']} · "
                    f"{panel['frequency'] or 'Frequency unknown'} · {period(panel['levels'], 'level')}")
@@ -685,7 +640,7 @@ def show_stationarity(tests, sample):
         "stationarity around a constant mean. KPSS tests against nonstationarity. Its long-run variance uses "
         "AR(1) prewhitening, automatic Bartlett bandwidth selection and recolouring. The table shows ADF lags "
         "and the KPSS bandwidth. KPSS p-values are approximate. The conventional asymptotic reference values "
-        "have not been recalibrated for prewhitening or period selection. A dash indicates an unavailable result."
+        "have not been recalibrated for prewhitening. A dash indicates an unavailable result."
     ))
     adf, kpss = tests
     table = pd.DataFrame([
@@ -698,9 +653,9 @@ def show_stationarity(tests, sample):
                  alt=f"ADF and KPSS results for {sample.lower()} at the 5% significance level")
 
 
-def plot_history(series, **options):
-    figure = diagnostics.history(series, **options)
-    key = "full_history" if "periods" in options else "changes" if "differences" in options else "levels"
+def plot_history(series, differences=None):
+    figure = diagnostics.history(series, differences=differences)
+    key = "levels" if differences is None else "changes"
     st.echarts_chart(figure, height=315, theme=None, key=key, alt=figure["yAxis"]["name"] + " by date")
 
 
@@ -722,39 +677,22 @@ def show_changes(series):
     return changes
 
 
-def show_full(full, periods, sample):
-    st.subheader("Full selected period", help=(
-        "The model compares a lasting change in the spread with a temporary shock. Dashed lines mark estimated "
-        "level changes. Horizontal lines show sample means. Each estimated period must cover at least 15% of "
-        "the observations, rounded to the nearest observation, so recent or gradual changes may go undetected. "
-        "The stationarity tests apply to the selected period. "
-        "Choosing dates after inspecting this history makes subsequent tests exploratory. "
-        "A pass permits model research. It cannot establish a stable future equilibrium or a profitable trade."
-    ))
-    plot_history(full, periods=periods, sample=sample)
-    if state.splits is None:
-        return
-    if not state.splits:
-        st.caption("No level break selected")
-    else:
-        n = len(state.splits)
-        st.caption(f"{n} estimated level break{'s' if n != 1 else ''} · "
-                   f"Sample means and standard deviations ({full.attrs['unit']})")
-        columns = {name: st.column_config.NumberColumn(format="%.6g") for name in ("Mean", "Std. dev.")}
-        st.dataframe(periods, hide_index=True, column_config=columns,
-                     alt="Observed dates, sample means and standard deviations by estimated period")
-
-
-def show_sample(sample, tests, evidence, reason):
-    st.text(diagnostics.summary(sample))
-    show_stationarity(tests, "Levels")
+def show_spread(series, evidence, reason):
+    plot_history(series)
+    st.text(diagnostics.summary(series))
+    if state.confirmed["external"]:
+        st.caption("Ordinary ADF reference distributions on estimated residuals do not give a formal "
+                   "Engle–Granger test.")
+    show_stationarity(state.tests["levels"], "Levels")
     if reason:
         st.warning(reason)
     else:
         st.text("Eligible for mean reversion analysis.")
     with st.expander("First differences"):
-        changes = show_changes(sample)
-        differences = selected_tests(changes, differences=True)
+        changes = show_changes(series)
+        if "changes" not in state.tests:
+            state.tests["changes"] = diagnostics.stationarity(changes)
+        differences = state.tests["changes"]
         show_stationarity(differences, "First differences")
         support, explanation = diagnostics.joint_stationarity(*differences)
         st.caption(explanation)
@@ -762,76 +700,31 @@ def show_sample(sample, tests, evidence, reason):
         st.text(diagnostics.integration_order(evidence, support))
 
 
-def analysis_dates(sample):
-    levels = state.panel["levels"]
-    estimation = pca_period(levels, state.panel["mode"])
-    if sample is not None and levels.index.equals(sample.index):
-        st.caption(f"PCA estimation period and Spread analysis period · {estimation}")
-    else:
-        left, right = st.columns(2)
-        left.markdown("**PCA estimation period**")
-        left.caption(estimation)
-        right.markdown("**Spread analysis period**")
-        right.caption(period(sample) if sample is not None else "Select a date range.")
-    if sample is not None and sample.index[-1] < levels.index[-1]:
-        st.warning("Retrospective analysis using later weights. For an earlier decision, change End date (as of) "
-                   "on Sources and confirm the recalculated position.")
-
-
 def screen():
-    confirmed = state.confirmed
-    full = confirmed["series"]
-    read_only = page in ("factors", "idea", "maturities")
-    identity = (confirmed["identity"], breaks.SPECIFICATION, diagnostics.STATIONARITY_SPECIFICATION)
-    if identity != state.get("inputs"):
-        if read_only:
-            return None, "Review the confirmed position on Spread."
-        reset_source()
-        state.inputs = identity
-        state.tests = {}
-        try:
-            state.splits = breaks.level_breaks(full)
-        except ValueError as exc:
-            state.splits, state.detector_error = None, str(exc)
-        state.periods = diagnostics.period_stats(full, state.splits) if state.splits is not None else None
-
-    history = st.container() if page == "spread" else None
-    sample = select_period(full)
-    bounds = None if sample is None else full.index.slice_locs(sample.index[0], sample.index[-1])
-    if read_only:
-        # Check navigation against the current clock using only existing spread results.
-        tests = state.tests.get((bounds, False), (None, None))
-    else:
-        if bounds != state.get("bounds"):
-            if "bounds" in state:
-                state.pop("side", None)
-            state.bounds = bounds
-            clear_results()
-        tests = selected_tests(sample) if sample is not None else (None, None)
-    evidence, reason = diagnostics.stationarity_gate(tests, state.splits, bounds)
-    if state.splits is None:
-        reason = state.detector_error
-        if len(full) >= breaks.MIN_OBSERVATIONS:
-            reason = "AR mBIC unavailable · " + reason
-    elif sample is not None and not time_ready(sample):
-        reason = "Check frequency and gaps on Sources or select a regular period on Spread."
-    if reason and "selection" in state and not read_only:
+    series = state.confirmed["series"]
+    identity = state.confirmed["identity"], diagnostics.STATIONARITY_SPECIFICATION
+    if state.get("tests", {}).get("identity") != identity:
+        if page in ("factors", "idea", "maturities"):
+            return "Review the confirmed position on Spread."
         clear_results()
-    if history is not None:
-        with history:
-            show_full(full, state.periods, sample)
-        analysis_dates(sample)
-        st.caption("The same estimated weights apply throughout the projected history. Choosing dates and "
-                   "estimating weights affects test inference. Eligibility establishes neither cointegration "
-                   "nor future profitability.")
-        if confirmed["external"]:
-            st.caption("Ordinary ADF reference distributions on estimated residuals do not give a formal "
-                       "Engle–Granger test.")
-        if sample is not None:
-            show_sample(sample, tests, evidence, reason)
-        elif state.splits is None:
-            st.warning(reason)
-    return sample, reason
+        state.tests = dict(identity=identity, levels=diagnostics.stationarity(series))
+
+    tests = state.tests["levels"]
+    evidence, reason = diagnostics.joint_stationarity(*tests)
+    if not time_ready(series):
+        reason = "Check the frequency and gaps on Sources."
+    elif evidence is True:
+        reason = None
+    elif evidence is False:
+        reason = "ADF does not reject a unit root and KPSS rejects stationarity."
+    elif None in tests:
+        missing = [name for name, result in zip(("ADF", "KPSS"), tests) if result is None]
+        reason = f"Unavailable test results for {' and '.join(missing)}."
+    if reason and "selection" in state:
+        clear_results()
+    if page == "spread":
+        show_spread(series, evidence, reason)
+    return reason
 
 
 EXISTING = "Existing portfolio"
@@ -1369,7 +1262,7 @@ def show_residuals(panel, b):
 
 
 def describe_position(series, panel):
-    series.attrs.update(unit=panel["unit"], frequency=panel["frequency"], declared_frequency=True, source="PCA")
+    series.attrs.update(unit=panel["unit"], frequency=panel["frequency"], source="PCA")
     return series
 
 
@@ -2354,7 +2247,7 @@ def carry_horizon(series, paths, maturity):
         else:
             st.caption("90th percentile · Beyond H")
     else:
-        st.caption("For simulated horizons, confirm this spread and run First Passage Times through the quote date.")
+        st.caption("For simulated horizons, confirm this spread and run First Passage Times.")
     settings: dict = dict(on_change=drop_keys, args=("bond_cash",), persist_state="session")
     names = {f"{label} · {n:.5g} {unit}": n for label, n in choices.items()}
     choice = st.selectbox("Carry horizon", [*names, "Manual"], key="bond_horizon", **settings) if names else "Manual"
@@ -2378,8 +2271,6 @@ def carry_horizon(series, paths, maturity):
 def show_bond_carry(series, positions, side, scale, confirmed):
     st.markdown("**Horizon carry**")
     paths = state.get("passage_result") if confirmed else None
-    if paths and paths["entry_date"] != series.index[-1]:
-        paths = None
     horizon = carry_horizon(series, paths, positions["Maturity"].max())
     if not horizon:
         return
@@ -2400,9 +2291,8 @@ def show_bond_carry(series, positions, side, scale, confirmed):
     income = pca.bond_carry(positions, end, quotes)
     st.dataframe(positions[["ID"]].assign(Carry=income), hide_index=True, alt=f"Signed carry in {currency} by issue")
     st.text(f"Total horizon carry {income.sum():+,.2f} {currency}")
-    if not confirmed or "fit" not in state or state.bounds[1] != len(series):
+    if not confirmed or "fit" not in state:
         return
-    sample = series.iloc[slice(*state.bounds)]
     fit = state.fit
     if not steps:
         change = 0.
@@ -2410,9 +2300,9 @@ def show_bond_carry(series, positions, side, scale, confirmed):
         if "forecast" not in state or steps > len(state.forecast["path"][0]):
             st.caption("Simulate forecasts through this horizon on Conditional Distributions for nonlinear convergence.")
             return
-        change = state.forecast["path"][0][steps-1] - sample.iloc[-1]
+        change = state.forecast["path"][0][steps-1] - series.iloc[-1]
     else:
-        change = models.forecast_moments(sample, fit, steps)[0][-1] - sample.iloc[-1]
+        change = models.forecast_moments(series, fit, steps)[0][-1] - series.iloc[-1]
     cost = state.get("cost")
     costs = f"Round-trip cost {2*cost*scale:,.2f}" if cost is not None else "Enter a one-way cost on Conditional Distributions"
     st.caption(f"Ideal spread at this horizon · {currency} · Expected gross convergence "
@@ -2564,7 +2454,7 @@ def forecast_path(series, fit):
     frame = pd.DataFrame({"Mean": level, "−2 SD": level-width, "+2 SD": level + width})
     panel = state.panel
     st.subheader("Conditional path")
-    if series.index[-1] == panel["levels"].index[-1] and not panel["later"].empty:
+    if not panel["later"].empty:
         try:
             observed = pca.observed_path(panel, state.basis, state.confirmed, n)
         except ValueError as exc:
@@ -2911,7 +2801,7 @@ def show_passage(series):
                         fit, x, names, horizon, periods, count, [seed, 7, 1], reports=steps)
                     paths[mode] = {b: models.passage_statistics(t, horizon, steps, discrete=mode == "grid")
                                    for b, t in times.items()}
-                paths.update(reference=reference, entry_date=series.index[-1])
+                paths["reference"] = reference
                 state.passage_result = paths
             except ValueError as exc:
                 st.warning(str(exc))
@@ -3025,7 +2915,6 @@ def refresh_inputs():
 
 
 def show_research(sample):
-    analysis_dates(sample)
     if observation_unit(sample) == "observations":
         st.caption("Weekend observations present · Annualization assumes 252 observations per year.")
     if page in FIT_PAGES:
@@ -3037,7 +2926,7 @@ def show_research(sample):
     views[page](sample)
 
 
-def render_page(sample):
+def render_page():
     if page == "sources":
         load_pca()
         return
@@ -3045,7 +2934,7 @@ def render_page(sample):
     if page == "individual":
         show_individual(panel)
     elif page in RESEARCH:
-        show_research(sample)
+        show_research(state.confirmed["series"])
     elif page == "bonds":
         draft = state.draft
         bond_section(draft["position"], draft["weights"], state.basis["loadings"], panel["currency"],
@@ -3082,8 +2971,7 @@ def next_page():
         key = "exposure" if page == "hedge" else "stability"
         forward(key, f"Continue to {title(key)}")
     elif page == "passage":
-        if ("passage_result" in state and not locked("bonds", reason)
-                and state.passage_result["entry_date"] == state.panel["levels"].index[-1]):
+        if "passage_result" in state and not locked("bonds", reason):
             forward("bonds")
         else:
             forward("execution")
@@ -3102,7 +2990,7 @@ refresh_inputs()
 with st.container(width=1050):
     header()
     context = st.container()
-    sample, reason = screen() if "confirmed" in state else (None, None)
+    reason = screen() if "confirmed" in state else None
     why = locked(page, reason)
     if page in FIT_PAGES:
         with context:
@@ -3112,7 +3000,7 @@ with st.container(width=1050):
         st.info(why)
     else:
         try:
-            render_page(sample)
+            render_page()
         except (ValueError, ArithmeticError) as exc:
             st.warning(str(exc))
         else:

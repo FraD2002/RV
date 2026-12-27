@@ -246,15 +246,6 @@ def clean(file, pos, unit=None, date_format=None, decimal=None):
     return quotes, f"Excluded · {excluded}" if excluded else ""
 
 
-def date_span(series, start, end):
-    """Keep both endpoints and the original quotes, without filling gaps."""
-    selected = series.loc[pd.Timestamp(start):pd.Timestamp(end)]
-    selected.attrs.setdefault("source_frequency", series.attrs["frequency"])
-    if not series.attrs.get("declared_frequency"):
-        selected.attrs["frequency"] = _frequency(selected.index)
-    return selected
-
-
 def asof_quotes(file, pos, unit, asof, date_format=None, decimal=None, *, start=None):
     """Partition rows before interpreting numbers or resolving duplicate observations."""
     if pos not in file.labels:

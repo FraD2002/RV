@@ -124,26 +124,6 @@ def joint_stationarity(adf, kpss):
     }[adf[-1], kpss[-1]]
 
 
-def stationarity_gate(tests, splits, bounds):
-    """Keep the statistical evidence separate from eligibility for a single equilibrium."""
-    evidence, explanation = joint_stationarity(*tests)
-    if bounds is None or bounds[0] >= bounds[1]:
-        return evidence, "Select a period containing observations."
-    if splits is None:
-        return evidence, "Level break analysis is unavailable for the selected period."
-    start, end = bounds
-    if any(start < t < end for t in splits):
-        return evidence, "Select a period within one estimated segment. This sample spans a level break."
-    if evidence is True:
-        return evidence, None
-    if evidence is False:
-        return evidence, "ADF does not reject a unit root and KPSS rejects stationarity."
-    if None in tests:
-        missing = [name for name, result in zip(("ADF", "KPSS"), tests) if result is None]
-        return evidence, f"Unavailable test results for {' and '.join(missing)}."
-    return evidence, explanation
-
-
 def integration_order(levels, differences):
     if levels is True:
         return "Consistent with I(0)"
@@ -234,17 +214,7 @@ def zero_line():
                 lineStyle=dict(type="solid", color="#777", width=1))
 
 
-def period_stats(full, splits):
-    """Each split starts the next period. Include both observed endpoints in the table."""
-    rows = []
-    for i, (start, end) in enumerate(zip((0, *splits), (*splits, len(full))), 1):
-        segment = full.iloc[start:end]
-        rows.append((i, segment.index[0].date(), segment.index[-1].date(), len(segment),
-                     segment.mean(), segment.std(ddof=1)))
-    return pd.DataFrame(rows, columns=["Period", "Start", "End", "Observations", "Mean", "Std. dev."])
-
-
-def history(series, *, differences=None, periods=None, sample=None):
+def history(series, *, differences=None):
     """Keep levels on their full dates and assign each change to its ending date."""
     values = series if differences is None else differences
     label = f"{series.name} ({series.attrs['unit']})"
@@ -252,23 +222,6 @@ def history(series, *, differences=None, periods=None, sample=None):
     if differences is not None:
         label = change_label(series, series.name)
         line["markLine"] = zero_line()
-    if periods is not None:
-        marks = []
-        for row in periods.itertuples():
-            first, last = pd.DatetimeIndex([row.Start, row.End]).as_unit("ms").asi8
-            if row.Period > 1:
-                marks.append(dict(xAxis=first, lineStyle=dict(type="dashed", color="#64748b", width=1)))
-            marks.append([dict(coord=[first, row.Mean]), dict(coord=[last, row.Mean])])
-        line["markLine"] = dict(symbol="none", label=dict(show=False), data=marks,
-                                lineStyle=dict(type="solid", color=ACCENT, width=1.5))
-    if sample is not None:
-        start, end = sample.index.as_unit("ms").asi8[[0, -1]]
-        if start == end:
-            line["markPoint"] = dict(symbol="circle", symbolSize=8, label=dict(show=False),
-                                     data=[dict(coord=[start, sample.iloc[0]])])
-        else:
-            line["markArea"] = dict(itemStyle=dict(color=ACCENT, opacity=.09),
-                                    data=[[dict(xAxis=start), dict(xAxis=end)]])
     points = pd.Series(values.to_numpy(), index=values.index.as_unit("ms").asi8, name="value")
     return chart(points, date_axis(series.index), label, line, scale=differences is None)
 
