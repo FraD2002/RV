@@ -1766,6 +1766,7 @@ class PCAWorkflowChecks(unittest.TestCase):
             self.assertNotIn("pc_direction", [w.key for w in app.selectbox])
             self.assertFalse(app.echarts_chart)
             click(app, "next_maturities")
+            self.assertNotIn("pc_candidates", [t.key for t in app.dataframe])
             self.assertFalse(app.multiselect(key="pc_legs").value)
             app.multiselect(key="pc_legs").set_value(legs).run()
             click(app, "next_hedge")
@@ -1802,6 +1803,9 @@ class PCAWorkflowChecks(unittest.TestCase):
             app.selectbox(key="pc_residual_history").select("DGS5").run()
             for date in (residual.index[-1], residual.index[0]):
                 app.selectbox(key="pc_display_date").select(date).run()
+                candidates = app.dataframe(key="pc_candidates").value
+                checked = state["pc_candidates"]["selection"]["rows"]
+                self.assertEqual(candidates.Maturities.iloc[checked].tolist(), ["2Y–5Y–7Y"])
                 curves = plotted(app.echarts_chart(key="pc_curve"))
                 np.testing.assert_allclose(curves.Observed, b["x"].loc[date])
                 np.testing.assert_allclose(curves.Reconstructed, fitted.loc[date])
@@ -1811,10 +1815,58 @@ class PCAWorkflowChecks(unittest.TestCase):
                 self.assertEqual(line["markLine"]["data"][0]["yAxis"], 0)
                 value, sd = residual.at[date], residual.std(ddof=1)
                 np.testing.assert_allclose(line["markPoint"]["data"][0]["coord"], [date.timestamp() * 1000, value])
-                np.testing.assert_allclose(app.dataframe[1].value.iloc[0], [value, sd, (value - residual.mean()) / sd])
+                np.testing.assert_allclose(app.dataframe[-1].value.iloc[0], [value, sd, (value - residual.mean()) / sd])
+        self.assertTrue(app.dataframe(key="pc_candidates").value.iloc[:, 1:].isna().all().all())
         self.assertIs(state["basis"], b)
         self.assertIs(state["confirmed"], confirmed)
         self.assertEqual((state["pc_view"], state["pc_direction"]), ("PC3", "Decrease"))
+
+    def test_maturity_screen(self):
+        self.legs = ["DGS3MO", "DGS6MO", "DGS1", "DGS2", "DGS3", "DGS5", "DGS7"]
+        app = self.treasury()
+        state = app.session_state
+        b = state["basis"]
+        for pc, count in [("PC2", 28), ("PC3", 56), ("PC4", 70)]:
+            click(app, "idea")
+            app.selectbox(key="pc_view").select(pc).run()
+            app.selectbox(key="pc_direction").select("Decrease").run()
+            with patch.object(pca, "fit", side_effect=AssertionError):
+                click(app, "next_maturities")
+            table = app.dataframe(key="pc_candidates").value
+            self.assertEqual(table.Maturities.nunique(), count)
+            self.assertTrue(table[f"R² with {pc}"].is_monotonic_decreasing)
+            self.assertFalse(app.multiselect(key="pc_legs").value)
+            if pc == "PC2":
+                self.assertEqual(table.Maturities.iloc[0], "6M–7Y")
+                np.testing.assert_allclose(table.iloc[0, 1:].astype(float), [2.72338729, .99718632, .99794683])
+        legs = ["DGS2", "DGS5", "DGS7", "DGS10"]
+        row = table.Maturities.tolist().index("2Y–5Y–7Y–10Y")
+        app.multiselect(key="pc_legs").set_value(legs[::-1]).run()
+        self.assertEqual(state["pc_candidates"]["selection"]["rows"], [row])
+        click(app, "hedge")
+        app.selectbox(key="pc_anchor").select(legs[0]).run()
+        manual = state["draft"]
+        click(app, "maturities")
+        self.assertEqual(state["pc_candidates"]["selection"]["rows"], [row])
+        # AppTest has no public dataframe selection action. Send native row events.
+        with patch.object(pca, "regressions", side_effect=AssertionError):
+            for rows in ([], [row]):
+                grid = app.dataframe(key="pc_candidates")
+                widgets = app._tree.get_widget_states()
+                widgets.widgets.add(id=grid.proto.id, string_value='{"selection":{"rows":%s}}' % rows)
+                app._run(widgets)
+                self.assertEqual(app.multiselect(key="pc_legs").value, legs if rows else [])
+                self.assertEqual(state["pc_candidates"]["selection"]["rows"], rows)
+        self.assertNotIn("draft", state)
+        click(app, "hedge")
+        self.assertIsNone(app.selectbox(key="pc_anchor").value)
+        app.selectbox(key="pc_anchor").select(legs[0]).run()
+        pd.testing.assert_series_equal(state["draft"]["weights"], manual["weights"])
+        self.assertAlmostEqual(table.iloc[row]["R² with PC4"], state["draft"]["risk"].at["PC4", "R²"])
+        self.assertIs(state["basis"], b)
+        click(app, "maturities")
+        app.multiselect(key="pc_legs").set_value(legs[:-1]).run()
+        self.assertFalse(state["pc_candidates"]["selection"]["rows"])
 
     def test_factor_view_and_spread_direction(self):
         legs = ["DGS2", "DGS5", "DGS10"]
@@ -2407,7 +2459,16 @@ class PCAWorkflowChecks(unittest.TestCase):
         np.testing.assert_array_equal(app.dataframe[1].value["Yield contribution (bp)"], plotted(chart)["Factor 2"])
         np.testing.assert_allclose(plotted(chart)["Factor 2"], b["loadings"].PC2 * np.sqrt(b["values"].PC2))
         click(app, "next_maturities")
-        self.assertFalse(app.dataframe)
+        date = pd.Timestamp("2024-06-28")
+        app.selectbox(key="pc_display_date").select(date).run()
+        grid, = app.dataframe
+        self.assertEqual(list(grid.value), ["Maturities", "Change Z-score", "R² with PC2", "R² last 6 months"])
+        w = pca.hedge(b, self.legs[:2], "DGS5", target="PC2")
+        y = b["x"].loc[:date] @ w
+        score = b["scores"].PC2.loc[:date]
+        recent = y[y.index > date - pd.DateOffset(months=6)]
+        np.testing.assert_allclose(grid.value.set_index("Maturities").loc["2Y–5Y"],
+                                   [(y.iloc[-1] - y.mean()) / y.std(), y.corr(score)**2, recent.corr(score)**2])
         app.multiselect(key="pc_legs").set_value(self.legs[:2]).run()
         click(app, "next_hedge")
         click(app, "next_exposure")

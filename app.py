@@ -1,6 +1,7 @@
 """Relative value · Principal components, position analysis and implementation."""
 
 from datetime import date
+from itertools import combinations
 import math
 
 import numpy as np
@@ -1204,6 +1205,59 @@ def residual_history(residual, date, unit, tolerance):
                  alt=f"{name} residual at the selected date and full-sample dispersion")
 
 
+@cache_result
+def screen_maturities(b, view, date):
+    """Keep the original PCA fixed and match both regressions to the residual date."""
+    n = required_legs(view)
+    levels = b["levels"].loc[:date]
+    sample = dict(b, levels=levels, scores=b["scores"].loc[:date, [view]])
+    rows = []
+    for legs in combinations(levels, n):
+        # Match the spread and butterfly conventions. Anchor larger baskets at +1 on the first leg.
+        anchor = legs[1] if n in (2, 3) else legs[0]
+        try:
+            weights = pca.hedge(b, legs, anchor, -1 if n == 3 else 1, view)
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        position = pca.project(levels, b["center"], weights)
+        fits = {}
+        full = pca.regressions(sample, position, fits=fits).at[view, "R²"]
+        recent = pca.regressions(sample, position, months=6).at[view, "R²"]
+        y = fits[view]["y"]
+        sd = y.std(ddof=1)
+        z = (y.iloc[-1] - y.mean()) / sd if sd > 0 else np.nan
+        rows.append((legs, z, full, recent))
+    z_label = "Change Z-score" if b["changes"] else "Spread Z-score"
+    columns = ["Maturities", z_label, f"R² with {view}", "R² last 6 months"]
+    return pd.DataFrame(rows, columns=columns).sort_values(columns[2], ascending=False, kind="stable")
+
+
+def maturity_table(panel, b, view, date):
+    table = screen_maturities(b, view, date)
+    legs = table["Maturities"].tolist()
+    names = dict(zip(b["levels"], leg_labels(panel, list(b["levels"]))))
+    table["Maturities"] = ["–".join(names[i] for i in row) for row in legs]
+    shape = trade_shape(panel, required_legs(view)).lower()
+    if len(table) != 1:
+        shape = "butterflies" if shape == "butterfly" else shape + "s"
+    st.markdown(f"**{view} · {direction_label()} · {len(table):,} possible {shape}**")
+
+    def select():
+        rows = state.pc_candidates["selection"]["rows"]
+        reset_legs()
+        state.pc_legs = list(legs[rows[0]]) if rows else []
+
+    selected = set(state.get("pc_legs", []))
+    checked = [i for i, row in enumerate(legs) if set(row) == selected]
+    if "pc_candidates" not in state or state.pc_candidates["selection"]["rows"] != checked:
+        state.pc_candidates = {"selection": {"rows": checked, "columns": [], "cells": []}}
+
+    _, z, full, recent = table.columns
+    style = table.style.format({z: "{:z.2f}", full: "{:.2%}", recent: "{:.2%}"}, na_rep="—")
+    st.dataframe(style, key="pc_candidates", on_select=select, selection_mode="single-row",
+                 hide_index=True, row_height=28, placeholder="—", alt=f"Possible maturities for {view}")
+
+
 def show_residuals(panel, b):
     view = complete_view()
     if view == EXISTING:
@@ -1244,6 +1298,8 @@ def show_residuals(panel, b):
     if panel["market"] == "Yield curve" and not b["changes"]:
         relative_value_table(panel, current)
     if view and view != EXISTING:
+        if panel["ordered"] and view in b["factors"] and k >= 1:
+            maturity_table(panel, b, view, date)
         leg_input(panel, view)
 
     with st.expander("Observed and reconstructed quotes", key="pc_curves", on_change="rerun") as curves:
