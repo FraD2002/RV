@@ -1603,37 +1603,62 @@ def exposure_equation(fit):
     return f"{equation} · R² = {exposure_number(fit['r2'])}"
 
 
-def exposure_row(pc, name, unit, changes, comparisons, first=False):
-    series = [fits[pc]["y"] for _, _, fits in comparisons.values() if "slope" in fits[pc]]
-    if not series:
+def regression_limits(series):
+    low, high = min(s.min() for s in series), max(s.max() for s in series)
+    if high > low:
+        pad = (high - low) * .06
+        return low - pad, high + pad
+
+
+def exposure_row(pc, name, unit, changes, comparisons, first=False, *, key="pc_exposure", recent=None):
+    stability = recent is not None
+    pairs = [fits[pc] for _, _, fits in comparisons.values() if stability or "slope" in fits[pc]]
+    if not pairs:
         return
-    low, high = min(y.min() for y in series), max(y.max() for y in series)
-    pad = (high - low) * .06
+    limits = regression_limits([pair["y"] for pair in pairs])
+    xlimits = regression_limits([pairs[0]["x"]]) if stability else None
     x = f"{factor_name(pc)}{' change' if changes else ''}"
     y = f"{name}{' change' if changes else ''}"
     grid = st.grid(len(comparisons), min_column_width=315)
     for symbol, (label, table, fits) in comparisons.items():
         with grid.cell():
+            fit = fits[pc]
+            dates = fit["x"].index
             if first:
                 help_text = None
                 if label == "DV01-neutral" and name == "Butterfly":
                     help_text = ("The DV01-neutral butterfly distributes the offsetting yield exposure equally across "
                                  "the two wings. A parallel shift in yields leaves its value unchanged to first order.")
                 st.markdown(f"**{label}**", help=help_text)
-            if "slope" not in fits[pc]:
-                st.caption(table.at[pc, "Reason"])
+                if stability and len(dates):
+                    count = "observation" if len(dates) == 1 else "observations"
+                    st.caption(f"{short_dates(dates[0], dates[-1])} · {len(dates):,} {count}")
+            if stability and dates.empty:
+                if first:
+                    st.caption("0 matched observations")
                 continue
-            fit = fits[pc]
+            reason = table.at[pc, "Reason"]
+            if reason and not stability:
+                st.caption(reason)
+                continue
             figure = diagnostics.scatter(fit["x"], fit["y"], f"{x} ({unit})", f"{y} ({unit})",
-                                         fit, (low - pad, high + pad))
+                                         None if reason else fit, limits, xlimits=xlimits, recent=recent)
             points = figure["series"][0]
-            points.update(color=diagnostics.PALETTE[0 if symbol == "P" else 1], symbolSize=7)
-            points.pop("markPoint")
-            title, equation = f"{y} vs {x}", exposure_equation(fit)
+            points["symbolSize"] = 7
+            title = f"{y} vs {x}"
+            equation = "y = — · R² = —" if reason else exposure_equation(fit)
+            if stability:
+                corr = "—" if reason else signed_stat(fit["corr"])
+                equation += f" · Correlation = {corr}"
+            else:
+                points["color"] = diagnostics.PALETTE[0 if symbol == "P" else 1]
+                points.pop("markPoint")
             figure["title"] = dict(text=title, subtext=equation, left="center", itemGap=5,
                                    textStyle=dict(fontSize=13), subtextStyle=dict(fontSize=12, color=diagnostics.INK))
             figure["grid"]["top"] = 56
-            pca_chart(figure, f"{label} · {title} · {equation}", 268, key=f"pc_exposure_{symbol}_{pc}")
+            pca_chart(figure, f"{label} · {title} · {equation}", 268, key=f"{key}_{symbol}_{pc}")
+            if reason:
+                st.caption(reason)
 
 
 def explained_variance(comparisons, factors, view):
@@ -1654,12 +1679,30 @@ def explained_variance(comparisons, factors, view):
     st.dataframe(style, hide_index=True, row_height=28, alt="Variance explained by each original PCA factor")
 
 
+def position_name(panel, draft):
+    if draft["external"]:
+        return "Internal basket"
+    return "Portfolio" if draft["view"] == EXISTING else trade_shape(panel, len(draft["legs"]))
+
+
+def exposure_factors(factors, view, key):
+    yield from factors[:3]
+    if view in factors[3:]:
+        yield view
+    extra = [pc for pc in factors[3:] if pc != view]
+    if extra:
+        if state.get(key) == view:
+            del state[key]
+        pc = st.selectbox("Further factor", extra, index=None, key=key, format_func=factor_name,
+                          persist_state="session", width=250)
+        if pc:
+            yield pc
+
+
 def show_exposure(panel, b, draft):
     unit, factors = panel["unit"], b["factors"]
     view, local, benchmark = draft["view"], draft["local"], draft["benchmark"]
-    name = "Portfolio" if view == EXISTING else trade_shape(panel, len(draft["legs"]))
-    if draft["external"]:
-        name = "Internal basket"
+    name = position_name(panel, draft)
     position_history(draft["position"], name, unit)
     if not factors:
         st.info("Individual factor comparisons require an identifiable factor.")
@@ -1682,20 +1725,9 @@ def show_exposure(panel, b, draft):
             st.warning(f"{label} comparison unavailable. {exc}")
 
     st.subheader("Factor regressions" if local is None else "Factor regressions · Original PCA")
-    shown = factors[:3]
-    if view in factors[3:]:
-        shown.append(view)
     change_unit = diagnostics.change_unit(draft["position"]) if b["changes"] else unit
-    for pc in shown:
-        exposure_row(pc, name, change_unit, b["changes"], comparisons, first=pc == shown[0])
-    extra = [pc for pc in factors[3:] if pc != view]
-    if extra:
-        if state.get("pc_scatter") == view:
-            del state.pc_scatter
-        pc = st.selectbox("Further factor", extra, index=None, key="pc_scatter", format_func=factor_name,
-                          persist_state="session", width=250)
-        if pc:
-            exposure_row(pc, name, change_unit, b["changes"], comparisons)
+    for pc in exposure_factors(factors, view, "pc_scatter"):
+        exposure_row(pc, name, change_unit, b["changes"], comparisons, first=pc == factors[0])
 
     explained_variance(comparisons, factors, view)
     if local is not None:
@@ -1855,83 +1887,53 @@ def signed_stat(value):
     return f"{value:+.3g}" if _ROUNDOFF < abs(value) < .0005 else signed_value(value)
 
 
-def stability_row(b, series, symbol, pc, table, fits, months, title):
-    name = "Spread" if symbol == "P" else "Residual"
-    unit = series.attrs["unit"]
-    x, y = f"{factor_name(pc)} ({unit})", f"{name} ({unit})"
-    if b["changes"]:
-        x = f"{factor_name(pc)} change ({diagnostics.change_unit(series)})"
-        y = diagnostics.change_label(series, name.lower())
-
-    windows = {"Full sample": (table, fits[pc])}
-    dates = []
+def stability_rows(b, series, name, symbol, full, months, title, factors):
+    comparisons = {"full": ("Full sample", *full)}
+    recent = []
     if months:
-        recent, pairs = matched_fits(b, series, months)
-        if recent.at[pc, "N"] == table.at[pc, "N"]:
+        table, fits = matched_fits(b, series, months)
+        first = b["factors"][0]
+        recent = fits[first]["x"].index
+        if len(recent) and len(recent) == full[0].at[first, "N"]:
             st.info("The selected window covers all matched observations.")
         else:
-            dates = pairs[pc]["x"].index
-            windows[title] = recent, pairs[pc]
+            comparisons["recent"] = title, table, fits
 
-    grid = st.grid(len(windows), min_column_width=315)
-    for label, (rows, fit) in windows.items():
-        with grid.cell():
-            st.markdown(f"**{label}**")
-            index = fit["x"].index
-            reason = rows.at[pc, "Reason"]
-            if len(index):
-                count = "observation" if len(index) == 1 else "observations"
-                st.caption(f"{short_dates(index[0], index[-1])} · {len(index):,} {count}")
-                figure = diagnostics.scatter(fit["x"], fit["y"], x, y, None if reason else fit, recent=dates)
-                key = "full" if label == "Full sample" else "recent"
-                pca_chart(figure, f"{label} · {y} against {x} with the latest observation outlined",
-                          height=255, key=f"pc_stability_{symbol}_{key}")
-            if reason:
-                st.caption(reason)
-
-    columns = ["Correlation", "Slope", "R²"]
-    stats = pd.DataFrame({label: rows.loc[pc, columns] for label, (rows, _) in windows.items()}).T.astype(float)
-    help_text = {"Correlation": f"Signed Pearson correlation with {factor_name(pc)}.",
-                 "Slope": f"Estimated {name.lower()} sensitivity to a one-unit increase in {factor_name(pc)}.",
-                 "R²": "Variation explained by this regression. Recent values across factors need not add to 100%."}
-    style = stats.rename_axis("Period").reset_index().style.format(
-        {"Correlation": signed_stat, "Slope": signed_stat, "R²": exposure_percent}, na_rep="—")
-    st.dataframe(style, hide_index=True, row_height=28, placeholder="—",
-                 column_config={k: st.column_config.NumberColumn(help=v) for k, v in help_text.items()},
-                 alt=f"{name} regression on {factor_name(pc)} by period")
-    with st.expander("All factors"):
-        correlations = pd.DataFrame({label: rows["Correlation"] for label, (rows, _) in windows.items()})
-        correlations = correlations.loc[b["factors"]].rename(index=factor_name).rename_axis("Factor")
-        st.dataframe(correlations.style.format(signed_stat, na_rep="—"), row_height=28,
-                     placeholder="—", alt=f"{name} correlations with each original factor")
+    unit = diagnostics.change_unit(series) if b["changes"] else series.attrs["unit"]
+    shown = []
+    for pc in factors:
+        exposure_row(pc, name, unit, b["changes"], comparisons, first=not shown,
+                     key=f"pc_stability_{symbol}", recent=recent)
+        shown.append(pc)
+    return shown
 
 
 def hedge_details(panel, b, draft):
     if not b["factors"]:
         st.info("Individual factor comparisons require an identifiable factor.")
         return
-    with st.container(horizontal=True):
-        pc = st.selectbox("Factor to check", b["factors"], format_func=factor_name,
-                          key="pc_stability_factor", persist_state="session", width=250)
-        window = st.container()
+    control = st.container()
     view = st.segmented_control("View", ["Spread correlations", "Eigenvectors over time"],
                                 default="Spread correlations", required=True, key="pc_stability_view",
                                 label_visibility="collapsed")
     if view == "Eigenvectors over time":
+        pc = control.selectbox("Factor to check", b["factors"], format_func=factor_name,
+                               key="pc_stability_factor", persist_state="session", width=250)
         block_comparison(panel, b, draft, pc)
         return
-    with window:
+    with control:
         months = correlation_window(b["scores"].index)
     title = "Last month" if months == 1 else f"Last {months} months"
     legend = f'<span style="color:{diagnostics.ACCENT}">◆</span> {title} &nbsp; ' if months else ""
     st.caption(legend + "◯ Latest matched observation", unsafe_allow_html=True)
     if draft["external"]:
         st.markdown("**Internal basket P**")
-    stability_row(b, draft["position"], "P", pc, draft["risk"], draft["fits"], months, title)
+    factors = exposure_factors(b["factors"], draft["view"], "pc_stability_extra")
+    shown = stability_rows(b, draft["position"], position_name(panel, draft), "P",
+                           (draft["risk"], draft["fits"]), months, title, factors)
     if draft["external"]:
         st.markdown("**Final residual e**")
-        table, fits = matched_fits(b, draft["series"])
-        stability_row(b, draft["series"], "e", pc, table, fits, months, title)
+        stability_rows(b, draft["series"], "Residual", "e", matched_fits(b, draft["series"]), months, title, shown)
 
 
 def hedge_external(panel, draft):

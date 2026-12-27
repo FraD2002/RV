@@ -521,15 +521,16 @@ def profile(values, axis, label, bars=True):
     return figure
 
 
-def scatter(x, y, xlabel, ylabel, fit=None, limits=None, *, recent=None):
+def scatter(x, y, xlabel, ylabel, fit=None, limits=None, *, xlimits=None, recent=None):
     """Label instruments directly and show observation dates on hover."""
     figure = _axes(dict(type="value", scale=True, name=xlabel, nameLocation="middle", nameGap=30),
                    ylabel, scale=True)
     figure["grid"].update(left=72, right=24, top=18, bottom=48)
     figure["yAxis"]["nameGap"] = 48
-    if limits:
-        figure["yAxis"].update(min=limits[0], max=limits[1],
-                               axisLabel=dict(showMinLabel=False, showMaxLabel=False, hideOverlap=True))
+    for axis, bounds in (("xAxis", xlimits), ("yAxis", limits)):
+        if bounds:
+            figure[axis].update(min=bounds[0], max=bounds[1],
+                                axisLabel=dict(showMinLabel=False, showMaxLabel=False, hideOverlap=True))
     dated = isinstance(x.index, pd.DatetimeIndex)
     labels = x.index.strftime("%Y-%m-%d") if dated else x.index
     if xlabel == ylabel:
