@@ -51,20 +51,20 @@ PAGES = {
         "The same estimated weights apply throughout. Estimating the weights affects inference. "
         "A pass does not establish cointegration or future profitability."),
     "diagnostics": ("Mean Reversion", "Diagnostics",
-        "Compare the average change and the variability of changes at different starting levels of "
-        "the spread."),
-    "estimation": ("Mean Reversion", "Specification & Estimation",
-        "Compare the fitted model with the empirical drift and volatility. Review the parameter "
-        "estimates and the evidence behind the model choice."),
+        "Look for a roughly linear decline in average changes and broadly constant dispersion. "
+        "Sparse tails can be misleading. Stop here if the OU assumptions look unsuitable."),
+    "estimation": ("Mean Reversion", "OU Estimation",
+        "Fit the Ornstein–Uhlenbeck process to consecutive spread levels by exact Gaussian conditional "
+        "maximum likelihood. Compare its one-step predictions with the empirical changes."),
     "precision": ("Mean Reversion", "Precision",
         "Examine how much the parameter estimates could vary across samples under the fitted "
         "model. The position weights are held fixed."),
     "distributions": ("Mean Reversion", "Conditional Distributions",
-        "Starting at the last observed spread, compare expected changes and risk across holding "
-        "periods."),
+        "Compare convergence to the fitted mean with a one-week adverse move. Gross P&L uses the "
+        "direction chosen on Hedge Ratios and excludes carry and trading costs."),
     "passage": ("Mean Reversion", "First Passage Times",
-        "Estimate how long it may take to reach a chosen level and the probability of reaching it "
-        "before a given date."),
+        "Estimate how long individual paths take to reach the fitted mean or another level. "
+        "Half-life measures how long the expected gap takes to halve."),
     "bonds": ("Trade Implementation", "Bond Selection & Carry",
         "Select the bonds, translate the spread weights into face amounts and calculate carry over "
         "the holding period."),
@@ -74,7 +74,7 @@ PAGES = {
 }
 FIT_PAGES = {"precision", "distributions", "passage", "execution"}
 RESEARCH = {"diagnostics", "estimation"} | FIT_PAGES
-VIEWS = ("Observed and fitted changes", "Drift and diffusion")
+SIDES = {"Long spread": 1, "Short spread": -1}
 PERIODS = {"Daily": "trading days", "Weekly": "weeks", "Monthly": "months", "Quarterly": "quarters", "Annual": "years"}
 state = st.session_state
 parse = st.cache_data(show_spinner=False)(data.parse_csv)
@@ -444,10 +444,9 @@ def clear_execution():
 
 
 def change_direction():
-    drop_keys("bond_cash")
-    state.pop("carry", None)
-    state.pop("passage_direction", None)
-    clear_execution()
+    drop_keys("bond_cash", "execution_")
+    for key in ("carry", "stop_type", "size_rule", "size_cap"):
+        state.pop(key, None)
 
 
 def clear_passage():
@@ -456,25 +455,11 @@ def clear_passage():
     clear_execution()
 
 
-def clear_forecast():
-    state.pop("forecast", None)
-    state.pop("ou_draws", None)
-
-
-def clear_derived():
-    drop_keys("bond_cash")
-    for key in ("fit", "simulation", "simulations", "parameter", "refit_seed",
-                "forecast", "forward_count", "forward_seed", "ou_draws", "detail_horizon", "use_stationary",
-                "passage_result", "passage_target", "passage_stop", "passage_view", "passage_count",
-                "passage_seed", "passage_steps", "passage_grid", "passage_level", "passage_direction",
-                "passage_probability", "passage_from", "passage_to", "carry", "cost", "size_cap",
-                "drawdown_limit", "tolerance", "execution_result", "stop_type", "size_rule", "show_sharpe"):
-        state.pop(key, None)
-
-
 def clear_results():
-    clear_derived()
-    for key in ("selection", "active_model", "view"):
+    change_direction()
+    drop_keys("passage_")
+    for key in ("fit", "simulation", "simulations", "parameter", "refit_seed", "pc_overlay",
+                "cost", "drawdown_limit", "tolerance", "show_sharpe"):
         state.pop(key, None)
 
 
@@ -570,6 +555,8 @@ def context_line():
     elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
         label = f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}"
+        if page in ("distributions", "bonds", "execution"):
+            label += " · " + (state.get("side") or "No position")
         if "confirmed" in state and (page == "spread" or page in RESEARCH):
             label += " · " + period(state.confirmed["series"])
         st.caption(label)
@@ -601,10 +588,8 @@ def locked(key, reason):
             return "Confirm a spread on Hedge Stability."
         if key in RESEARCH and reason:
             return "Spread · " + reason
-        if key in FIT_PAGES:
-            result = state.get("selection", {})
-            if result.get("winner") is None and result.get("ou") is None:
-                return "Fit a model on Specification & Estimation."
+        if key in FIT_PAGES and "fit" not in state:
+            return "Fit OU on OU Estimation."
     return None
 
 
@@ -721,7 +706,7 @@ def screen():
     elif None in tests:
         missing = [name for name, result in zip(("ADF", "KPSS"), tests) if result is None]
         reason = f"Unavailable test results for {' and '.join(missing)}."
-    if reason and "selection" in state:
+    if reason and "fit" in state:
         clear_results()
     if page == "spread":
         show_spread(series, evidence, reason)
@@ -1409,7 +1394,10 @@ def hedge_direction(draft):
     sign = FACTOR_DIRECTIONS.get(state.get("pc_direction"))
     with st.container(horizontal=True, vertical_alignment="center"):
         st.markdown("**Direction**", width="content")
-        side = direction_input()
+        choice = st.selectbox("Direction", list(SIDES), index=None, placeholder="Select direction",
+                              label_visibility="collapsed", key="side", width=265, persist_state="session",
+                              on_change=change_direction)
+        side = SIDES.get(choice)
         if not sign or view not in risk or draft["external"] or draft["pending"]:
             return side
         # The signed one-SD exposures always refer to the broad PCA, even for a restricted hedge.
@@ -2004,216 +1992,42 @@ def show_individual(panel):
     compare_series(panel)
 
 
-MEAN_LABELS = {"linear": "Linear mean", "cubic": "Cubic with linear tails", "threshold": "Threshold",
-               "smooth": "Smooth transition"}
-VARIANCE_LABELS = {"constant": "Constant variance", "quadratic": "Quadratic variance",
-                   "garch": "GARCH(1,1)", "combined": "GARCH(1,1) with level effect"}
-
-
-def innovations(student):
-    return "Student-t" if student else "Gaussian"
-
-
-def model_name(fit):
-    return f"{MEAN_LABELS[fit['mean']]} · {VARIANCE_LABELS[fit['variance']]} · {innovations(fit['student'])}"
-
-
-def show_discrete(fit):
-    mean, p = fit["mean"], fit["params"]
-    st.subheader(model_name(fit))
-    r = "r_0"
-    if mean != "linear":
-        w = {"cubic": r"\min(u^2/9,1)", "threshold": r"\mathbf{1}_{u\geq 0}",
-             "smooth": r"(1-e^{-0.65u^2})"}[mean]
-        r = rf"\big[r_0+(r_1-r_0){w}\big]"
-    h = r"\omega"
-    if "alpha" in p:
-        h += r"+\alpha\varepsilon_{t-1}^2+\beta h_{t-1}"
-    if "q" in p:
-        h += r"+q d^2"
-    st.latex(rf"x_t=m+{r}d+\varepsilon_t,\quad \varepsilon_t=\sqrt{{h_t}}\,z_t,\quad h_t={h}")
-    note = "Discrete time · d is the previous level minus m. Innovations z have mean zero and variance one."
-    if mean != "linear":
-        note += f" u = d/s, where s is the starting-level standard deviation ({fit['scale']:.6g})."
-    st.caption(note)
-
-
 def show_parameters(series, fit, summary=None):
-    unit, change = series.attrs["unit"], diagnostics.change_unit(series)
     periods = data.FREQUENCIES[series.attrs["frequency"]]
-    if "params" not in fit:
-        labels = {
-            "mu": ("Long-run mean", "μ", unit),
-            "k": ("Speed of mean reversion", "κ", "per year"),
-            "sigma": ("Instantaneous volatility", "σ", f"{change} per √year"),
-            "half_life": ("Half-life", "H", observation_unit(series)),
-            "half_life_years": ("Half-life", "H", "years"),
-        }
-        estimates = models.annualize(fit, periods)
-    else:
-        mean = fit["mean"]
-        slopes = {"linear": ("Persistence", ""), "threshold": ("Persistence below m", "Persistence above m"),
-                  "cubic": ("Central persistence", "Tail persistence"),
-                  "smooth": ("Central persistence", "Limiting persistence")}[mean]
-        labels = {
-            "m": (diagnostics.reference_label(fit), "m", unit),
-            "r0": (slopes[0], "r₀", "per step"),
-            "r1": (slopes[1], "r₁", "per step"),
-            "omega": ("Variance intercept", "ω", f"({change})²"),
-            "alpha": ("Past shock", "α", "dimensionless"),
-            "beta": ("Past variance", "β", "dimensionless"),
-            "q": ("Level effect", "q", "dimensionless"),
-            "nu": ("Degrees of freedom", "ν", "dimensionless"),
-            "half_life": ("Half-life", "H", "observations"),
-        }
-        estimates = {key: fit["params"][key] for key in labels if key in fit["params"]}
-        if mean == "linear":
-            estimates["half_life"] = fit["half_life"]
-    values = pd.DataFrame([(*labels[key], estimate) for key, estimate in estimates.items()],
-                          index=list(estimates), columns=["Parameter", "Symbol", "Unit", "Estimate"])
+    labels = {
+        "mu": ("Long-run mean", "μ", series.attrs["unit"]),
+        "k": ("Speed of mean reversion", "κ", "per year"),
+        "sigma": ("Instantaneous volatility", "σ", f"{diagnostics.change_unit(series)} per √year"),
+        "half_life": ("Half-life", "H", observation_unit(series)),
+    }
+    values = pd.DataFrame.from_dict(labels, orient="index", columns=["Parameter", "Symbol", "Unit"])
+    values["Estimate"] = pd.Series(models.annualize(fit, periods))
     if summary is not None:
-        stats = summary if "params" in fit else models.annualize(summary, periods)
+        stats = models.annualize(summary, periods)
         values[["Bootstrap SE", "2.5% quantile", "97.5% quantile"]] = pd.DataFrame(stats).T
     numbers = {col: st.column_config.NumberColumn(format="%.6g") for col in values.columns[3:]}
-    st.dataframe(values, hide_index=True, column_config=numbers, alt="Parameter estimates and reporting units")
+    st.dataframe(values, hide_index=True, column_config=numbers, alt="OU parameter estimates and reporting units")
     return values
 
 
 def show_estimate(series):
-    if not series.attrs["frequency"]:
-        st.info("Choose Data frequency on Sources before fitting a model.")
-    if st.button("Fit model", key="estimate", type="primary", disabled=not series.attrs["frequency"]):
+    st.latex(r"dX_t=\kappa(\mu-X_t)\,dt+\sigma\,dW_t")
+    if st.button("Fit OU", key="estimate", type="primary"):
         clear_results()
         try:
-            with st.spinner("Fitting conditional models and testing linearity…"):
-                state.selection = models.select_model(series)
-        except ValueError as exc:
+            state.fit = models.fit_ou(series)
+        except (ValueError, ArithmeticError) as exc:
             st.warning(str(exc))
-            return None, None
-    if "selection" not in state:
-        st.caption("Estimation starts with the exact Ornstein–Uhlenbeck (OU) benchmark.")
-        return None, None
-
-    result = state.selection
-    fit = result["winner"]
-    if result["warning"]:
-        st.warning(result["warning"])
-    if fit is None:
-        return None, None
-    if not models.is_ou(fit):
-        show_discrete(fit)
-        show_parameters(series, fit)
-        return fit, None
-
-    st.subheader("Ornstein–Uhlenbeck")
-    st.latex(r"dS_t=\kappa(\mu-S_t)\,dt+\sigma\,dW_t")
-    st.caption("Exact conditional maximum likelihood")
-    values = show_parameters(series, result["ou"])
-    note = "Half-life is the time for the expected level to move halfway toward the long-run mean."
-    if observation_unit(series) == "trading days":
-        note += f" The book uses calendar days. Here a year is {data.FREQUENCIES['Daily']} trading days."
-    st.caption(note)
-    view = st.segmented_control("Chart view", VIEWS, default=VIEWS[0], required=True, key="view",
-                                label_visibility="collapsed", persist_state="session")
-    return result["ou"], values.Estimate if view == VIEWS[1] else None
-
-
-def show_selection(series, result):
-    with st.expander("Model selection details"):
-        test = result["test"]
-        if test["pvalue"] is None:
-            st.text("Linearity test unavailable. " + test["reason"])
-        else:
-            decision = "Rejected" if test["reject"] else "Not rejected"
-            st.text(f"Linear one-step conditional mean · {decision} at 5% · p = {test['pvalue']:.6g}")
-        statistic = "—" if test["statistic"] is None else f"{test['statistic']:.6g}"
-        st.caption(f"Spline score {statistic} · {test['valid']} valid draws of 999 · Seed {test['seed']}. "
-                   "The recursive wild bootstrap preserves residual magnitudes and approximates variance feedback. "
-                   "High persistence, serial correlation, level effects and short samples can distort this test.")
-        st.caption("Conditional likelihood uses every adjacent pair. The initial variance and squared shock are "
-                   "fixed at the OU one-step innovation variance. Student-t innovations have unit variance. "
-                   "A Gaussian limit uses the simpler Gaussian fit as degrees of freedom approach infinity.")
-        table = pd.DataFrame([
-            (r["stage"], MEAN_LABELS[r["mean"]], VARIANCE_LABELS[r["variance"]], innovations(r["student"]),
-             r["k"], r["ll"], r["bic"], r["delta"], r["status"]) for r in result["rows"]
-        ], columns=["Stage", "Mean", "Variance", "Innovations", "k", "Log likelihood", "BIC", "Δ BIC", "Fit status"])
-        numbers = {col: st.column_config.NumberColumn(format="%.4f") for col in table.columns[5:8]}
-        st.dataframe(table, hide_index=True, placeholder="—", column_config=numbers,
-                     alt="Conditional likelihood, parameter count and BIC for each attempted fit")
-        st.caption("Δ BIC is the gap from the lowest BIC among the fits examined on this sample. "
-                   "The staged search can miss the overall minimum. Predictive performance has not been tested.")
-        if result["winner"] is not None:
-            fit = result["winner"]
-            st.echarts_chart(diagnostics.distance_chart(series, fit), height=310, theme=None,
-                             alt="Next change versus distance to the reference, with fitted expected change")
-            if fit["mean"] == "linear":
-                st.caption(f"The slope is 1 − r = {1 - fit['params']['r0']:.6g} per observation.")
-            elif fit["mean"] == "threshold":
-                st.caption("The zero-drift level need not equal the stationary mean.")
-
-
-def require_fit():
-    result = state.selection
-    winner = result["winner"]
-    if result["warning"]:
-        st.warning("Specification & Estimation · " + result["warning"])
-    benchmark = winner is None
-    discrete = winner is not None and not models.is_ou(winner)
-    if discrete:
-        model = st.selectbox("Active model", ["Selected model", "OU benchmark"],
-                             index=None if result["provisional"] else 0,
-                             placeholder="Choose a model for exploration", key="active_model",
-                             width=320, persist_state="session", on_change=clear_derived)
-        if model is None:
-            st.info("Explicitly choose a model to continue with exploratory calculations.")
-            st.stop()
-        benchmark = model == "OU benchmark"
-    elif "fit" not in state and (benchmark or result["provisional"]):
-        if result["ou"] is None:
-            st.stop()
-        if not st.button("Use OU benchmark" if benchmark else "Use provisional OU for exploration",
-                         key="use_ou" if benchmark else "explore"):
-            st.stop()
-    state.fit = winner if discrete and not benchmark else result["ou"]
-    if benchmark:
-        st.subheader("OU benchmark")
-    else:
-        st.caption(model_name(state.fit) if "params" in state.fit else "Ornstein–Uhlenbeck · Continuous time")
-
-
-def position(series):
-    fit, x = state.fit, series.iloc[-1]
-    reference, label = models.reference(fit), diagnostics.reference_label(fit)
-    mean = state.get("forecast", {}).get("stationary", {}).get("mean")
-    if fit.get("mean") == "threshold" and mean is not None and math.isfinite(mean):
-        if page != "precision":
-            st.checkbox(f"Use simulated stationary mean ({mean:.6g}) as reference", key="use_stationary",
-                        persist_state="session", on_change=clear_passage)
-        if state.get("use_stationary"):
-            reference, label = mean, "Stationary mean"
-    elif state.pop("use_stationary", False):
-        clear_passage()
-
-    clock = observation_unit(series)
-    timing = f"Half-life {fit['half_life']:.5g} {clock}" if "half_life" in fit else f"Time in {clock}"
-    unit = series.attrs["unit"]
-    st.text(f"{series.index[-1]:%Y-%m-%d} · Current level {x:.7g} {unit} · {label} {reference:.7g} {unit} · {timing}")
-    return reference, label, direction_input()
-
-
-def direction_input():
-    sides = {"Long spread": 1, "Short spread": -1}
-    if page != "precision":
-        placeholder = "Select direction" if page == "hedge" else "No position"
-        st.selectbox("Direction", list(sides), index=None, placeholder=placeholder,
-                     label_visibility="collapsed" if page == "hedge" else "visible",
-                     key="side", width=265, persist_state="session", on_change=change_direction)
-    return sides.get(state.get("side"))
+    if "fit" in state:
+        show_parameters(series, state.fit)
+        st.caption("Half-life is the time for the expected gap to the fitted mean to halve.")
+    show_diagnostics(series, state.get("fit"))
 
 
 def barrier_input(series, label, key):
     return st.number_input(f"{label} · {series.attrs['unit']}", value=None, format="%.12g",
-                           key=key, persist_state="session", on_change=clear_passage)
+                           key=key, persist_state="session",
+                           on_change=clear_passage if page == "passage" else clear_execution)
 
 
 def path_inputs(prefix, reset):
@@ -2235,37 +2049,25 @@ def trade_inputs(series):
                                 disabled=not state.get("side"), on_change=clear_execution, persist_state="session")
         cost = st.number_input(f"One-way cost per unit ({unit})", min_value=0., value=None, key="cost",
                                format="%.6g", on_change=clear_execution, persist_state="session")
-    st.caption("Signed carry includes rolldown and pull-to-par net of financing. Blank inputs are excluded. "
-               "Portfolio Sharpe also requires exposures and covariances.")
+    st.caption("Signed carry includes rolldown and pull-to-par net of financing. Blank inputs are excluded.")
     return carry, cost
 
 
-def show_diagnostics(series):
-    empirical = page == "diagnostics"
-    if empirical:
+def show_diagnostics(series, fit=None):
+    if page == "diagnostics":
         st.number_input("Number of buckets", 1, 1000, 10, key="buckets", width=200, persist_state="session")
-    fit, annual = (None, None) if empirical else show_estimate(series)
-    try:
-        table = bucket_estimates(series, state.get("buckets", 10))
-    except ValueError as exc:
-        st.warning(str(exc))
-        return
-    plots = st.container()
-    steps = False
-    if empirical:
+    table = bucket_estimates(series, state.get("buckets", 10))
+    for figure, caption in diagnostics.estimates(series, table, fit):
+        st.echarts_chart(figure, height=335, theme=None, alt=figure["yAxis"]["name"] + " by starting level")
+        st.caption(caption)
+    if page == "diagnostics":
         with st.expander("Bucket estimates"):
-            steps = st.checkbox("Show estimates as steps", key="steps", persist_state="session")
             st.caption(f"Levels in {series.attrs['unit']} · Changes in {diagnostics.change_unit(series)} · "
                        "Shared boundaries belong to the lower interval.")
             values = table.reset_index()[["lower", "upper", "level", "count", "drift", "diffusion"]]
             values.columns = ["Lower bound", "Upper bound", "Midpoint", "Observations", "Mean change", "Std. dev."]
             st.dataframe(values, hide_index=True, placeholder="—",
                          alt="Subsequent changes by starting interval, including empty buckets")
-    for figure, caption in diagnostics.estimates(series, table, fit=fit, steps=steps, annual=annual):
-        plots.echarts_chart(figure, height=335, theme=None, alt=figure["yAxis"]["name"] + " by starting level")
-        plots.caption(caption)
-    if not empirical and "selection" in state:
-        show_selection(series, state.selection)
 
 
 def bond_grid(key, identity, initial, **options):
@@ -2281,6 +2083,10 @@ def bond_grid(key, identity, initial, **options):
     return edited
 
 
+def duration(value, unit):
+    return f"{value:.5g} {unit.removesuffix('s') if value == 1 else unit}"
+
+
 def carry_horizon(series, paths, maturity):
     start, frequency = series.index[-1], series.attrs["frequency"]
     if not frequency:
@@ -2289,23 +2095,23 @@ def carry_horizon(series, paths, maturity):
     unit = observation_unit(series)
     choices = {}
     if paths:
-        grid = "bridge" not in paths or state.get("passage_grid", False)
+        grid = state.get("passage_grid", False)
         stats, mean, slow = pca.carry_horizons(paths, grid)
         method = "Observation dates" if grid else "Approximate continuous monitoring"
-        st.caption(f"{method} · Reference {paths['reference']:.7g} bp · H = {state.passage_steps} {unit} · "
+        st.caption(f"{method} · Reference {paths['reference']:.7g} bp · Horizon {duration(state.passage_steps, unit)} · "
                    f"{len(stats['times']):,} paths · Seed {state.passage_seed}")
         if mean is None:
-            st.caption(f"Restricted mean {stats['mean']:.5g} {unit} · {1-stats['fraction']:.2%} censored at H.")
+            st.caption(f"Restricted mean {duration(stats['mean'], unit)} · {1-stats['fraction']:.2%} censored.")
         else:
             choices["Mean hitting time"] = mean
         if np.isfinite(slow):
             choices["90th percentile"] = slow
         else:
-            st.caption("90th percentile · Beyond H")
+            st.caption("90th percentile · Beyond the horizon")
     else:
         st.caption("For simulated horizons, confirm this spread and run First Passage Times.")
     settings: dict = dict(on_change=drop_keys, args=("bond_cash",), persist_state="session")
-    names = {f"{label} · {n:.5g} {unit}": n for label, n in choices.items()}
+    names = {f"{label} · {duration(n, unit)}": n for label, n in choices.items()}
     choice = st.selectbox("Carry horizon", [*names, "Manual"], key="bond_horizon", **settings) if names else "Manual"
     value = names.get(choice)
     if value is None:
@@ -2314,13 +2120,13 @@ def carry_horizon(series, paths, maturity):
             return
     steps = math.ceil(value)
     if steps != value:
-        st.caption(f"Rounded up to {steps} {unit} for carry quotes.")
+        st.caption(f"Rounded up to {duration(steps, unit)} for carry quotes.")
     date = None
     if frequency == "Daily" and steps:
-        date = st.date_input(f"Confirm date after {steps} {unit}", value=None, min_value=start.date(),
+        date = st.date_input(f"Confirm date after {duration(steps, unit)}", value=None, min_value=start.date(),
                              max_value=maturity.date(), key="bond_cash_date", persist_state="session")
     end = pca.carry_date(start, steps, frequency, date)
-    st.text(f"{start:%Y-%m-%d} to {end:%Y-%m-%d} · {steps} {unit} · {(end-start).days} calendar days")
+    st.text(f"{start:%Y-%m-%d} to {end:%Y-%m-%d} · {duration(steps, unit)} · {duration((end-start).days, 'calendar days')}")
     return end, steps
 
 
@@ -2349,16 +2155,10 @@ def show_bond_carry(series, positions, side, scale, confirmed):
     st.text(f"Total horizon carry {income.sum():+,.2f} {currency}")
     if not confirmed or "fit" not in state:
         return
-    fit = state.fit
-    if not steps:
-        change = 0.
-    elif "params" in fit and fit["mean"] != "linear" and steps > 1:
-        if "forecast" not in state or steps > len(state.forecast["path"][0]):
-            st.caption("Simulate forecasts through this horizon on Conditional Distributions for nonlinear convergence.")
-            return
-        change = state.forecast["path"][0][steps-1] - series.iloc[-1]
-    else:
-        change = models.forecast_moments(series, fit, steps)[0][-1] - series.iloc[-1]
+    change = 0.
+    if steps:
+        values, _ = models.conditional_distributions(state.fit, series.iloc[-1], steps)
+        change = values["change"][0]
     cost = state.get("cost")
     costs = f"Round-trip cost {2*cost*scale:,.2f}" if cost is not None else "Enter a one-way cost on Conditional Distributions"
     st.caption(f"Ideal spread at this horizon · {currency} · Expected gross convergence "
@@ -2367,7 +2167,7 @@ def show_bond_carry(series, positions, side, scale, confirmed):
 
 
 def bond_section(series, weights, vectors, currency, *, confirmed=False):
-    side = direction_input()
+    side = SIDES.get(state.get("side"))
     if not currency:
         st.info("Supply one valuation currency on Sources.")
         return
@@ -2401,7 +2201,7 @@ def bond_section(series, weights, vectors, currency, *, confirmed=False):
             amount = st.number_input(f"{basis} ({currency})", value=None, format="%.8g",
                                      key=f"bond_scale_{basis}", persist_state="session", **reset)
         if side is None or amount is None:
-            st.caption("Choose a spread direction and positive size for signed amounts.")
+            st.caption("Choose a direction on Hedge Ratios and enter a positive size for signed amounts.")
             return
         anchor = bases[basis]
         terms = issues.join(terms[["Face", "BPV", "Lot"]])
@@ -2427,25 +2227,16 @@ def bond_section(series, weights, vectors, currency, *, confirmed=False):
 
 
 def show_precision(series):
-    discrete = "params" in state.fit
-    position(series)
-    st.caption("Precision is conditional on the fitted family and successful refits of histories of this length.")
-    details = st.expander("Simulation settings and refit status")
-    with details, st.container(horizontal=True):
+    st.caption("Refits use the fitted OU process, fixed portfolio weights, the original first level and sample length.")
+    with st.expander("Simulation settings"), st.container(horizontal=True):
         settings: dict = dict(on_change=state.pop, args=("simulation", None), persist_state="session")
-        count = st.number_input("Number of simulations", 1, value=500 if discrete else 10_000,
-                                key="simulations", **settings)
+        count = st.number_input("Number of simulations", 1, value=10_000, key="simulations", **settings)
         seed = st.number_input("Seed", 0, value=42, key="refit_seed", **settings)
-    if discrete:
-        st.caption("Each history requires a numerical refit. Long samples can take several minutes.")
     if st.button("Run Monte Carlo", key="run", type="primary"):
         state.pop("simulation", None)
         progress = st.progress(0., text="Simulating and refitting histories…")
         try:
-            state.simulation = models.precision(series, state.fit, count, seed, initial=state.selection["ou"]["v"],
-                                                progress=progress.progress)
-        except (ValueError, ArithmeticError) as exc:
-            st.warning(str(exc))
+            state.simulation = models.precision(series, state.fit, count, seed, progress=progress.progress)
         finally:
             progress.empty()
     if "simulation" not in state:
@@ -2453,41 +2244,30 @@ def show_precision(series):
     result = state.simulation
     valid = len(result["refits"])
     st.text(f"{valid:,} valid refits · {result['attempted']:,} attempted · Seed {result['seed']}")
-    details.caption(" · ".join(f"{key} {n:,}" for key, n in result["status"].items()))
-    if valid < count or result["status"]["Gaussian limit"]:
-        st.warning("Summaries use only valid parameter estimates and may be biased. "
-                   "A Gaussian limit has no finite estimate of ν.")
-    if result["status"]["Boundary"]:
-        st.warning("Some refits reached a parameter bound. Finite boundary estimates are included.")
+    if valid < result["attempted"]:
+        st.warning("Invalid refits were excluded. Summaries of the remaining estimates may be biased.")
     if result["summary"] is None:
         st.info("At least two valid refits are needed to summarize precision.")
         return
-    st.caption("Quantiles describe refitted estimates. Their sample standard deviation is the bootstrap SE.")
-    if min(result["counts"]) < 500:
-        st.caption("Tail quantiles can be unstable with few refits.")
+    st.caption("Bootstrap SE is the sample standard deviation of the refits. Quantiles are empirical.")
     keys = result["parameters"]
     values = show_parameters(series, state.fit, dict(zip(keys, result["summary"])))
-    samples = dict(zip(keys, result["refits"].T))
-    if not discrete:
-        samples = models.annualize(samples, data.FREQUENCIES[series.attrs["frequency"]])
+    samples = models.annualize(dict(zip(keys, result["refits"].T)), data.FREQUENCIES[series.attrs["frequency"]])
     labels = values.Parameter + " (" + values.Unit + ")"
     key = st.selectbox("Parameter", list(labels.index), format_func=labels.get,
                        key="parameter", persist_state="session", width=420)
-    sample = samples[key][np.isfinite(samples[key])]
-    st.caption(f"{len(sample):,} valid estimates for {labels[key]}.")
-    if len(sample) >= 2:
-        figure = diagnostics.histogram(sample, values.Estimate[key], labels[key])
-        st.echarts_chart(figure, height=325, theme=None, alt=f"Refitted {labels[key]} with the observed estimate marked")
+    figure = diagnostics.histogram(samples[key], values.Estimate[key], labels[key])
+    st.echarts_chart(figure, height=325, theme=None, alt=f"Refitted {labels[key]} with the observed estimate marked")
 
 
-def horizons(frequency, discrete=False, horizon=None):
+def horizons(frequency, grid=False, horizon=None):
     """Report each time once, including the simulation endpoint when supplied."""
     year = data.FREQUENCIES[frequency]
     week = 5 if frequency == "Daily" else year / 52
     month = year / 12
     dates = {"1W": week, "2W": 2 * week, "1M": month, "2M": 2 * month,
              "3M": 3 * month, "6M": 6 * month, "9M": 9 * month, "1Y": year}
-    if discrete:
+    if grid:
         rounded = {round(j): name for name, j in dates.items() if j >= 1}
         dates = {name: n for n, name in rounded.items()}
     if horizon is not None:
@@ -2497,192 +2277,129 @@ def horizons(frequency, discrete=False, horizon=None):
     return dates
 
 
-def forecast_path(series, fit):
-    frequency = series.attrs["frequency"]
-    n = data.FREQUENCIES[frequency]
-    if "params" in fit:
-        mean, sd = state.forecast["path"]
-    else:
-        mean, variance = models.forecast_moments(series, fit, n)
-        sd = np.sqrt(variance)
-    level = np.r_[series.iloc[-1], mean]
-    width = np.r_[0., 2 * sd]
-    frame = pd.DataFrame({"Mean": level, "−2 SD": level-width, "+2 SD": level + width})
+def forecast_path(series, frame, chart):
     panel = state.panel
-    st.subheader("Conditional path")
     if not panel["later"].empty:
         try:
-            observed = pca.observed_path(panel, state.basis, state.confirmed, n)
+            observed = pca.observed_path(panel, state.basis, state.confirmed, int(frame.index[-1]))
         except ValueError as exc:
             st.caption(f"Observed path unavailable · {exc}")
-            observed = pd.Series(dtype=float)
-        if not observed.empty and st.checkbox("Overlay later observations", key="pc_overlay", persist_state="session"):
-            frame["Observed"] = observed
-            frame.loc[0, "Observed"] = level[0]
-            st.caption("Entry weights and model frozen. Gaps mark periods without matched quotes. "
-                       "Daily steps use weekdays unless weekend observations are present.")
-    figure = diagnostics.conditional_path(series, frame, observation_unit(series))
-    st.echarts_chart(figure, height=355, theme=None, key="conditional_path",
-                     alt="Observed history, entry, conditional mean and two standard deviation bands")
-    st.caption(f"{period(series)} · {frequency} · Entry is step zero. Bands show conditional dispersion.")
+        else:
+            if not observed.empty and st.checkbox("Overlay later observations", key="pc_overlay", persist_state="session",
+                                                  help="Entry weights, centring and fit stay fixed. Gaps mark missing quotes."):
+                frame = frame.assign(Observed=observed)
+                frame.loc[0, "Observed"] = series.iloc[-1]
+    figure = diagnostics.conditional_path(series, frame, observation_unit(series), state.fit["mu"])
+    chart.echarts_chart(figure, height=355, theme=None, key="conditional_path",
+                        alt="Spread history, entry, long-run mean, conditional expectation and moving two-SD bands")
 
 
 def show_distributions(series):
     frequency, unit = series.attrs["frequency"], series.attrs["unit"]
+    change = diagnostics.change_unit(series)
     fit, x = state.fit, series.iloc[-1]
-    discrete = "params" in fit
-    dates = horizons(frequency, discrete)
+    side = SIDES.get(state.get("side"))
+    year = data.FREQUENCIES[frequency]
+    dates = horizons(frequency)
     steps = list(dates.values())
-    overview = st.container()
-    if frequency == "Daily":
-        st.caption("5 trading observations per week, 21 per month and 252 per year.")
-    elif discrete:
-        st.caption("Whole observations · " + " · ".join(f"{name} = {n}" for name, n in dates.items()))
-    elif min(steps) < 1:
-        st.caption("Horizons shorter than one observation interval rely on the assumed OU dynamics between observations.")
-    run = discrete and st.button("Simulate forecasts", key="run_forecast", type="primary")
-    output = st.container()
-    details = st.expander("Simulation, density details and trade assumptions")
-    with details, st.container(horizontal=True):
-        count, seed = path_inputs("forward", clear_forecast)
-    if run:
-        clear_forecast()
-        try:
-            with st.spinner("Simulating all horizons and checking the stationary law…"):
-                state.forecast = models.forecast(series, fit, steps, count, seed)
-        except (ValueError, ArithmeticError) as exc:
-            st.warning(str(exc))
-    with overview:
-        reference, _, side = position(series)
-    with details:
-        carry, cost = trade_inputs(series)
-    if discrete:
-        if "forecast" not in state:
-            return
-        forecast = state.forecast
-        values = forecast["values"]
-        curves = {name: curve for name, curve in zip(dates, forecast["curves"]) if curve is not None}
-        stationary = forecast["stationary"]
-        if len(curves) < len(dates):
-            output.warning("Some density curves are unavailable due to sparse draws or insufficient dispersion.")
-        if stationary.get("curve") is not None:
-            curves["Stationary"] = stationary["curve"]
-        else:
-            output.caption("Stationary density unavailable. " + (stationary["reason"] or "Insufficient dispersion."))
-        method = "Exact linear moments" if fit["mean"] == "linear" else "Simulated multi-step moments"
-        if max(steps) > 1:
-            output.caption(f"{method} · {count:,} paths for multi-step distributions.")
-        if 1 in steps:
-            output.caption("The one-step distribution is exact.")
-        samples = forecast["samples"]
-        with details:
-            length = stationary["window"]
-            st.caption("64 chains from two groups must agree across groups and two late windows after burn-in. "
-                       "Mean, SD and 10th, 50th and 90th percentiles must agree within 0.2 pooled SD. "
-                       "Linear means and SDs also face an exact check. The window limit is 32,768 steps."
-                       + (f" Requested {length:,} steps." if length else ""))
-            uncertainty = {"Horizon": list(dates), "MC SE of simulated mean": forecast["se"]}
-            for name, event in (("Increase", samples > x), ("Decrease", samples < x)):
-                low, high = models.binomial_interval(event.sum(axis=0), count)
-                uncertainty[name + " · 95%"] = [f"{a:.2%} – {b:.2%}" for a, b in zip(low, high)]
-            st.dataframe(pd.DataFrame(uncertainty), hide_index=True,
-                         alt="Monte Carlo uncertainty for simulated means and event rates")
-            st.caption("Wilson intervals describe simulated event rates. Simulation error is separate from "
-                       "predictive spread volatility and parameter uncertainty.")
-    else:
-        try:
-            values, variance = models.conditional_distributions(fit, x, steps)
-        except ValueError as exc:
-            st.warning(str(exc))
-            return
-        curves = {name: models.normal_grid(m, sd) for name, m, sd in zip(dates, values["mean"], values["sd"])}
-        curves["Unconditional"] = models.normal_grid(reference, math.sqrt(variance))
-        output.caption("Exact Gaussian transitions and stationary law.")
-        if details.button("Draw terminal samples", key="draw_ou"):
-            try:
-                state.ou_draws = models.terminal_draws(values, count, seed)
-            except ValueError as exc:
-                output.warning(str(exc))
-        samples = state.get("ou_draws")
+    # Include fractional horizons in the plotted curve and read the table from the same exact transitions.
+    grid = np.union1d(np.arange(1, year + 1), steps)
+    forecast, variance = models.conditional_distributions(fit, x, grid)
+    mean, width = forecast["mean"], 2 * forecast["sd"]
+    frame = pd.DataFrame({"Mean": mean, "−2 SD": mean - width, "+2 SD": mean + width}, index=grid)
+    frame.loc[0] = x
+    frame = frame.sort_index()
+    indices = np.searchsorted(grid, steps)
+    values = {name: v[indices] for name, v in forecast.items()}
+    pnl = models.trade_outcomes(fit, x, values, side)
 
-    ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], side, carry, cost) if side else {}
-    with output:
-        forecast_path(series, fit)
-        st.subheader("Unconditional and conditional densities")
-        if curves:
-            try:
-                figure = diagnostics.densities(curves, x, unit)
-                st.echarts_chart(figure, height=405, theme=None, key="densities",
-                                 alt="Conditional densities by horizon, current level and available stationary law")
-            except ValueError as exc:
-                st.warning(str(exc))
-        st.caption("Curves show a finite range. Terminal probabilities use the exact law or all simulated draws, "
-                   "including the tails.")
-        st.subheader("Conditional expectations")
-        table = pd.DataFrame(values | ratios)
-        labels = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)",
-                  "Sharpe ratio", "Annualized Sharpe ratio", "Adjusted Sharpe", "Adjusted annualized"]
-        table.columns = labels[:len(table.columns)]
+    row = st.columns(3 if side else 2)
+    row[0].metric(f"Latest observation ({unit})", f"{x:+.5g}")
+    row[1].metric(f"Fitted mean ({unit})", f"{fit['mu']:+.5g}")
+    if side:
+        row[2].metric(f"Gross P&L at the mean ({change})", f"{pnl['at_mean']:+.5g}")
+    chart = st.container()
+
+    if side:
+        week = {"Expected P&L": pnl["expected"][0], "Adverse band": pnl["band"][0], "P&L at band": pnl["at_band"][0]}
+    else:
+        week = frame.loc[dates["1W"]].rename({"Mean": "Expected level"}).to_dict()
+    number = st.column_config.NumberColumn
+    columns = {name: number(f"{name} ({change if 'P&L' in name else unit})", format="%+.5g") for name in week}
+    st.dataframe(pd.DataFrame([{"Horizon": "1 week", **week}]), hide_index=True, column_config=columns,
+                 row_height=28, alt="One-week conditional outlook for the confirmed spread")
+    if dates["1W"] < 1:
+        st.caption("One week falls between observations. The chart and table use OU model interpolation.")
+    elif frequency == "Daily":
+        st.caption("One week represents five daily observations.")
+    if side:
+        st.caption("Gross P&L is per spread unit before carry and costs. Currency P&L requires sizing. "
+                   "The band is a possible moving stop. Losses can exceed the amount shown.")
+    forecast_path(series, frame, chart)
+
+    with st.expander("Conditional and unconditional densities"):
+        curves = {name: models.normal_grid(m, sd) for name, m, sd in zip(dates, values["mean"], values["sd"])}
+        curves["Unconditional"] = models.normal_grid(fit["mu"], math.sqrt(variance))
+        st.echarts_chart(diagnostics.densities(curves, x, unit), height=405, theme=None, key="densities",
+                         alt="Gaussian densities by horizon, with the current spread and stationary density")
+
+    with st.expander("Conditional expectations and terminal probabilities"):
+        table = pd.DataFrame(values)
+        table.columns = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)"]
         table.insert(0, "Horizon", list(dates))
-        change = diagnostics.change_unit(series)
-        number = st.column_config.NumberColumn
         columns = {"Expected level": number(f"Expected level ({unit})", format="%.6g"),
                    "Expected change": number(f"Expected change ({change})", format="%+.6g"),
-                   "Std. dev.": number(f"Std. dev. ({change})", format="%.6g")}
-        for key in table.columns[4:]:
-            columns[key] = number(format="percent" if key.startswith("P(") else "%.3f")
+                   "Std. dev.": number(f"Std. dev. ({change})", format="%.6g"),
+                   "P(increase)": number(format="percent"), "P(decrease)": number(format="percent")}
+        st.dataframe(table, hide_index=True, column_config=columns,
+                     alt="Exact conditional moments and terminal probabilities by horizon")
+        st.caption("Probabilities compare the spread at the horizon with entry. First passage also counts earlier hits.")
+    if not side:
+        return
+    with st.expander("Ex ante Sharpe ratio"):
+        carry, cost = trade_inputs(series)
+        ratios = models.trade_ratios(values, steps, year, side, carry, cost)
+        table = pd.DataFrame(ratios)
+        labels = ["Sharpe ratio", "Annualized Sharpe ratio", "Adjusted Sharpe", "Adjusted annualized"]
+        table.columns = labels[:len(table.columns)]
+        columns = {name: number(format="%.4g") for name in table}
+        table.insert(0, "Horizon", list(dates))
         st.dataframe(table, hide_index=True, column_config=columns, placeholder="—",
-                     alt="Conditional moments and terminal probabilities by horizon")
-        if side:
-            st.caption("Signed Sharpe excludes carry and costs unless adjusted. Annualization assumes repeatable "
-                       "opportunities and square-root time scaling. A dash indicates undefined risk.")
-    with details:
-        if side is not None and st.checkbox("Show Sharpe curves", key="show_sharpe"):
+                     alt="Gross and adjusted ex ante Sharpe ratios by holding period")
+        st.caption("The gross ratio divides expected gross P&L by conditional dispersion. Adjusted figures "
+                   "include prorated carry and two one-way costs. Annualization assumes repeatable opportunities.")
+        if st.checkbox("Show Sharpe curves", key="show_sharpe", persist_state="session"):
             st.echarts_chart(diagnostics.sharpe_chart(steps, ratios, observation_unit(series)),
                              height=280, theme=None, alt="Holding-period and annualized Sharpe by observation count")
-        if samples is not None:
-            with st.container(horizontal=True):
-                name = st.selectbox("Density detail", list(dates), key="detail_horizon", persist_state="session")
-                width = st.selectbox("Bandwidth multiplier", [0.5, 1., 2.], index=1)
-            i = list(dates).index(name)
-            draws = samples[:, i]
-            simulated = discrete and steps[i] > 1
-            kde = curves.get(name) if simulated and width == 1 else models.kernel_density(draws, width)
-            if kde is None:
-                st.info("A smoothed density needs at least 20 draws and positive dispersion.")
-            else:
-                curve = None if simulated else curves[name]
-                chart = diagnostics.terminal_chart(draws, curve, kde, unit)
-                st.echarts_chart(chart, height=295, theme=None, alt="Normalized terminal histogram and densities")
-                st.caption("The KDE smooths terminal draws for display. Bandwidth leaves the forecast unchanged.")
 
 
-def passage_summary(results, names, horizon, clock, unit, method):
-    cap = f"{horizon} {clock.removesuffix('s') if horizon == 1 else clock}"
-    st.subheader(f"Summary statistics · {clock}", help=(
-        "The central 70% prediction interval uses the 15th and 85th percentiles. "
-        "Half-life describes an expected level. First passage times describe individual paths."
-    ))
-    st.caption(method)
+def passage_summary(results, names, horizon, clock, unit):
+    cap = duration(horizon, clock)
+    st.subheader(f"Summary statistics · {clock}")
     rows = []
-    for barrier, r in results.items():
-        low, median, high = (f"{t:.5g}" if math.isfinite(t) else f"> {cap}" for t in r["quantiles"])
-        interval = f"Both > {cap}" if not math.isfinite(r["quantiles"][0]) else f"{low} to {high}"
-        hit = r["fraction"]
-        rows.append((names[barrier], barrier, r["mean"] if hit == 1 else None, r["mean"] if hit < 1 else None,
-                     median, r["mode"], r["sd"], interval, hit))
-    table = pd.DataFrame(rows, columns=["Level", "Value", "Mean hitting time", "Restricted mean through H",
-                                        "Median", "Mode", "Std. dev.", "Central 70% interval", "Hit by H"])
+    for barrier, result in results.items():
+        median, slow = (f"{t:.5g}" if math.isfinite(t) else f"> {cap}" for t in result["quantiles"])
+        hit, mean = result["fraction"], result["mean"]
+        rows.append((names[barrier], barrier, mean if hit == 1 else None, median, slow, hit,
+                     mean if hit < 1 else None, 1 - hit))
+    table = pd.DataFrame(rows, columns=["Level", "Value", "Mean hitting time", "Median", "90th percentile",
+                                        "Hit by horizon", "Restricted mean", "Censored"])
     number = st.column_config.NumberColumn
-    columns = {name: number(format="%.5g") for name in ("Mean hitting time", "Restricted mean through H",
-                                                        "Mode", "Std. dev.")}
-    columns["Value"] = number(f"Value ({unit})", format="%.7g")
-    columns["Hit by H"] = number(f"Hit by {cap}", format="percent")
+    columns = {"Value": number(f"Value ({unit})", format="%.6g"), "Mean hitting time": number(format="%.5g"),
+               "Restricted mean": number(format="%.5g"), "Hit by horizon": number(f"Hit by {cap}", format="percent"),
+               "Censored": number(format="percent")}
+    censored = table.Censored.any()
+    if not censored:
+        table = table.drop(columns=["Restricted mean", "Censored"])
     st.dataframe(table, hide_index=True, column_config=columns, placeholder="—",
-                 alt="First hit times and the fraction reaching each level by the simulation horizon")
-    if any(r["fraction"] < 1 for r in results.values()):
-        st.caption(f"Restricted means cap waiting times at {cap}. Where some paths remain unobserved, "
-                   "the unrestricted mean, mode and standard deviation are unavailable.")
+                 alt="First hitting times and fractions reaching each level by the horizon")
+    if censored:
+        st.caption(f"The restricted mean caps each waiting time at {cap}. "
+                   "The unrestricted mean is unavailable for levels with censored paths.")
+    if clock == "weeks":
+        days = [f"{names[b]} · {'Restricted mean' if r['fraction'] < 1 else 'Mean hitting time'} "
+                f"{duration(7*r['mean'], 'calendar days')}" for b, r in results.items()]
+        st.caption(" · ".join(days))
 
 
 def interval(rate, count):
@@ -2690,12 +2407,17 @@ def interval(rate, count):
     return f"{low:.2%} to {high:.2%}"
 
 
-def passage_details(series, paths, results, names, horizon, count, order, direction, method):
+def passage_details(series, paths, results, names, horizon, count, dates):
+    probabilities = pd.DataFrame({names[b]: r["probabilities"] for b, r in results.items()})
+    columns = {name: st.column_config.NumberColumn(format="percent") for name in probabilities}
+    probabilities.insert(0, "Horizon", list(dates))
+    st.dataframe(probabilities, hide_index=True, column_config=columns,
+                 alt="Probability of reaching each level at least once by the stated horizon")
+    st.caption("Each level is monitored separately. Execution Strategies compares the order of target and stop hits.")
     st.subheader("First hits in a time interval")
-    st.caption(method)
     with st.container(horizontal=True):
-        a = st.number_input("After observation", 0, horizon - 1, 0, key="passage_from")
-        b = st.number_input("Through observation", 1, horizon, horizon, key="passage_to")
+        a = st.number_input("After observation", 0, horizon - 1, 0, key="passage_from", persist_state="session")
+        b = st.number_input("Through observation", 1, horizon, horizon, key="passage_to", persist_state="session")
     if a >= b:
         st.info("Choose an end after the start.")
     else:
@@ -2710,19 +2432,17 @@ def passage_details(series, paths, results, names, horizon, count, order, direct
                      alt="First hits in the chosen interval and simulation uncertainty per level")
         st.caption("Wilson intervals measure simulation uncertainty at fixed levels. Standard errors apply "
                    "to the reported mean, restricted when censored. Parameters are fixed.")
-    if order is not None:
-        st.caption("Exit order at observation dates by H · 95% Wilson intervals · " + " · ".join(
-            f"{name} {interval(rate, count)}" for name, rate in order.iloc[-1].items()))
 
     st.subheader("Level for a given hit probability")
     st.caption("Observation dates including entry, ignoring other barriers. This estimate never sets a trade level.")
     with st.container(horizontal=True):
-        side = st.segmented_control("Level location", ["Upper", "Lower"], key="passage_direction",
-                                    default={1: "Lower", -1: "Upper"}.get(direction))
+        side = st.segmented_control("Level location", ["Upper", "Lower"], key="passage_direction", persist_state="session")
         p = st.number_input("Desired hit probability", min_value=0., max_value=1., value=.1,
-                            step=.01, format="%.4f", key="passage_probability")
-    if side is None or not 0 < p < 1:
-        st.info("Select a location and a probability strictly between zero and one.")
+                            step=.01, format="%.4f", key="passage_probability", persist_state="session")
+    if side is None:
+        return
+    if not 0 < p < 1:
+        st.info("Choose a probability strictly between zero and one.")
         return
     level, rate = models.inverse_stop(paths, series.iloc[-1], p, side == "Upper")
     if level is None:
@@ -2741,12 +2461,15 @@ def show_event(label, rate, count):
 def show_execution(series):
     fit, x = state.fit, series.iloc[-1]
     unit, clock = diagnostics.change_unit(series), observation_unit(series)
-    _, _, side = position(series)
+    side = SIDES.get(state.get("side"))
+    if not side:
+        st.info("Choose a direction on Hedge Ratios to evaluate a trade.")
+        return
     settings: dict = dict(on_change=clear_execution, persist_state="session")
     with st.container(horizontal=True):
-        target = barrier_input(series, "Target level (optional)", "passage_target")
+        target = barrier_input(series, "Target level (optional)", "execution_target")
         stop_type = st.selectbox("Stop type", execution.STOP_TYPES, index=None, key="stop_type", **settings)
-        stop = barrier_input(series, "Fixed stop level", "passage_stop") if stop_type == "Fixed level" else None
+        stop = barrier_input(series, "Fixed stop level", "execution_stop") if stop_type == "Fixed level" else None
     with st.container(horizontal=True):
         size_rule = st.selectbox("Size rule", execution.SIZE_RULES, index=None, key="size_rule", **settings)
         cap = None
@@ -2815,8 +2538,7 @@ def show_execution(series):
             for event, key in (("Target first", "target_first"), ("Stop first", "stop_first"),
                                ("Time exit", "time_exit"), ("Loss", "loss"), ("Drawdown breach", "breach")):
                 show_event(event, row[key], count)
-        st.caption("Intervals measure simulation uncertainty under the fitted model. "
-                   "Nonlinear multi-step bands use an independent pilot. Repeated comparisons are exploratory.")
+        st.caption("Intervals measure simulation uncertainty under the fitted OU process.")
 
 
 def show_passage(series):
@@ -2824,65 +2546,55 @@ def show_passage(series):
     frequency = series.attrs["frequency"]
     periods = data.FREQUENCIES[frequency]
     x, fit = series.iloc[-1], state.fit
-    reference, label, side = position(series)
-    with st.container(horizontal=True):
-        target = barrier_input(series, "Level 1 (optional)", "passage_target")
-        stop = barrier_input(series, "Level 2 (optional)", "passage_stop")
-    st.caption(f"Halfway to the reference · {x + .5 * (reference - x):.7g} {unit}. "
-               "Execution Strategies keeps the order of the two inputs.")
+    reference = fit["mu"]
+    st.text(f"Entry {x:.7g} {unit} · Long-run mean {reference:.7g} {unit}")
     run = st.button("Run Monte Carlo", key="run_passage", type="primary")
-    profit = side and target is not None and side * (target - x) > 0
-    loss = side and stop is not None and side * (stop - x) < 0
-    levels = [(reference, label), (target, "Profit target" if profit else f"Level {target}"),
-              (stop, "Stop loss" if loss else f"Level {stop}")]
-    names = {b: " / ".join(name for value, name in levels if value == b) for b, _ in levels if b is not None}
     output = st.container()
-    details = st.expander("Simulation settings and details")
-    with details, st.container(horizontal=True):
-        horizon = horizon_input(series, "Maximum horizon")
-        count, seed = path_inputs("passage", clear_passage)
-    reports = {"grid": horizons(frequency, True, horizon)}
-    if "params" not in fit:
-        reports["bridge"] = horizons(frequency, False, horizon)
-
+    with st.expander("Optional target and stop levels"):
+        with st.container(horizontal=True):
+            target = barrier_input(series, "Target level", "passage_target")
+            stop = barrier_input(series, "Stop level", "passage_stop")
+        st.caption("These levels are for first passage analysis. Choose trade exits on Execution Strategies.")
+    levels = [(reference, "Long-run mean"), (target, "Target"), (stop, "Stop")]
+    names = {b: " / ".join(name for value, name in levels if value == b) for b, _ in levels if b is not None}
+    with st.expander("Simulation and monitoring settings"):
+        with st.container(horizontal=True):
+            horizon = horizon_input(series, "Maximum horizon")
+            count, seed = path_inputs("passage", clear_passage)
+        grid = st.toggle("Monitor at observation dates", key="passage_grid", persist_state="session",
+                         on_change=drop_keys, args=("bond_cash", "passage_view"))
+        kind = "Probability mass" if grid else "Density"
+        view = st.segmented_control("First passage distribution", [kind, "Cumulative probability"],
+                                    default=kind, required=True, key="passage_view", persist_state="session")
+        selected = reference
+        if len(names) > 1:
+            selected = st.selectbox("Show barrier", [*names, "All levels"], key="passage_level",
+                                    format_func=lambda b: names.get(b, b), persist_state="session")
+    reports = {"bridge": horizons(frequency, horizon=horizon), "grid": horizons(frequency, True, horizon)}
     if run:
         state.pop("passage_result", None)
         drop_keys("bond_cash")
         with st.spinner("Simulating first passage times…"):
-            try:
-                paths = models.monitored_passages(series, fit, names, horizon, count, seed)
-                for mode, dates in reports.items():
-                    steps = list(dates.values())
-                    times = paths["times"] if mode == "grid" else models.first_passage_times(
-                        fit, x, names, horizon, periods, count, [seed, 7, 1], reports=steps)
-                    paths[mode] = {b: models.passage_statistics(t, horizon, steps, discrete=mode == "grid")
-                                   for b, t in times.items()}
-                paths["reference"] = reference
-                state.passage_result = paths
-            except ValueError as exc:
-                st.warning(str(exc))
+            paths = models.monitored_passages(series, fit, names, horizon, count, seed)
+            for mode, dates in reports.items():
+                steps = list(dates.values())
+                times = paths["times"] if mode == "grid" else models.first_passage_times(
+                    fit, x, names, horizon, periods, count, [seed, 7, 1], reports=steps)
+                paths[mode] = {b: models.passage_statistics(t, horizon, steps, discrete=mode == "grid")
+                               for b, t in times.items()}
+            paths["reference"] = reference
+            state.passage_result = paths
     if "passage_result" not in state:
         return
 
     paths = state.passage_result
+    mode = "grid" if grid else "bridge"
+    results = paths[mode]
+    method = "Observation dates" if grid else (
+        f"Approximate continuous monitoring · OU bridge hits recorded at intervals of at most "
+        f"{models.passage_step(fit, periods):.4g} {clock}")
     with output:
-        grid = "bridge" not in reports or st.toggle("Monitor marginal hits at observation dates",
-                                                   key="passage_grid", persist_state="session",
-                                                   on_change=drop_keys, args=("bond_cash",))
-        mode = "grid" if grid else "bridge"
-        results, dates = paths[mode], reports[mode]
-        method = "Monitored at observation dates" if grid else (
-            "OU bridge approximation · Hits recorded at interval ends, "
-            f"at most {models.passage_step(fit, periods):.5g} {clock} apart")
-        st.caption(f"{method} · {count:,} paths · H = {horizon} {clock}")
-        if frequency == "Weekly":
-            st.caption(" · ".join(f"{key} = {n:.4g} weeks" for key, n in dates.items()))
-        with st.container(horizontal=True):
-            kind = "Probability mass" if grid else "Density"
-            view = st.segmented_control("First passage distribution", [kind, "Cumulative probability"],
-                                        default=kind, required=True, key="passage_view", persist_state="session")
-            selected = st.selectbox("Show barrier", [*names, "All levels"], key="passage_level",
-                                    format_func=lambda b: names.get(b, b), persist_state="session")
+        st.caption(f"{method} · {count:,} paths · Horizon {duration(horizon, clock)}")
         curves = {names[b]: stats for b, stats in results.items() if selected in ("All levels", b)}
         figure = diagnostics.passage_chart(curves, horizon, clock, view == "Cumulative probability")
         if figure is not None:
@@ -2894,37 +2606,9 @@ def show_passage(series):
             missing = [name for name, r in curves.items() if r["density"] is None and r["cdf"][1][0] == 0]
             if missing:
                 st.caption(f"{', '.join(missing)} · Too few distinct hits for a smooth density.")
-            if len(curves) > 1:
-                st.caption("Select a single barrier to see its histogram.")
-        if not any(r["fraction"] for r in curves.values()):
-            st.caption("No simulated path reached the selected levels by H.")
-
-        passage_summary(results, names, horizon, clock, unit, method)
-        st.subheader("Hitting probabilities by horizon")
-        st.caption(f"{method} · Each level is monitored separately, even after another level is reached.")
-        probabilities = pd.DataFrame({names[b]: r["probabilities"] for b, r in results.items()})
-        number = st.column_config.NumberColumn
-        columns = {name: number(f"{name} ({b:.7g} {unit})", format="percent") for b, name in names.items()}
-        probabilities.insert(0, "Horizon", list(dates))
-        st.dataframe(probabilities, hide_index=True, column_config=columns, placeholder="—",
-                     alt="Probability of reaching each level at least once by the stated horizon")
-        order = None
-        pair = (target, stop) if target is not None and stop is not None else tuple(names)
-        if len(pair) == 2 and min(pair) < x < max(pair):
-            st.subheader("Which level is reached first?")
-            st.caption(f"Monitored at observation dates · Upper {max(pair):.7g} · Lower {min(pair):.7g}. "
-                       "A hit at the horizon counts.")
-            hits, observed = paths["times"], reports["grid"]
-            first, second = pair if profit and loss else (max(pair), min(pair))
-            labels = ["Target first", "Stop first"] if profit and loss else ["Upper first", "Lower first"]
-            rates = models.exit_order(hits[first], hits[second], list(observed.values()))
-            order = pd.DataFrame(rates, index=pd.Index(observed, name="Horizon"), columns=[*labels, "Neither"])
-            st.dataframe(order, column_config={key: number(format="percent") for key in order.columns},
-                         alt="First exit through either barrier or neither by the stated date")
-        elif len(pair) == 2:
-            st.info("Exit order requires levels on opposite sides of the current level.")
-    with details:
-        passage_details(series, paths, results, names, horizon, count, order, side, method)
+        passage_summary(results, names, horizon, clock, unit)
+    with st.expander("Hitting probabilities and simulation uncertainty"):
+        passage_details(series, paths, results, names, horizon, count, reports[mode])
 
 
 def time_ready(values):
@@ -2973,11 +2657,7 @@ def refresh_inputs():
 def show_research(sample):
     if observation_unit(sample) == "observations":
         st.caption("Weekend observations present · Annualization assumes 252 observations per year.")
-    if page in FIT_PAGES:
-        require_fit()
-    if page == "precision":
-        st.caption("Precision holds the position fixed. It excludes PCA and leg selection uncertainty.")
-    views = {"diagnostics": show_diagnostics, "estimation": show_diagnostics, "precision": show_precision,
+    views = {"diagnostics": show_diagnostics, "estimation": show_estimate, "precision": show_precision,
              "distributions": show_distributions, "passage": show_passage, "execution": show_execution}
     views[page](sample)
 
@@ -3034,7 +2714,7 @@ def next_page():
     else:
         sequence = {"sources": "structure", "individual": "structure", "structure": "factors",
                     "factors": "idea", "external": "idea", "maturities": "hedge",
-                    "spread": "diagnostics", "diagnostics": "estimation", "estimation": "precision",
+                    "spread": "diagnostics", "diagnostics": "estimation", "estimation": "distributions",
                     "precision": "distributions", "distributions": "passage", "bonds": "execution"}
         if page in sequence:
             forward(sequence[page])
@@ -3048,10 +2728,6 @@ with st.container(width=1050):
     context = st.container()
     reason = screen() if "confirmed" in state else None
     why = locked(page, reason)
-    if page in FIT_PAGES:
-        with context:
-            context_line()
-        sidebar(reason)  # A provisional model can pause rendering for an explicit choice.
     if why:
         st.info(why)
     else:
@@ -3061,7 +2737,6 @@ with st.container(width=1050):
             st.warning(str(exc))
         else:
             next_page()
-    if page not in FIT_PAGES:
-        with context:
-            context_line()
-        sidebar(reason)
+    with context:
+        context_line()
+    sidebar(reason)

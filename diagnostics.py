@@ -1,4 +1,4 @@
-"""Histories, bucket diagnostics, fitted models, precision and distributions."""
+"""Histories, bucket diagnostics, OU estimates, precision and distributions."""
 
 from decimal import Decimal
 from math import ceil
@@ -132,10 +132,6 @@ def integration_order(levels, differences):
     return "Inconclusive"
 
 
-def _bucket_labels(series, upper):
-    return np.searchsorted(np.asarray(upper)[:-1], series.iloc[:-1], side="left")
-
-
 def buckets(series, count=10):
     """Group each subsequent change by its starting level. Shared edges belong on the left."""
     if count < 1:
@@ -149,7 +145,7 @@ def buckets(series, count=10):
     # Keep quoted boundaries exact, e.g. 4.70 must not fall to the right of 4.70.
     edges = [low + (high - low) * i / count for i in range(count + 1)]
     bounds = np.array(edges, dtype=float)
-    labels = _bucket_labels(series, bounds[1:])
+    labels = np.searchsorted(bounds[1:-1], starts, side="left")
     groups = changes(series).groupby(labels)
     table = groups.agg(count="size", drift="mean", diffusion="std").reindex(range(count))
     table["count"] = table["count"].fillna(0).astype(int)
@@ -249,51 +245,14 @@ def _limits(figure, values, from_zero=False):
         figure["yAxis"]["min"] = 0
 
 
-def _fitted_changes(series, table, bounds, fit):
-    """Use one-step innovation SDs for level-only models and mixture SDs for GARCH."""
-    if "params" not in fit:
-        return [(bounds, y) for y in models.moments(fit, bounds)]
-
-    p = fit["params"]
-    x = np.linspace(*bounds, 201)
-    if bounds[0] < p["m"] < bounds[1]:
-        x = np.unique(np.append(x, p["m"]))  # Include the threshold kink exactly.
-    change = models.expected_change(x, fit["mean"], p, fit["scale"])
-    if fit["variance"] in ("constant", "quadratic"):
-        sd = np.sqrt(p["omega"] + p.get("q", 0) * (x - p["m"])**2)
-        return (x, change), (x, sd)
-
-    # Total variance in each interval is E[h] + Var[a], with equal transition weights.
-    labels = _bucket_labels(series, table.upper)
-    groups = pd.DataFrame(dict(a=fit["change"], h=fit["h"])).groupby(labels)
-    variance = groups.h.mean() + groups.a.var(ddof=0)
-    keep = np.flatnonzero(table["count"] >= 2)
-    return (x, change), (table.index[keep], np.sqrt(variance.loc[keep]))
-
-
-def estimates(series, table, fit=None, steps=False, annual=None):
-    """Show one-step changes or the annual OU coefficients on the same starting range."""
+def estimates(series, table, fit=None):
+    """Compare bucket estimates with the fitted OU moments over one observation interval."""
     name = series.name
     bounds = [table.lower.iloc[0], table.upper.iloc[-1]]
     axis = dict(type="value", name=fill(f"Level of {name} ({series.attrs['unit']})", width=34),
-                nameLocation="middle", nameGap=34, scale=True, min=bounds[0], max=bounds[1])
-    overlay = dict(z=1, lineStyle=dict(color=ACCENT, width=1.5, opacity=1))
-    line = dict(type="line", showSymbol=False, **overlay)
-    if annual is not None:
-        drift, diffusion = models.coefficients(annual, bounds)
-        levels = pd.Index(bounds, name="level")
-        unit = change_unit(series)
-        f = chart(pd.Series(drift, levels, name="drift"), axis, f"Drift ({unit} per year)", line)
-        g = chart(pd.Series(diffusion, levels, name="diffusion"), axis, f"Diffusion ({unit} per √year)", line)
-        f["series"][0]["markLine"] = zero_line()
-        _limits(f, [0, *drift])
-        _limits(g, diffusion)
-        yield f, "The fitted drift is zero at the long-run mean."
-        yield g, "Instantaneous volatility is constant across starting levels."
-        return
-
-    fitted = _fitted_changes(series, table, bounds, fit) if fit is not None else None
-    garch = fit is not None and fit.get("variance") in ("garch", "combined")
+                nameLocation="middle", nameGap=34, scale=True, min=bounds[0], max=bounds[1],
+                axisLabel=dict(hideOverlap=True, showMinLabel=False, showMaxLabel=False))
+    fitted = models.moments(fit, bounds) if fit is not None else None
     change = change_label(series, name)
     diamond = dict(type="scatter", symbol="diamond", symbolSize=10, itemStyle=dict(color="#454545"),
                    label=dict(show=True, position="right", distance=3, offset=[0, -9], formatter="n={@count}",
@@ -306,34 +265,20 @@ def estimates(series, table, fit=None, steps=False, annual=None):
         figure = chart(supported[[field, "count"]], axis, label, diamond)
         extent = [[0], supported[field]]
         if fitted is not None:
-            levels, values = fitted[i]
-            style = line
-            if field == "diffusion" and garch and len(levels):
-                label = "Fitted SD by starting interval"
-                style = dict(type="scatter", name=label, symbol="circle", symbolSize=13,
-                             itemStyle=dict(color="transparent", borderColor=ACCENT, borderWidth=2))
-                figure["legend"] = dict(data=[label], selectedMode=False, top=0)
-            if len(levels):
-                points = [[x, y] for x, y in zip(levels, values)]
-                figure["series"].append(dict(silent=True, data=points, **style))
-                extent.append(values)
-        elif steps and not supported.empty:
-            rows = supported[["lower", "upper", field]].itertuples(index=False)
-            segments = [dict(coords=[[a, y], [b, y]]) for a, b, y in rows]
-            figure["series"].append(dict(type="lines", coordinateSystem="cartesian2d", data=segments,
-                                         silent=True, **overlay))
+            points = [[x, y] for x, y in zip(bounds, fitted[i])]
+            figure["series"].append(dict(type="line", data=points, silent=True, showSymbol=False, z=1,
+                                         lineStyle=dict(color=ACCENT, width=1.5)))
+            extent.append(fitted[i])
 
         if field == "drift":
             caption = "Each diamond pools changes starting in one interval."
             if fit is not None:
-                caption += " The line shows the model value at each starting level."
-            elif steps:
-                caption = "Steps and diamonds use the same observations. Their agreement gives no independent evidence of fit."
+                caption += " The line shows the expected change under OU."
             figure["series"][0]["markLine"] = zero_line()
         else:
             caption = "Each standard deviation requires at least two observations."
-            if garch and not repeated.empty:
-                caption += " Circles combine variance forecasts before each move with the variation in expected changes."
+            if fit is not None:
+                caption += " The line shows the OU innovation standard deviation."
             if len(table) > 1:
                 counts = table["count"]
                 caption += f" Lowest bucket · n={counts.iloc[0]:,}. Highest bucket · n={counts.iloc[-1]:,}."
@@ -511,8 +456,8 @@ def scatter(x, y, xlabel, ylabel, fit=None, limits=None, *, xlimits=None, recent
     return figure
 
 
-def conditional_path(series, frame, clock):
-    """Align the past and future at step zero, leaving absent calendar periods empty."""
+def conditional_path(series, frame, clock, mu):
+    """Align the past and future at step zero and retain fractional forecast horizons."""
     dates = series.index
     if series.attrs["frequency"] == "Daily":
         steps = ((dates - dates[-1]).days if (dates.day_of_week >= 5).any() else
@@ -520,41 +465,24 @@ def conditional_path(series, frame, clock):
     else:
         steps = dates.to_period(data.PERIOD[series.attrs["frequency"]]).asi8
         steps = steps - steps[-1]
-    frame = frame.reindex(range(int(steps[0]), len(frame)))
+    frame = frame.reindex(np.r_[np.arange(steps[0], 0), frame.index])
     frame.insert(0, "History", series.set_axis(steps))
+    frame["Long-run mean"] = mu
     figure = _lines(frame, f"Steps from entry ({clock})", f"Level ({series.attrs['unit']})",
                     dashed=["−2 SD", "+2 SD"])
-    figure["color"] = [INK, ACCENT, "#677174", "#677174", "#494f50"]
+    figure["color"] = [INK, ACCENT, "#677174", "#677174", "#494f50", "#494f50"]
     figure["tooltip"] = dict(trigger="axis", confine=True)
     lines = figure["series"]
     lines[0]["markLine"] = dict(symbol="none", data=[dict(xAxis=0)], lineStyle=dict(color=INK, width=1),
-                                label=dict(formatter="Entry", position="insideEndTop"))
+                                label=dict(formatter=f"Entry {dates[-1]:%Y-%m-%d}", position="insideEndTop"))
+    lines[1]["name"] = figure["legend"]["data"][1] = "Conditional expectation"
     lines[1]["lineStyle"]["width"] = 2.5
+    lines[-1]["lineStyle"]["type"] = "dotted"
     if "Observed" in frame:
-        lines[-1].update(showSymbol=True, symbolSize=4, symbol="diamond")
-    return figure
-
-
-def reference_label(fit):
-    return {"linear": "Long-run mean", "threshold": "Zero-drift level"}.get(
-        fit.get("mean", "linear"), "Stationary centre")
-
-
-def distance_chart(series, fit):
-    starts = series.to_numpy()[:-1]
-    distance = models.reference(fit) - starts
-    grid = np.linspace(starts.min(), starts.max(), 401)
-    if "params" in fit:
-        fitted = models.expected_change(grid, fit["mean"], fit["params"], fit["scale"])
-    else:
-        fitted = models.moments(fit, grid)[0]
-    axis = dict(type="value", name=f"{reference_label(fit)} minus starting level ({change_unit(series)})",
-                nameLocation="middle", nameGap=34, scale=True)
-    points = pd.Series(np.diff(series), index=pd.Index(distance, name="distance"), name="change")
-    figure = chart(points, axis, f"Next change ({change_unit(series)})",
-                   dict(type="scatter", symbolSize=4, itemStyle=dict(color="#495962", opacity=.4)))
-    figure["series"].append(dict(type="line", showSymbol=False, lineStyle=dict(color=ACCENT, width=2),
-                                 data=np.column_stack((models.reference(fit) - grid, fitted)).tolist()))
+        # Fractional forecasts are not missing quotes. Only gaps at observation dates break this line.
+        observed = frame["Observed"].reindex(range(int(frame.index[-1]) + 1))
+        points = [[i, y if pd.notna(y) else None] for i, y in observed.items()]
+        lines[-2].update(data=points, encode=dict(x=0, y=1), showSymbol=True, symbolSize=4, symbol="diamond")
     return figure
 
 
@@ -577,24 +505,8 @@ def sharpe_chart(steps, ratios, clock):
     return _lines(frame, clock.capitalize(), "Signed Sharpe ratio")
 
 
-def terminal_chart(samples, curve, kde, unit):
-    """Normalized terminal histogram and KDE, with an exact density if available."""
-    height, edges = np.histogram(samples, bins="sturges", density=True)
-    axis = dict(type="value", name=f"Future level ({unit})", nameLocation="middle", nameGap=34, scale=True)
-    values = pd.Series(height, index=(edges[:-1] + edges[1:]) / 2, name="density")
-    figure = chart(values, axis, "Probability density",
-                   dict(type="bar", barWidth="100%", name="Terminal draws", itemStyle=dict(color="#c9d1d1")))
-    for name, points, color in (("Exact density", curve, INK), ("KDE", kde, ACCENT)):
-        if points is not None:
-            figure["series"].append(dict(type="line", name=name, showSymbol=False, lineStyle=dict(color=color),
-                                         data=np.column_stack(points).tolist()))
-    figure["legend"] = dict(type="scroll", top=0)
-    figure["grid"]["top"] = 52
-    return figure
-
-
 def densities(curves, current, unit):
-    """Plot the density coordinates shared with the terminal detail chart."""
+    """Compare exact conditional and unconditional densities with the entry level."""
     points, lines = {}, []
     low = high = current
     for name, (level, density) in curves.items():
@@ -604,7 +516,7 @@ def densities(curves, current, unit):
         x, y = f"{name} level", f"{name} density"
         points[x], points[y] = pd.Series(level), pd.Series(density)
         style = dict(width=1.6, type=("solid", "dashed", "dotted")[len(lines) % 3])
-        if name in ("Unconditional", "Stationary"):
+        if name == "Unconditional":
             style = dict(width=2, type="dashed")
         lines.append(dict(type="line", name=name, encode=dict(x=x, y=y), lineStyle=style,
                           showSymbol=False, symbol="none"))
@@ -648,7 +560,10 @@ def passage_chart(results, horizon, unit, cumulative=False):
             name, result = observed[0]
             times = result["times"]
             hits = times[np.isfinite(times) & (times > 0)]
-            counts, edges = np.histogram(hits, bins=ceil(2 * np.cbrt(len(hits))), range=(0, horizon))
+            # With no censoring, use the observed range so a long horizon does not hide early hits.
+            end = min(horizon, ceil(hits.max())) if result["fraction"] == 1 else horizon
+            figure["xAxis"]["max"] = end
+            counts, edges = np.histogram(hits, bins=ceil(2 * np.cbrt(len(hits))), range=(0, end))
             density = counts / (len(times) * np.diff(edges))
             samples = pd.DataFrame(dict(time=(edges[:-1] + edges[1:]) / 2, density=density))
             datasets.append(dict(source=samples))
@@ -680,9 +595,9 @@ def passage_chart(results, horizon, unit, cumulative=False):
         result = next(iter(results.values()))
         if result.get("fraction") == 1 and result.get("mean", 0) > 0:
             mean = result["mean"]
-            series[-1]["markLine"] = dict(symbol="none", data=[dict(xAxis=mean)],
+            series[-1]["markLine"] = dict(symbol="none", precision=-1, data=[dict(xAxis=mean)],
                 lineStyle=dict(color=ACCENT, type="solid", width=1.5),
-                label=dict(formatter=f"Mean {mean:.3g}", position="insideEndTop"))
+                label=dict(formatter=f"Mean {mean:.3g} {unit}", position="end"))
     figure["tooltip"] = dict(trigger="axis", confine=True)
     figure.update(dataset=datasets, series=series, legend=dict(type="scroll", top=0, pageButtonPosition="start"))
     return figure
