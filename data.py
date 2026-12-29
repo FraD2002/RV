@@ -19,7 +19,17 @@ import pandas as pd
 from openpyxl import load_workbook
 
 
-DATA_DIR = Path(os.environ.get("RV_DATA_DIR") or Path(__file__).resolve().parent / "data").expanduser().resolve()
+def _data_dir(repo):
+    """Prefer the configured root, then local data, then a shared sibling directory."""
+    if configured := os.getenv("RV_DATA_DIR"):
+        return Path(configured).expanduser()
+    local, shared = repo / "data", repo.parent / "data"
+    if not (local / "raw").is_dir() and (shared / "raw").is_dir():
+        return shared
+    return local
+
+
+DATA_DIR = _data_dir(Path(__file__).resolve().parent).resolve()
 RAW_DIR = DATA_DIR / "raw"
 EXTENSIONS = {".csv", ".txt", ".tsv", ".xlsx"}
 UNCACHED = "Formula without a cached value"

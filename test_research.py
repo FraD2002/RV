@@ -1,6 +1,5 @@
 import math
 import os
-import runpy
 import unittest
 from datetime import date
 from io import BytesIO
@@ -648,10 +647,17 @@ class SourceReaderChecks(unittest.TestCase):
             data.sheet_names(b"broken")
 
     def test_data_directory(self):
-        with TemporaryDirectory() as shared, patch.dict(os.environ, RV_DATA_DIR=shared):
-            self.assertEqual(runpy.run_path(data.__file__)["RAW_DIR"], Path(shared).resolve() / "raw")
-            del os.environ["RV_DATA_DIR"]
-            self.assertEqual(runpy.run_path(data.__file__)["RAW_DIR"], Path(data.__file__).parent / "data" / "raw")
+        with TemporaryDirectory() as tmp, patch.dict(os.environ):
+            os.environ.pop("RV_DATA_DIR", None)
+            repo = Path(tmp) / "checkout"
+            local, shared = repo / "data", Path(tmp) / "data"
+            self.assertEqual(data._data_dir(repo), local)
+            (shared / "raw").mkdir(parents=True)
+            self.assertEqual(data._data_dir(repo), shared)
+            (local / "raw").mkdir(parents=True)
+            self.assertEqual(data._data_dir(repo), local)
+            os.environ["RV_DATA_DIR"] = str(shared)
+            self.assertEqual(data._data_dir(repo), shared)
 
     def test_route_files_and_legacy_paths(self):
         with TemporaryDirectory() as tmp, patch.object(data, "RAW_DIR", Path(tmp)):
