@@ -8,6 +8,7 @@ from datetime import date
 from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO, StringIO
+import os
 from pathlib import Path
 import re
 from xml.etree.ElementTree import ParseError
@@ -29,16 +30,26 @@ MISSING = {"", "na", "n/a", "#n/a", "nan", "null", "none", "-", "--", "."}
 DATE = re.compile(r"(?:\d{1,4}[-./]\d{1,2}[-./]\d{1,4}|\d{8})")
 
 
-def local_files():
-    files = RAW_DIR.iterdir() if RAW_DIR.is_dir() else ()
-    return sorted((p.name for p in files if p.suffix.lower() in EXTENSIONS
-                   and p.is_file() and not p.is_symlink()), key=str.casefold)
+def local_files(folder="market_series"):
+    """List the route's files first, followed by legacy files shared by both routes."""
+    names = []
+    for root, dirs, files in os.walk(RAW_DIR):
+        directory = Path(root)
+        dirs[:] = [d for d in dirs if (directory != RAW_DIR or d == folder)
+                   and (directory / d).resolve() == directory / d]
+        for name in files:
+            path = directory / name
+            if path.suffix.lower() in EXTENSIONS and not path.is_symlink() and path.is_file():
+                names.append(path.relative_to(RAW_DIR).as_posix())
+    return sorted(names, key=lambda name: ("/" not in name, name.casefold()))
 
 
 def read_local(name):
-    path = RAW_DIR / name
-    if path.name != name or ":" in name or path.suffix.lower() not in EXTENSIONS or path.is_symlink():
-        raise ValueError("Choose a supported file directly inside data/raw.")
+    relative = Path(name)
+    path = RAW_DIR / relative
+    if (relative.anchor or ":" in name or ".." in relative.parts
+            or path.suffix.lower() not in EXTENSIONS or path.resolve() != path):
+        raise ValueError("Choose a supported file inside data/raw.")
     return path.read_bytes()
 
 

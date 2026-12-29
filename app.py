@@ -98,7 +98,7 @@ def change_files(key):
 
 
 def source_files(key, many, files, label="Local files"):
-    available = data.local_files()
+    available = data.local_files("bond_data" if key in ("curve", "terms") else "market_series")
     files_key = key + "_files"
     previous = state.get(files_key)
     if previous:

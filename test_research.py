@@ -3,6 +3,7 @@ import unittest
 from datetime import date
 from io import BytesIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -250,7 +251,7 @@ class CurveRouteChecks(unittest.TestCase):
             return self.files[name]
 
         self.files = {}
-        self.enterContext(patch.object(data, "local_files", side_effect=lambda: list(self.files)))
+        self.enterContext(patch.object(data, "local_files", side_effect=lambda folder: list(self.files)))
         self.enterContext(patch.object(data, "read_local", side_effect=read))
 
     def open_bonds(self, quotes):
@@ -547,8 +548,21 @@ class SourceReaderChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             data.sheet_names(b"broken")
 
+    def test_route_files_and_legacy_paths(self):
+        with TemporaryDirectory() as tmp, patch.object(data, "RAW_DIR", Path(tmp)):
+            market = "market_series/us/daily/quotes.csv"
+            bonds = "bond_data/us/quotes.csv"
+            for name in (market, bonds, "bond_data/terms.XLSX", "quotes.csv", "market_series/notes.md"):
+                path = data.RAW_DIR / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            self.assertEqual(data.local_files(), [market, "quotes.csv"])
+            self.assertEqual(data.local_files("bond_data"), ["bond_data/terms.XLSX", bonds, "quotes.csv"])
+            for name in (market, bonds, "quotes.csv"):
+                self.assertEqual(data.read_local(name), name.encode())
+
     def test_local_file_restrictions(self):
-        for name in ("../file.xlsx", "sub/file.csv", "test.xlsm", "test.xlsx:x.txt"):
+        for name in ("../file.xlsx", "market_series/../file.csv", "/file.csv", "test.xlsm", "test.xlsx:x.txt"):
             with self.assertRaises(ValueError):
                 data.read_local(name)
 
@@ -1117,7 +1131,7 @@ class DataChecks(unittest.TestCase):
 
     def test_file_first_refresh_and_failed_read(self):
         files = {"a.csv": b"date,note,DGS2,DGS5,empty\n2024-01-01,a,0,3,.\n2024-01-08,b,-1,2,"}
-        with (patch.object(data, "local_files", lambda: sorted(files)),
+        with (patch.object(data, "local_files", lambda folder: sorted(files)),
               patch.object(data, "read_local", side_effect=lambda name: files[name]) as read):
             app = dashboard()
             read.assert_not_called()
