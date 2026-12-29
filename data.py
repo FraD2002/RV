@@ -1,4 +1,4 @@
-"""Read local CSVs in place, align observations and convert comparable quotes."""
+"""Read local time series and bond cross-sections, align dates and convert quotes."""
 
 import csv
 from dataclasses import dataclass, replace
@@ -74,8 +74,7 @@ def _delimiter(sample):
     return max(",;\t|", key=score)
 
 
-def parse_csv(content, name):
-    """Identify numeric columns without imposing a decimal convention on the file."""
+def _csv_rows(content):
     text = re.sub(r'" +(?=[,;|\t\r\n]|$)', '"', _decode(content))
     sep = _delimiter(text[:4096].splitlines())
     reader = csv.reader(StringIO(text, newline=""), delimiter=sep, skipinitialspace=True, strict=True)
@@ -97,7 +96,12 @@ def parse_csv(content, name):
     for number, row in records.items():
         if len(row) != len(first):
             raise ValueError(f"Row {number} has {len(row)} fields, expected {len(first)}.")
-    raw = pd.DataFrame.from_dict(records, orient="index")
+    return pd.DataFrame.from_dict(records, orient="index"), first, blanks
+
+
+def parse_csv(content, name):
+    """Identify numeric columns without imposing a decimal convention on the file."""
+    raw, first, blanks = _csv_rows(content)
     fields = [re.sub("[^a-z]", "", label.lower()) for label in first]
     publication = next((i for i, field in enumerate(fields) if field in (
         "publicationdate", "publication", "published", "publisheddate", "publishedat",
@@ -126,6 +130,184 @@ def parse_csv(content, name):
     if not labels:
         raise ValueError("No numeric series found.")
     return CSVFile(name, sha256(content).hexdigest(), raw, labels, date, blanks, publication)
+
+
+BOND_REQUIRED = ("quote_date", "issue_id", "settlement_date", "maturity_date", "coupon_pct", "frequency")
+_BOND_FLAGS = ("inflation_linked", "floating_rate", "callable", "stripped", "amortising")
+_BOND_ALIASES = {
+    "quote_date": "date trade_date observation_date valuation_date pricing_date as_of",
+    "issue_id": "id isin cusip security_id bond_id identifier",
+    "settlement_date": "settlement settle_date settle",
+    "maturity_date": "maturity redemption_date mat_date",
+    "coupon_pct": "coupon coupon_rate coupon_percent annual_coupon_pct cpn",
+    "frequency": "coupon_frequency payments_per_year coupons_per_year freq",
+    "price": "market_price px_last", "dirty_price": "dirty full_price price_dirty",
+    "clean_price": "clean price_clean flat_price", "accrued": "accrued_interest ai",
+    "issuer": "issuer_name", "currency": "ccy", "market": "market_convention convention",
+    "available_date": "availability_date publication_date release_date published",
+    "issue_date": "original_issue_date issuance_date",
+    "amount_outstanding_bn": "outstanding_bn amount_outstanding_billions",
+    "price_variance": "relative_price_variance", "quote_precision": "price_precision",
+    "instrument_type": "type bond_type security_type", "dated_date": "accrual_start_date",
+    "first_coupon_date": "first_coupon", "last_coupon_date": "penultimate_coupon_date",
+    "ex_coupon_date": "ex_date", "day_count": "day_count_convention",
+    "payment_adjustment": "payment_convention", "inflation_linked": "index_linked tips",
+    "floating_rate": "floating floater", "callable": "is_callable", "stripped": "strip",
+    "amortising": "amortizing",
+}
+
+
+def bond_csv(content):
+    """Read the long table as text so identifiers and repeated quote dates survive."""
+    rows, header, _ = _csv_rows(content)
+    names = [re.sub(r"[^a-z0-9]+", "_", s.lower().replace("%", "_pct")).strip("_") for s in header]
+    if not all(names) or len(set(names)) != len(names):
+        raise ValueError("Provide distinct, nonempty bond column names.")
+    if len(rows) == 1:
+        raise ValueError("No bond quotes below the header.")
+    return rows.iloc[1:].set_axis(names, axis=1)
+
+
+def bond_fields(columns):
+    """Return all plausible matches so the analyst can resolve ambiguous columns."""
+    aliases = {name.replace("_", ""): key for key, names in _BOND_ALIASES.items()
+               for name in (key, *names.split())}
+    fields = {}
+    for column in columns:
+        key = column if column.startswith("deliverable_") else aliases.get(column.replace("_", ""))
+        if key:
+            fields.setdefault(key, []).append(column)
+    return fields
+
+
+def bond_dates(values, required=True):
+    dates = pd.to_datetime(values, format="%Y-%m-%d", errors="coerce")
+    invalid = dates.isna() & (required | values.notna())
+    if invalid.any():
+        raise ValueError(f"Supply ISO dates (YYYY-MM-DD) for {values.name}. Check row {values[invalid].index[0]}.")
+    return dates
+
+
+def bond_market(rows, issuer, currency, market):
+    """Validate a single market across all included dates, before splitting by date."""
+    def single(field, default):
+        if field not in rows:
+            return default
+        values = rows[field].str.upper()
+        if values.nunique(dropna=False) != 1 or values.str.lower().isin(MISSING).any() or values.isna().any():
+            raise ValueError(f"Provide one common {field} for the selected bonds.")
+        return rows[field].iloc[0]
+
+    issuer = single("issuer", issuer)
+    currency = (single("currency", currency) or "").upper()
+    convention = (single("market", market) or "").lower()
+    markets = {"US Treasury": ("USD", ("us treasury", "us", "usa", "ust", "us treasuries")),
+               "German federal": ("EUR", ("german federal", "germany", "german", "de", "bund"))}
+    if market is None:
+        market = next((name for name, (_, aliases) in markets.items() if convention in aliases), None)
+    if market in markets:
+        issuer = issuer or market
+        currency = currency or markets[market][0]
+    if market not in markets or convention not in markets[market][1] or currency != markets[market][0]:
+        raise ValueError("Check the market convention and currency. Use USD for US Treasury or EUR for German federal.")
+    return issuer, currency, market
+
+
+def normalize_bonds(frame, mapping, issuer, currency, market):
+    """Normalize mapped point-in-time quotes. No inferred price basis or settlement dates."""
+    mapping = {key: column for key, column in mapping.items() if column}
+    missing = [key for key in BOND_REQUIRED if key not in mapping]
+    if missing:
+        raise ValueError("Specify the bond fields " + ", ".join(missing) + ".")
+    if not {"dirty_price", "clean_price"}.intersection(mapping):
+        raise ValueError("Specify whether the quoted price is clean or dirty.")
+    if len(set(mapping.values())) != len(mapping):
+        raise ValueError("Map each bond column only once.")
+    rows = frame[list(mapping.values())].set_axis(list(mapping), axis=1).copy()
+    rows["issuer"], rows["currency"], rows["market"] = bond_market(rows, issuer, currency, market)
+    if rows.issue_id.isna().any() or rows.issue_id.str.lower().isin(MISSING).any():
+        raise ValueError("Supply an identifier for every bond.")
+    for key in rows:
+        if key in ("issue_id", "market", "issuer", "currency"):
+            continue
+        values = rows[key].mask(rows[key].str.lower().isin(MISSING))
+        if key.endswith("_date"):
+            rows[key] = bond_dates(values, key in ("quote_date", "available_date"))
+            continue
+        if key in ("instrument_type", "day_count", "payment_adjustment"):
+            rows[key] = values
+            continue
+        if key in _BOND_FLAGS or key.startswith("deliverable_"):
+            values = values.str.lower().replace("unknown", np.nan)
+            numbers = values.map({"1": 1, "1.0": 1, "true": 1, "yes": 1, "y": 1,
+                                  "0": 0, "0.0": 0, "false": 0, "no": 0, "n": 0})
+        else:
+            if key == "coupon_pct":
+                values = values.str.removesuffix("%")
+            numbers = pd.to_numeric(values.str.replace(",", ".", regex=False), errors="coerce")
+        invalid = values.notna() & ~np.isfinite(numbers)
+        if invalid.any():
+            raise ValueError(f"Check {key} for issue {rows.issue_id[invalid].iloc[0]}.")
+        rows[key] = numbers
+    if "available_date" not in rows:
+        rows["available_date"] = rows.quote_date
+    elif (rows.available_date < rows.quote_date).any():
+        raise ValueError("A quote cannot be available before its quote date.")
+    rows = rows.drop_duplicates()
+    conflicts = rows.duplicated(["quote_date", "issue_id"])
+    if conflicts.any():
+        row = rows[conflicts].iloc[0]
+        raise ValueError(f"Conflicting quotes or terms for {row.issue_id} on {row.quote_date:%Y-%m-%d}.")
+    return rows.reset_index(drop=True)
+
+
+def bond_history(frame, mapping, issuer, currency, market, start=None, asof=None):
+    """Split before inspecting terms or prices. A later release cannot revise the entry sample."""
+    dates = bond_dates(frame[mapping["quote_date"]])
+    eligible = dates <= asof if asof is not None else dates.notna()
+    if start:
+        eligible &= dates >= pd.Timestamp(start)
+    if "available_date" in mapping:
+        published = bond_dates(frame.loc[eligible, mapping["available_date"]])
+        if asof is not None:
+            eligible.loc[eligible] = published <= asof
+        elif not published.empty:
+            asof = max(dates.max(), published.max())
+    if asof is None:
+        asof = dates.max()
+    if not eligible.any():
+        raise ValueError("No bond quotes available in the selected period.")
+    raw = frame.loc[eligible, list(mapping.values())].set_axis(list(mapping), axis=1)
+    # A basket first published after the cutoff cannot change the historical specification.
+    raw = raw.drop(columns=[key for key in raw if key.startswith("deliverable_")
+                            and raw[key].str.lower().isin(MISSING).all()])
+    terms = bond_market(raw, issuer, currency, market)
+    digest = sha256(raw.to_csv(index=False).encode()).hexdigest()
+
+    def sections(mask):
+        if not mask.any():
+            return {}
+        subset = frame.loc[mask]
+        try:
+            rows = normalize_bonds(subset, mapping, *terms)
+            if not rows.issuer.str.casefold().eq(terms[0].casefold()).all():
+                raise ValueError("Check the issuer.")
+            return dict(iter(rows.groupby("quote_date")))
+        except ValueError:
+            # Isolate a bad date without rejecting the rest of the history.
+            result = {}
+            for day, group in subset.groupby(dates[mask]):
+                try:
+                    rows = normalize_bonds(group, mapping, *terms)
+                    if rows.issuer.iloc[0].casefold() != terms[0].casefold():
+                        raise ValueError("The issuer differs from the original market.")
+                    result[day] = rows
+                except ValueError as exc:
+                    result[day] = str(exc)
+            return result
+
+    return dict(history=sections(eligible), future=sections(dates > asof), asof=asof, digest=digest,
+                fields=list(raw), issuer=terms[0], currency=terms[1], market=terms[2])
 
 
 def _choose(a, b, field, options, message):

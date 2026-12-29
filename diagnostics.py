@@ -205,6 +205,25 @@ def change_label(series, name):
     return f"{change} ({change_unit(series)})"
 
 
+def issue_scatter(bonds, field, ylabel):
+    """One maturity axis for observed issue yields and both measures of price residual."""
+    axis = dict(type="time", name="Maturity date", nameLocation="middle", nameGap=32,
+                axisLabel=dict(formatter="{MMM} {yyyy}", hideOverlap=True))
+    figure = _axes(axis, ylabel, scale=True)
+    values = bonds[field] * (100 if field == "ytm" else 1)
+    # Keep identifiers and contractual dates as text in the tooltip, independent of browser timezone.
+    points = [dict(value=[d.value // 1_000_000, y],
+                   name=f"{issue} · {coupon:g}% · {d:%Y-%m-%d} · {ylabel} {y:.6g}")
+              for d, y, issue, coupon in zip(bonds.maturity_date, values, bonds.issue_id, bonds.coupon_pct)]
+    series = dict(type="scatter", data=points, symbol="diamond", symbolSize=10,
+                  itemStyle=dict(color=ACCENT))
+    if field != "ytm":
+        series["markLine"] = zero_line()
+        figure["yAxis"]["scale"] = False
+    figure.update(series=[series], tooltip=dict(trigger="item", confine=True, formatter="{b}"))
+    return figure
+
+
 def zero_line():
     return dict(symbol="none", z=0, label=dict(show=False), data=[dict(yAxis=0)],
                 lineStyle=dict(type="solid", color="#777", width=1))

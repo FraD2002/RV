@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import curves
 import data
 import diagnostics
 import execution
@@ -19,6 +20,8 @@ PAGES = {
     "sources": ("Data", "Sources",
         "Choose the market, instruments and dates used to estimate the principal components. Check "
         "the units and sampling frequency before continuing."),
+    "curves": ("Data", "Fitted Bond Curves",
+        "Estimate the curve shared by these bonds and examine how far each price lies from its fitted value."),
     "individual": ("Data", "Individual Series",
         "Inspect each series on the dates shared by the instruments. Check for gaps, unusual moves "
         "and inconsistent units."),
@@ -82,15 +85,16 @@ parse = st.cache_data(show_spinner=False)(data.parse_csv)
 
 def change_files(key):
     state.pop(key + "_columns", None)
+    if key == "curve":
+        drop_keys("curve_map_", "curve_market", "curve_effects", "curve_loss")
     if key == "pca":
         for setting in ("pca_currency", "pca_frequency", "pca_base", "pca_equal_time"):
             state.pop(setting, None)
 
 
-def source_columns(key, many, files=st):
-    """Keep local source selections separate for the panel and external relationships."""
+def source_files(key, many, files):
     available = data.local_files()
-    files_key, columns_key = key + "_files", key + "_columns"
+    files_key = key + "_files"
     previous = state.get(files_key)
     if previous:
         missing = [f for f in (previous if many else [previous]) if f not in available]
@@ -100,6 +104,12 @@ def source_columns(key, many, files=st):
     options: dict = dict(key=files_key, persist_state="session", on_change=change_files, args=(key,))
     names = (files.multiselect("CSV files", available, wrap=True, **options) if many
              else st.selectbox("CSV file", available, index=None, **options))
+    return names
+
+
+def source_columns(key, many, files=st):
+    """Keep local source selections separate for the panel and external relationships."""
+    names = source_files(key, many, files)
     if not names:
         return {}
     items = []
@@ -112,6 +122,7 @@ def source_columns(key, many, files=st):
     labels = [label for _, _, label in items]
     choices = {label if labels.count(label) == 1 else f"{label} ({file.name})": (file, pos)
                for file, pos, label in items}
+    columns_key = key + "_columns"
     old = state.get(columns_key)
     labels = list(choices)
     if old:
@@ -290,6 +301,69 @@ def sampled_date(label, dates, key):
                         key=key, persist_state="session", width=220)
 
 
+def analysis_period():
+    st.subheader("Analysis period")
+    with st.container(horizontal=True):
+        dates: dict = dict(min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
+                           format="YYYY-MM-DD", persist_state="session")
+        start = st.date_input("Start date", None, key="pca_start", **dates)
+        cutoff = st.date_input("End date (as of)", None, key="pca_asof",
+                               help="Only observations available by this date are used.", **dates)
+        mode = st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
+    if start and cutoff and start > cutoff:
+        raise ValueError("Start date must be on or before End date (as of).")
+    asof = pd.Timestamp(cutoff) if cutoff else None
+    return start, asof, mode
+
+
+def sampling(frequency):
+    if frequency:
+        state.pop("pca_frequency", None)
+    else:
+        frequency = st.selectbox("Source frequency", list(data.FREQUENCIES), index=None,
+                                 key="pca_frequency", persist_state="session") or ""
+    weekly = frequency == "Daily" and st.checkbox("Weekly sampling · last common observation by Friday",
+                                                 value=True, key="pca_weekly", persist_state="session")
+    return frequency, weekly
+
+
+def make_panel(common, future, meta, market, currency, mode, start, asof, frequency, weekly, identity, digests):
+    """Sample aligned levels and freeze the scale and cutoff for either source."""
+    if frequency in data.PERIOD and not common.index.to_period(data.PERIOD[frequency]).is_unique:
+        raise ValueError(f"Multiple observations per period. Check the {frequency.lower()} source frequency.")
+    levels = data.common_quotes(dict(common.items()), weekly=True) if weekly else common
+    if len(levels) < 2 + (mode == "Changes"):
+        raise ValueError("Choose a period with at least two usable PCA observations.")
+    later = data.common_quotes(future, weekly)
+    if weekly:
+        frequency = "Weekly"
+        end_week = levels.index[-1].to_period("W-FRI")
+        later = later[later.index.to_period("W-FRI") > end_week]
+        if levels.index[-1].day_of_week != 4 and pd.Period(asof, freq="W-FRI") == end_week:
+            st.caption("Partial final week · only common observations through the cutoff are included.")
+    base = None
+    if market in ("Commodities", "FX") and st.checkbox("Rebase to one", key="pca_rebase", persist_state="session"):
+        base = sampled_date("Common base date", levels.index, "pca_base")
+    levels, later, meta, unit = data.transform(levels, later, meta, market, base)
+    duplicates = levels.columns[levels.T.duplicated(keep=False)]
+    if len(duplicates):
+        raise ValueError("Duplicate series · " + ", ".join(duplicates))
+    sampling = "Weekly from daily quotes" if weekly else frequency or "Frequency unknown"
+    cutoff_note = f" · Decision cutoff {asof:%Y-%m-%d}" if asof != levels.index[-1] else ""
+    st.caption(f"{pca_period(levels, mode)} · {sampling}{cutoff_note}")
+    if (levels.index[-1] - levels.index[0]).days < 365:
+        st.caption("The selected period covers less than a year.")
+    signature = (identity, market, mode, currency, start, state.pca_asof, asof, frequency, weekly, base,
+                 tuple(meta.itertuples(name=None)))
+    equal = observation_clock(levels, frequency, signature)
+    if mode == "Changes" and not (frequency and (equal or data.regular(levels.index, frequency))):
+        raise ValueError("Changes require a frequency and regular intervals or equal observation time.")
+    return dict(levels=levels, later=later, mode=mode, market=market,
+                ordered=market in ("Yield curve", "Swap forwards"), frequency=frequency,
+                unit=unit, currency=currency, meta=meta, asof=asof, base=base, equal_time=equal,
+                identity=signature, digests=digests)
+
+
 def pca_sources():
     markets = ["Yield curve", "Swap forwards", "Volatility surface", "Sovereign CDS", "Commodities", "FX", "Other"]
     try:
@@ -305,17 +379,7 @@ def pca_sources():
         meta, currency = instrument_table(selected, market)
         lookup = {(f.name, f.labels[i]): (f, i) for f, i in selected.values()}
         columns = {row.Index: lookup[row.File, row.Column] for row in meta.itertuples()}
-        st.subheader("Analysis period")
-        with st.container(horizontal=True):
-            dates: dict = dict(min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
-                               format="YYYY-MM-DD", persist_state="session")
-            start = st.date_input("Start date", None, key="pca_start", **dates)
-            cutoff = st.date_input("End date (as of)", None, key="pca_asof",
-                                   help="Only observations available by this date are used.", **dates)
-            mode = st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
-        if start and cutoff and start > cutoff:
-            raise ValueError("Start date must be on or before End date (as of).")
-        asof = pd.Timestamp(cutoff) if cutoff else None
+        start, asof, mode = analysis_period()
         result = quote_history(columns, meta.Unit, asof, "pca", start)
         if result is None:
             return None
@@ -337,39 +401,11 @@ def pca_sources():
         observed = set(schedules.values()) - {""}
         if len(observed) > 1:
             raise ValueError("Different source frequencies · " + ", ".join(f"{k} {v}" for k, v in schedules.items()))
-        frequency = next(iter(observed), "")
-        if frequency:
-            state.pop("pca_frequency", None)
-        else:
-            frequency = st.selectbox("Source frequency", list(data.FREQUENCIES), index=None,
-                                     key="pca_frequency", persist_state="session") or ""
-        weekly = frequency == "Daily" and st.checkbox("Weekly sampling · last common observation by Friday",
-                                                     value=True, key="pca_weekly", persist_state="session")
-        if frequency in data.PERIOD:
-            if any(not s.index.to_period(data.PERIOD[frequency]).is_unique for s in series.values()):
-                raise ValueError(f"Multiple observations per period. Check the {frequency.lower()} source frequency.")
-        levels = data.common_quotes(series, True) if weekly else common
-        if len(levels) < 2 + (mode == "Changes"):
-            raise ValueError("Choose a period with at least two usable PCA observations.")
-        later = data.common_quotes(future, weekly)
-        if weekly:
-            frequency = "Weekly"
-            end_week = levels.index[-1].to_period("W-FRI")
-            later = later[later.index.to_period("W-FRI") > end_week]
-            if levels.index[-1].day_of_week != 4 and pd.Period(asof, freq="W-FRI") == end_week:
-                st.caption("Partial final week · only common observations through the cutoff are included.")
-        base = None
-        if market in ("Commodities", "FX") and st.checkbox("Rebase to one", key="pca_rebase", persist_state="session"):
-            base = sampled_date("Common base date", levels.index, "pca_base")
-        levels, later, meta, unit = data.transform(levels, later, meta, market, base)
+        frequency, weekly = sampling(next(iter(observed), ""))
+        panel = make_panel(common, future, meta, market, currency, mode, start, asof, frequency, weekly, identity, digests)
+        meta, base = panel["meta"], panel["base"]
         with summary:
-            instrument_summary(meta, currency, unit)
-        duplicates = levels.columns[levels.T.duplicated(keep=False)]
-        if len(duplicates):
-            raise ValueError("Duplicate series · " + ", ".join(duplicates))
-        sampling = "Weekly from daily quotes" if weekly else frequency or "Frequency unknown"
-        cutoff_note = f" · Decision cutoff {asof:%Y-%m-%d}" if asof != levels.index[-1] else ""
-        st.caption(f"{pca_period(levels, mode)} · {sampling}{cutoff_note}")
+            instrument_summary(meta, currency, panel["unit"])
         with st.expander("Source details"):
             st.caption(f"{len(common):,} exact common dates before sampling · "
                        f"{details.Excluded.sum():,} source quotes excluded before alignment")
@@ -379,19 +415,296 @@ def pca_sources():
                 st.caption(f"Base quotes on {base:%Y-%m-%d} · scale applies after quote direction.")
             st.dataframe(meta.drop(columns=["Maturity", "Expiry", "Underlying", "Start", "End"], errors="ignore"),
                          alt="Original file and column identifiers with fixed quote conversions")
-        if (levels.index[-1] - levels.index[0]).days < 365:
-            st.caption("The selected period covers less than a year.")
-        signature = (identity, market, mode, currency, start, cutoff, asof, frequency, weekly, base,
-                     tuple(meta.itertuples(name=None)))
-        equal = observation_clock(levels, frequency, signature)
-        if mode == "Changes" and not (frequency and (equal or data.regular(levels.index, frequency))):
-            raise ValueError("Changes require a frequency and regular intervals or equal observation time.")
-        return dict(levels=levels, later=later, mode=mode, market=market,
-                    ordered=market in ("Yield curve", "Swap forwards"), frequency=frequency,
-                    unit=unit, currency=currency, meta=meta, asof=asof, base=base, equal_time=equal,
-                    identity=signature, digests=digests)
+        return panel
     except (OSError, ValueError) as exc:
         st.warning(str(exc))
+
+
+def bond_mapping(columns):
+    fields = data.bond_fields(columns)
+    mapping = {}
+    if not any(k in fields for k in ("clean_price", "dirty_price")):
+        fields.setdefault("price", [])
+    for key in dict.fromkeys([*data.BOND_REQUIRED, *fields]):
+        choices = fields.get(key, [])
+        label = key.replace("_", " ").capitalize()
+        column = choices[0] if len(choices) == 1 else st.selectbox(
+            f"{label} column", choices or list(columns), index=None, key="curve_map_" + key, persist_state="session")
+        if key == "price":
+            basis = st.selectbox("Price convention", ["Dirty", "Clean"], index=None,
+                                 key="curve_map_basis", persist_state="session")
+            if not basis:
+                return
+            key = basis.lower() + "_price"
+        if key in mapping:
+            raise ValueError(f"Supply just one {label.lower()} column for each price convention.")
+        mapping[key] = column
+    if all(mapping.values()):
+        if len(set(mapping.values())) != len(mapping):
+            raise ValueError("Map each column only once.")
+        return mapping
+
+
+def bond_sources():
+    with st.expander("Bond input guide"):
+        st.caption("Use one row per quote date and issue. Supply ISO dates (YYYY-MM-DD), an explicit settlement "
+                   "date and prices per 100 face. Enter annual coupons in percent, e.g. 2.625, and payments per year.")
+        st.code("quote_date,issue_id,settlement_date,maturity_date,coupon_pct,frequency,dirty_price", language="csv")
+        st.caption("Choose one sovereign market for all files. Use regular nominal bullets with annual German "
+                   "or semiannual US coupons. Supply original schedule dates for reopenings. Irregular periods and "
+                   "separate ex-coupon rules are unsupported. For clean_price, supply accrued or use Actual/Actual "
+                   "ICMA. The default quote_precision is 0.001 per 100.")
+        st.caption("Optional fields include available_date, issue_date, amount_outstanding_bn, "
+                   "deliverable_<contract> (1 or 0) and positive price_variance. Use values known on each date.")
+    files = source_files("curve", True, st)
+    if not files:
+        return
+    frames, digests = [], {}
+    for name in files:
+        content = data.read_local(name)
+        digests[name] = data.sha256(content).hexdigest()
+        frame = data.bond_csv(content)
+        if frames and set(frame) != set(frames[0]):
+            raise ValueError("Select files with the same bond columns.")
+        frames.append(frame)
+    frame = pd.concat(frames, ignore_index=True)
+    mapping = bond_mapping(frame.columns)
+    if not mapping:
+        return
+    market = None
+    if "market" not in mapping:
+        market = st.selectbox("Market convention", list(curves.FREQUENCY), index=None,
+                              key="curve_market", persist_state="session")
+        if not market:
+            return
+    start, asof, mode = analysis_period()
+    source = data.bond_history(frame, mapping, market, None, market, start, asof)
+    dates = pd.DatetimeIndex(source["history"])
+    frequency, weekly = sampling(data.source_frequency(dates)) if len(dates) > 1 else ("", False)
+    st.caption(f"{source['issuer']} · {source['currency']} · {len(dates):,} quote dates · "
+               + ("Publication dates supplied." if "available_date" in mapping else "Same-day availability assumed."))
+    years = st.multiselect("Constant maturities", range(1, 36), default=[2, 5, 7, 10], format_func=tenor,
+                           key="curve_years", persist_state="session",
+                           help="Output maturities only. All eligible issues enter each fit.")
+    if not years:
+        st.info("Choose at least one output maturity.")
+        return
+    columns = tuple((k, mapping[k]) for k in source["fields"])
+    identity = (tuple(files), columns, source["digest"], source["market"], source["issuer"],
+                source["currency"], start, asof)
+    return dict(source, identity=identity, digests=digests, start=start, mode=mode,
+                frequency=frequency, weekly=weekly, years=tuple(sorted(years)))
+
+
+def clear_curves():
+    drop_keys("curve_result", "curve_rates", "curve_later")
+    reset_panel()
+
+
+def load_bonds():
+    previous = state.get("curve_source", {})
+    try:
+        source = bond_sources()
+    except (OSError, ValueError) as exc:
+        state.pop("curve_source", None)
+        clear_curves()
+        st.warning(str(exc))
+        return
+    if not source or previous.get("identity") != source["identity"]:
+        clear_curves()
+        if not source:
+            state.pop("curve_source", None)
+            return
+        state.pop("curve_date", None)
+        if set(state.get("curve_effects", ())) - set(source["fields"]):
+            state.pop("curve_effects", None)
+            st.warning("An issue effect is no longer available. Review the fit settings.")
+    elif any(previous[k] != source[k] for k in ("mode", "frequency", "weekly", "years")):
+        reset_panel()
+        if previous["years"] != source["years"]:
+            drop_keys("curve_rates", "curve_later_rates")
+    state.curve_source = source
+    if previous.get("digests") != source["digests"]:
+        drop_keys("curve_later")
+        if "panel" in state:
+            # Only later rows changed. Rebuild the overlay without touching the historical basis.
+            state.panel["later"] = state.panel["levels"].iloc[:0]
+            state.panel["digests"] = source["digests"]
+            state.page = "curves"
+            st.rerun()
+
+
+def effect_label(name):
+    if name == "issue_date":
+        return "Issue age"
+    if name == "amount_outstanding_bn":
+        return "Amount outstanding"
+    return "Deliverable · " + name.removeprefix("deliverable_").replace("_", " ").upper()
+
+
+def fit_settings(source, rows):
+    fields = source["fields"]
+    baskets = [k for k in fields if k.startswith("deliverable_")]
+    options = [k for k in ("amount_outstanding_bn", "issue_date", *baskets) if k in fields]
+    losses = curves.LOSSES[:2]
+    if "price_variance" in fields and all(isinstance(s, str) or s.price_variance.fillna(0).gt(0).all()
+                                          for s in source["history"].values()):
+        losses = curves.LOSSES
+    caption = st.empty()
+    settings: dict = dict(on_change=clear_curves, persist_state="session")
+    with st.expander("Fit settings"):
+        knots = st.text_input("Spline knots (years)", ", ".join(map(str, curves.KNOTS)), key="curve_knots", **settings)
+        loss = st.selectbox("Loss", losses, key="curve_loss", **settings)
+        limit = st.checkbox("Exclude maturities below one year", True, key="curve_minimum", **settings)
+        effects = st.multiselect("Issue effects", options, format_func=effect_label, key="curve_effects",
+                                 **settings) if options else []
+        st.caption("Natural cubic spline of −log D(t) on ACT/365 fixed payment times. No extrapolation. "
+                   "Coupons follow Actual/Actual ICMA with following business-day payments.")
+        if baskets and isinstance(rows, pd.DataFrame):
+            st.dataframe(rows[["issue_id", *baskets]].rename(columns={"issue_id": "Issue", **{
+                k: k.removeprefix("deliverable_").upper() for k in baskets}}), hide_index=True, placeholder="—",
+                alt="Dated futures basket eligibility by issue, 1 eligible, 0 ineligible, blank unknown")
+    spec = " · ".join(map(effect_label, effects)) or "Curve only"
+    caption.caption(f"{spec} · {loss}")
+    return int(limit), knots, tuple(effects), loss
+
+
+def show_valuations(result, currency):
+    bonds = result["bonds"]
+    st.subheader("Regression residuals")
+    for field, unit in (("residual", f"{currency} per 100"), ("residual_bp", "bp")):
+        figure = diagnostics.issue_scatter(bonds, field, f"Price residual ({unit})")
+        pca_chart(figure, f"Observed less fitted price by maturity in {unit}", key="curve_" + field)
+        st.caption(f"Mean absolute residual · {bonds[field].abs().mean():.5g} {unit}")
+    coefficients = result["coefficients"]
+    if not coefficients.empty:
+        st.subheader("Regression coefficients")
+        units = {"amount_outstanding_bn": f"{currency} per 100 per billion", "issue_date": f"{currency} per 100 per year"}
+        table = [[effect_label(k), f"{v:+.6g} {units.get(k, 'bp')}"] for k, v in coefficients.items()]
+        st.dataframe(pd.DataFrame(table, columns=["Independent variable", "Coefficient estimate"]),
+                     hide_index=True, alt="Jointly estimated price effects and delivery premia")
+    with st.expander("Bond valuations"):
+        st.caption(f"Prices and BPV in {currency} per 100. Positive price residuals indicate richness. "
+                   "The issue spread is observed minus fitted yield. A rich issue can remain rich.")
+        labels = {"issue_id": "Issue", "maturity_date": "Maturity", "coupon_pct": "Coupon (%)",
+                  "dirty_price": "Observed dirty", "common_price": "Common value", "premium": "Issue effect",
+                  "fitted_price": "Fitted dirty", "residual": "Price residual", "bpv": "BPV",
+                  "residual_bp": "Residual (bp)", "status": "Status", "ytm": "Observed YTM (%)",
+                  "fitted_ytm": "Fitted YTM (%)", "spread_bp": "Issue spread (bp)"}
+        table = bonds[list(labels)].copy()
+        table[["ytm", "fitted_ytm"]] *= 100
+        st.dataframe(table.rename(columns=labels), hide_index=True,
+                     alt="Issue prices, fitted values, residuals, yields and observed less fitted yields")
+        st.caption(f"Objective {result['objective']:.6g} · Joint rank {result['rank']} · "
+                   f"Scaled condition number {result['condition']:.5g}")
+
+
+def curve_panel(source, rates):
+    mode, years = source["mode"], source["years"]
+    if len(years) < 2 or len(rates) < 2 + (mode == "Changes"):
+        st.caption("PCA needs at least two maturities and two common observations after sampling and differencing.")
+        return
+    meta = pd.DataFrame({"File": "Fitted curve", "Column": rates.columns, "Unit": "decimal", "Maturity": years},
+                        index=rates.columns.rename("Label"))
+    meta = data.coordinates(meta, "Yield curve")
+    result = state.curve_result
+    if "curve_later" not in state:
+        state.curve_later = curves.fit_history(source["future"], source["market"], *result["settings"])
+    if "curve_later_rates" not in state:
+        state.curve_later_rates = curves.par_history(state.curve_later, years, source["market"])
+    later, errors = state.curve_later_rates
+    if errors:
+        with st.expander(f"Unavailable later observations · {len(errors)}"):
+            for day, problem in errors.items():
+                st.caption(f"{day:%Y-%m-%d} · {problem}")
+    future = dict(later.dropna().items())
+    return make_panel(rates, future, meta, "Yield curve", source["currency"], mode, source["start"], source["asof"],
+                      source["frequency"], source["weekly"], (source["identity"], result["settings"]), source["digests"])
+
+
+def show_benchmarks(source, day):
+    st.subheader("Constant-maturity par yields")
+    if "curve_rates" not in state:
+        state.curve_rates = curves.par_history(state.curve_result["history"], source["years"], source["market"])
+    rates, errors = state.curve_rates
+    if day in errors and "error" not in state.curve_result["history"][day]:
+        st.warning(errors[day])
+    if rates.loc[day].notna().any():
+        table = pd.DataFrame({"Maturity": rates.columns, "Par yield (%)": 100 * rates.loc[day]})
+        st.dataframe(table, hide_index=True, placeholder="—",
+                     column_config={"Par yield (%)": st.column_config.NumberColumn(format="%.6f")},
+                     alt="Annual par yields of new constant-maturity bonds, excluding issue effects")
+    valid = rates.dropna()
+    if not valid.empty:
+        st.caption(f"{len(valid):,} usable dates · {short_dates(valid.index[0], valid.index[-1])} · "
+                   f"Decision cutoff {source['asof']:%Y-%m-%d}")
+    if errors:
+        with st.expander(f"Failed or incomplete dates · {len(errors)}"):
+            for failed, message in errors.items():
+                if source["weekly"]:
+                    week = failed.to_period("W-FRI")
+                    selected = valid.index[valid.index.to_period("W-FRI") == week]
+                    message += (f" · Weekly quote {selected[-1]:%Y-%m-%d}" if len(selected) else " · No weekly quote")
+                st.text(f"{failed:%Y-%m-%d} · {message}")
+    try:
+        panel = curve_panel(source, valid)
+    except ValueError as exc:
+        st.warning(str(exc))
+        panel = None
+    use = st.button("Use for PCA", key="curve_use", disabled=panel is None)
+    if use or "panel" in state:
+        load_pca(panel)
+    if use:
+        state.page = "individual"
+        st.rerun()
+
+
+def show_curves(source):
+    history, market, currency = source["history"], source["market"], source["currency"]
+    day = sampled_date("Quote date", list(history)[::-1], "curve_date")
+    rows = history[day]
+    observed = st.container()
+    minimum, text, effects, loss = fit_settings(source, rows)
+    with observed:
+        current = (state.curve_result["history"][day] if "curve_result" in state
+                   else curves.cross_section(rows, market, minimum))
+        bonds = current.get("bonds", pd.DataFrame())
+        label = f"{source['issuer']} · {currency} · {len(bonds)} eligible issues"
+        if not bonds.empty:
+            label += f" · Settlement {bonds.settlement_date.iloc[0]:%Y-%m-%d} · Available {bonds.available_date.max():%Y-%m-%d}"
+        st.caption(label)
+        if current.get("excluded"):
+            with st.expander(f"Excluded issues · {len(current['excluded'])}"):
+                st.text("\n".join(current["excluded"]))
+        if not bonds.empty:
+            st.subheader("Bond yields")
+            pca_chart(diagnostics.issue_scatter(bonds, "ytm", "Yield to maturity (%)"),
+                      "Individual observed yields in percent by contractual maturity", key="curve_yields")
+    try:
+        knots = tuple(curves.knot_grid([n.strip() for n in text.split(",")]))
+    except ValueError:
+        st.warning("Enter increasing, comma-separated knots in years, beginning at zero.")
+        return
+    if st.button("Fit curve" if len(history) == 1 else "Fit curves", type="primary", key="curve_run"):
+        clear_curves()
+        settings = (minimum, knots, effects, loss)
+        progress = st.progress(0., text="Fitting dated curves…") if len(history) > 1 else None
+        try:
+            fitted = curves.fit_history(history, market, *settings, progress=progress.progress if progress else None)
+        finally:
+            if progress:
+                progress.empty()
+        state.curve_result = dict(history=fitted, settings=settings)
+        current = fitted[day]
+    if "error" in current:
+        st.warning(f"{day:%Y-%m-%d} · {current['error']}")
+    if "curve_result" not in state:
+        return
+    if "error" not in current:
+        for warning in current["warnings"]:
+            st.warning(warning)
+        show_valuations(current, currency)
+    show_benchmarks(source, day)
 
 
 def drop_keys(*prefixes):
@@ -493,6 +806,8 @@ def title(key):
 def header():
     _, _, help_text = PAGES[page]
     panel = state.get("panel", {})
+    if page == "sources" and state.route == "bonds":
+        help_text = "Choose a single government bond market and supply dated prices and terms per 100 face."
     if panel.get("mode") == "Changes":
         if page == "idea":
             help_text = ("Choose a shock one standard deviation above or below the factor’s sample mean. "
@@ -505,6 +820,8 @@ def header():
         help_text = help_text.replace("yields", "quotes").replace("curve reconstructed", "quotes reconstructed")
     with st.container(horizontal=True, vertical_alignment="center", wrap=False, key="page_header"):
         st.title(title(page))
+        if page == "sources":
+            st.button("Change source", key="change_source", type="tertiary", on_click=state.clear)
         # Native disclosure supports touch and keyboard without a Python rerun.
         st.html(f"""
             <style>
@@ -530,7 +847,7 @@ def position_label(draft):
 
 
 def context_line():
-    if page == "sources" or "panel" not in state:
+    if page in ("sources", "curves") or "panel" not in state:
         return
     panel = state.panel
     if page == "maturities" and (view := complete_view()):
@@ -568,7 +885,11 @@ def context_line():
 def locked(key, reason):
     if key == "sources":
         return None
+    if key == "curves":
+        return None if "curve_source" in state else "Select bond prices and terms on Sources."
     if "panel" not in state:
+        if state.route == "bonds":
+            return "Use the constant-maturity par yields for PCA on Fitted Bond Curves."
         return "Select at least two comparable series on Sources."
     if key == "hedge":
         view = complete_view()
@@ -597,6 +918,8 @@ def sidebar(reason):
     with st.sidebar.container(gap=None):
         section = None
         for key, (group, *_) in PAGES.items():
+            if key == "curves" and state.route != "bonds":
+                continue
             if group != section:
                 st.space(8)
                 st.markdown(f"**{group}**")
@@ -1287,9 +1610,13 @@ def show_residuals(panel, b):
             maturity_table(panel, b, view, date)
         leg_input(panel, view)
 
-    with st.expander("Observed and reconstructed quotes", key="pc_curves", on_change="rerun") as curves:
-        if curves.open:
+    generated = state.route == "bonds"
+    heading = "Input par yields and PCA reconstruction" if generated else "Observed and reconstructed quotes"
+    with st.expander(heading, key="pc_curves", on_change="rerun") as curves_view:
+        if curves_view.open:
             values = pd.DataFrame({"Observed": x.loc[date], "Reconstructed": fitted.loc[date]})
+            if generated:
+                values.columns = ["Input par yield changes" if b["changes"] else "Input par yields", "PCA reconstruction"]
             label = "Yield" if panel["market"] == "Yield curve" else "Quote"
             if b["changes"]:
                 label += " change"
@@ -1978,12 +2305,13 @@ def correlation_matrix(matrix, alt):
 def show_individual(panel):
     levels = panel["levels"]
     if panel["market"] == "Yield curve":
-        st.subheader("Observed yield curve")
+        heading = "Constant-maturity par yields" if state.route == "bonds" else "Observed yield curve"
+        st.subheader(heading)
         date = sampled_date("Curve date", levels.index[::-1], "pc_curve_date")
         years = panel["meta"].Maturity
         yields = levels.loc[date, years.index] / 100
         curve = diagnostics.observed_curve(years, yields, years.map(tenor))
-        pca_chart(curve, f"Observed yields in percent on {date:%Y-%m-%d}", 245, key="pc_observed_curve")
+        pca_chart(curve, f"{heading} in percent on {date:%Y-%m-%d}", 245, key="pc_observed_curve")
     name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
     show_history(describe_position(levels[name].copy(), panel))
     with st.expander("Correlation matrix", key="pc_correlations", on_change="rerun") as correlations:
@@ -2624,8 +2952,7 @@ def files_changed(digests):
         return True
 
 
-def load_pca():
-    panel = pca_sources()
+def load_pca(panel):
     old = state.get("panel")
     if panel is None or old is None or panel["identity"] != old["identity"]:
         reset_panel()
@@ -2645,7 +2972,8 @@ def refresh_inputs():
     # Changed files must be read by the page which owns the parsing choices.
     if page == "sources":
         return
-    if "panel" in state and files_changed(state.panel["digests"]):
+    source = state.get("curve_source") if state.route == "bonds" else state.get("panel")
+    if source and files_changed(source["digests"]):
         state.page = "sources"
         st.rerun()
     hedge = state.get("draft", {}).get("hedge")
@@ -2664,7 +2992,13 @@ def show_research(sample):
 
 def render_page():
     if page == "sources":
-        load_pca()
+        if state.route == "bonds":
+            load_bonds()
+        else:
+            load_pca(pca_sources())
+        return
+    if page == "curves":
+        show_curves(state.curve_source)
         return
     panel = state.panel
     if page == "individual":
@@ -2699,7 +3033,9 @@ def render_page():
 
 
 def next_page():
-    if page == "idea":
+    if page == "sources" and state.route == "bonds":
+        forward("curves")
+    elif page == "idea":
         view = complete_view()
         if view:
             forward("hedge" if view == EXISTING else "maturities")
@@ -2721,6 +3057,18 @@ def next_page():
 
 
 st.set_page_config(page_title="Relative Value · PCA & Mean Reversion", layout="wide")
+if "route" not in state:
+    with st.container(width=1050):
+        st.title("Relative Value")
+        left, right = st.columns(2)
+        left.button("Use an existing yield curve", key="existing_yields", width="stretch",
+                    on_click=state.update, kwargs={"route": "existing"})
+        left.caption("Load constant-maturity yields or other market series.")
+        right.button("Fit a yield curve", key="fit_yields", width="stretch",
+                     on_click=state.update, kwargs={"route": "bonds"})
+        right.caption("Estimate a curve from individual government bond prices.")
+    st.stop()
+
 page = state.setdefault("page", "sources")
 refresh_inputs()
 with st.container(width=1050):
