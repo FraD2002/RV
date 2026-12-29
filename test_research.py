@@ -1,11 +1,13 @@
 import math
 import unittest
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from openpyxl import Workbook
 from statsmodels.datasets import macrodata
 from streamlit.testing.v1 import AppTest
 
@@ -94,6 +96,152 @@ def observed(chart):
     return pd.Series(frame.value.to_numpy(), index=pd.to_datetime(frame.iloc[:, 0], unit="ms"))
 
 
+class BondSourceChecks(unittest.TestCase):
+    @staticmethod
+    def history(rows, market="US Treasury", **settings):
+        return data.bond_history(rows, {c: c for c in rows}, market, None, market, **settings)
+
+    def test_equivalent_layouts(self):
+        quotes = CurveRouteChecks.quotes(["2024-03-04"])
+        baseline = data.bond_csv(quotes.to_csv(index=False).encode())
+        vendor = quotes.rename(columns={"quote_date": "Date", "issue_id": "CUSIP", "frequency": "Freq",
+                                        "maturity_date": "Maturity", "coupon_pct": "Coupon %", "dirty_price": "Full Price"})
+        inputs = [data.read_table(df.to_csv(index=False).encode(), "source.csv")
+                  for df in (quotes.iloc[:4], vendor.iloc[4:])]
+        parts = [data.map_bonds(f, data.bond_layout(f)["mapping"], coupon_unit="Percent") for f in inputs]
+        mapped = data.prepare_bonds(pd.concat(parts), "US Treasury")
+        day = pd.Timestamp("2024-03-04")
+        expected = self.history(baseline)["history"][day]
+        actual = self.history(mapped)["history"][day]
+        pd.testing.assert_frame_equal(actual[expected.columns], expected, check_dtype=False)
+        fits = []
+        for rows in (expected, actual):
+            eligible, excluded = curves.prepare(rows, "US Treasury")
+            self.assertFalse(excluded)
+            fits.append(curves.fit(eligible, (0, 2, 5, 7, 12)))
+        np.testing.assert_allclose(fits[0]["bonds"].fitted_price, fits[1]["bonds"].fitted_price)
+        np.testing.assert_allclose(*[[curves.par_rate(fit["spline"], *curves.benchmark(day, y, "US Treasury"))
+                                     for y in (2, 5, 7, 10)] for fit in fits])
+
+    def test_dated_german_workbook(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "07.12.2012"
+        sheet.append(["Bundesbank", date(2012, 12, 7)])
+        sheet.append(["ISIN", None, None, "Typ", "Fälligkeit", "Kupon", "Kurs", "Dirty price", "Volumen Mio EUR"])
+        sheet.append(["DE", 113529, 1, "Bund", date(2016, 1, 4), .035, 110.735, 114.0054918, 12000])
+        sheet["F3"].number_format = "0.00%"
+        sheet.append(["Quelle: Deutsche Bundesbank"])
+        stream = BytesIO()
+        book.save(stream)
+        frame = data.read_table(stream.getvalue(), "book.xlsx", sheet.title)
+        info = data.bond_layout(frame)
+        self.assertEqual(info["source"], "Bundesbank")
+        day, origin = data.snapshot_date(frame, "book.xlsx", sheet.title, info["date_format"])
+        self.assertEqual(day, pd.Timestamp("2012-12-07"))
+        self.assertIn("title", origin)
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            data.snapshot_date(frame, "book.xlsx", "08.12.2012", "Day first")
+        with self.assertRaisesRegex(ValueError, "Excel percentage"):
+            data.map_bonds(frame, info["mapping"], quote_date=day, coupon_unit="Percent")
+        mapped = data.map_bonds(frame, info["mapping"], quote_date=day, coupon_unit=info["coupon_unit"])
+        with self.assertRaisesRegex(ValueError, "settlement"):
+            data.prepare_bonds(mapped, info["market"])
+        rows = data.prepare_bonds(mapped, info["market"], settlement_date="2012-12-11")
+        row = self.history(rows, info["market"])["history"][day].iloc[0]
+        self.assertEqual((row.issue_id, row.frequency, row.issue_volume_bn), ("DE0001135291", 1, 12))
+        np.testing.assert_allclose([row.coupon_pct, row.clean_price, row.dirty_price], [3.5, 110.735, 114.0054918])
+
+    def test_fedinvest_price_choice(self):
+        frame = data.read_table(b"001234567,NOTE,0.02625,04/05/2030,99.1,99.2,99.3\n"
+                                b"912345678,TIPS,0.01,01/10/2030,98,99,100", "daily.txt")
+        info = data.bond_layout(frame)
+        self.assertEqual(info["source"], "FedInvest")
+        info["mapping"][info["prices"][2]] = "price"
+        settings = dict(quote_date="2024-04-04", coupon_unit=info["coupon_unit"], date_format=info["date_format"])
+        with self.assertRaisesRegex(ValueError, "clean or dirty"):
+            data.map_bonds(frame, info["mapping"], **settings)
+        mapped = data.map_bonds(frame, info["mapping"], price_basis="dirty_price", **settings)
+        rows = data.prepare_bonds(mapped, info["market"], settlement_date="2024-04-05")
+        bonds, excluded = curves.prepare(next(iter(self.history(rows)["history"].values())), info["market"])
+        self.assertEqual(len(excluded), 1)
+        self.assertEqual(bonds.issue_id.tolist(), ["001234567"])
+        self.assertEqual(bonds.maturity_date.iloc[0], pd.Timestamp("2030-04-05"))
+        np.testing.assert_allclose([bonds.coupon_pct.iloc[0], bonds.dirty_price.iloc[0]], [2.625, 99.3])
+
+    def test_terms_by_issue_and_availability(self):
+        frame = data.read_table(b"Date,Settlement,000,001\n2024-01-03,2024-01-05,99,100\n"
+                                b"2024-01-04,2024-01-08,101,102\n2024-01-05,2024-01-09,103,104", "prices.csv")
+        prices = data.map_bonds(frame, data.bond_layout(frame)["mapping"], price_basis="dirty_price")
+        frame = data.read_table(b"CUSIP,Coupon %,Maturity,Issue Date,Original Issue Date,Published,Outstanding bn\n"
+                                b"000,3,2037-01-31,2024-01-01,2024-01-01,2024-01-01,10\n"
+                                b"001,4,2037-01-31,2024-01-01,2024-01-01,2024-01-01,20\n"
+                                b"001,4,2037-01-31,2024-01-04,2024-01-01,2024-01-05,30", "terms.csv")
+        terms = data.map_bonds(frame, data.bond_layout(frame, True)["mapping"], terms=True, coupon_unit="Percent")
+        def join(updates):
+            return self.history(data.prepare_bonds(prices, "US Treasury", terms=updates))["history"]
+        history = join(pd.concat([terms, terms]))
+        for day, expected in zip(history.values(), [20, 20, 30]):
+            self.assertEqual(day.amount_outstanding_bn.tolist(), [10, expected])
+            self.assertEqual(day.issue_date.nunique(), 1)
+        self.assertIn("Missing", next(iter(join(terms.iloc[[0, 2]]).values())))
+        conflict = terms.iloc[[2]].assign(coupon_pct="5")
+        history = join(pd.concat([terms, conflict]))
+        self.assertIsInstance(history[pd.Timestamp("2024-01-04")], pd.DataFrame)
+        self.assertIn("Conflicting", history[pd.Timestamp("2024-01-05")])
+
+    def test_mixed_files_missing_fields_and_unreleased_rows(self):
+        day = pd.Timestamp("2024-01-03")
+
+        def mapped(text, terms=False):
+            frame = data.read_table(text, "input.csv")
+            return data.map_bonds(frame, data.bond_layout(frame, terms)["mapping"], terms=terms,
+                                  coupon_unit="Percent", asof=day)
+
+        inline = mapped(b"Date,ID,Settlement,Maturity,Coupon %,Dirty\n"
+                        b"2024-01-03,001,2024-01-05,2032-01-31,3,101")
+        prices = mapped(b"Date,ID,Settlement,Dirty,Market,Currency,Published\n"
+                        b"2024-01-03,002,2024-01-05,100,US,USD,2024-01-03\n"
+                        b"bad,003,2024-01-07,98,DE,EUR,2024-01-10")
+        terms = mapped(b"ID,Published,Maturity,Coupon %\n002,2024-01-02,2031-02-14,4\n"
+                       b",2024-01-08,2031-02-14,6", True)
+        quotes = data.prepare_bonds(pd.concat([inline, prices]), "US Treasury", terms=terms)
+        rows = self.history(quotes, asof=day)["history"][day]
+        self.assertEqual(rows.coupon_pct.tolist(), [3, 4])
+        self.assertEqual(rows.currency.tolist(), ["USD", "USD"])
+
+
+    def test_future_only_invalid_data(self):
+        frame = data.read_table(b"Date,ID,Maturity,Coupon %,Dirty,Settlement\n"
+                                b"2024-01-03,001,2032-01-31,4,98,2024-01-04\n"
+                                b"2024-01-04,002,2032-01-31,4,99,2024-01-05", "input.csv")
+        asof = pd.Timestamp("2024-01-03")
+        def source():
+            rows = data.map_bonds(frame, data.bond_layout(frame)["mapping"], source="input.csv",
+                                  asof=asof, coupon_unit="Percent")
+            return self.history(data.prepare_bonds(rows, "US Treasury"), asof=asof)
+        baseline = source()
+        frame["deliverable_mar"] = ["", "1"]
+        for field, value in [("Dirty", "101-22"), ("ID", "")]:
+            frame.at[3, field] = value
+            result = source()
+            self.assertEqual(result["digest"], baseline["digest"])
+            self.assertIn("input.csv, row 3", next(iter(result["future"].values())))
+
+    def test_published_revisions_and_conventions(self):
+        frame = data.read_table(b"Date,Published,CUSIP,Coupon,Dirty\n"
+                                b"04/05/2018,2018-05-08,001,3.5%,98\n"
+                                b"04/17/2018,2019-01-02,002,3.5%,99", "history.csv")
+        mapping = data.bond_layout(frame)["mapping"]
+        with self.assertRaises(data.Ambiguous):
+            data.bond_quote_dates(frame, mapping, asof=pd.Timestamp("2018-12-31"))
+        with self.assertRaisesRegex(ValueError, "Choose Percent"):
+            data.map_bonds(frame, mapping, coupon_unit="Decimal")
+        with self.assertRaisesRegex(ValueError, "observed bond price"):
+            data.map_bonds(frame.rename(columns={"Dirty": "Yield"}), {"Date": "quote_date", "Yield": "wide_price"},
+                           price_basis="clean_price")
+
+
 class CurveRouteChecks(unittest.TestCase):
     def setUp(self):
         def read(name):
@@ -170,10 +318,87 @@ class CurveRouteChecks(unittest.TestCase):
         self.assertIn("Outside", missing[days[0]])
         pd.testing.assert_frame_equal(wide[["2Y", "5Y"]], rates)
 
+    def test_interpreted_snapshot_and_mapping_edits(self):
+        self.files["daily.txt"] = b"001234567,NOTE,0.02625,04/05/2030,99.1,99.2,99.3"
+        app = fresh()
+        click(app, "fit_yields")
+        app.multiselect(key="curve_files").set_value(["daily.txt"]).run()
+        self.assertEqual(app.selectbox(key="curve_market").value, "US Treasury")
+        self.assertNotIn("curve_source", app.session_state)
+        app.date_input[0].set_value(date(2024, 4, 4))
+        editor = app.data_editor[0].key
+        app.session_state[editor] = {"edited_rows": {6: {"Use as": "Price"}}, "added_rows": [], "deleted_rows": []}
+        app.run()
+        select(app, "Price basis", "Dirty")
+        self.assertNotIn("curve_source", app.session_state)
+        next(w for w in app.date_input if w.label.startswith("Settlement date")).set_value(date(2024, 4, 5)).run()
+        self.assertNotIn("pca_mode", [w.key for w in app.selectbox])
+        app.segmented_control(key="curve_preview_format").set_value("Interpreted").run()
+        row = app.dataframe[0].value.iloc[0]
+        self.assertEqual((row["Issue ID"], row["Maturity date"]), ("001234567", "2030-04-05"))
+        np.testing.assert_allclose([float(row["Annual coupon (%)"]), float(row["Dirty price"])], [2.625, 99.3])
+        click(app, "next_curves")
+        click(app, "sources")
+        self.assertFalse(app.exception)
+        self.assertIn("curve_source", app.session_state)
+        app.session_state[editor] = {"edited_rows": {6: {"Use as": "Ignore"}}, "added_rows": [], "deleted_rows": []}
+        app.run()
+        self.assertNotIn("curve_source", app.session_state)
+
+    def test_workbook_preview_and_terms(self):
+        book = Workbook()
+        for day in (3, 4):
+            sheet = book.active if day == 3 else book.create_sheet()
+            sheet.title = f"2024-01-0{day}"
+            sheet.append(["Settlement", "CUSIP", "Dirty Price"])
+            sheet.append([date(2024, 1, 5), "001", 97 + day])
+        stream = BytesIO()
+        book.save(stream)
+        self.files["prices.xlsx"] = stream.getvalue()
+        self.files["terms.tsv"] = b"CUSIP\tCoupon %\tMaturity\n001\t2.5\t2032-03-15"
+        app = fresh()
+        click(app, "fit_yields")
+        app.multiselect(key="curve_files").set_value(["prices.xlsx"]).run()
+        next(w for w in app.multiselect if w.label.startswith("Sheets")).set_value(book.sheetnames).run()
+        self.assertEqual(len(app.data_editor), 1)
+        select(app, "Market convention", "US Treasury")
+        app.multiselect(key="terms_files").set_value(["terms.tsv"]).run()
+        self.assertFalse(app.exception)
+        source = app.session_state["curve_source"]
+        self.assertEqual(len(source["history"]), 2)
+        self.assertEqual(source["history"][pd.Timestamp("2024-01-04")].coupon_pct.iloc[0], 2.5)
+        preview = app.selectbox(key="curve_preview")
+        preview.select("prices.xlsx · 2024-01-04").run()
+        self.assertEqual(app.session_state["curve_source"]["identity"], source["identity"])
+        self.assertEqual(app.dataframe[0].value["Dirty Price"].iloc[0], "101")
+        app.selectbox(key="curve_preview").select("terms.tsv").run()
+        self.assertEqual(app.dataframe[0].value["CUSIP"].iloc[0], "001")
+
+    def test_coverage_without_refitting(self):
+        app = self.open_bonds(self.quotes(pd.bdate_range("2024-03-04", periods=12)))
+        app.multiselect(key="curve_years").set_value([2, 5, 35]).run()
+        click(app, "next_curves")
+        app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
+        click(app, "curve_run")
+        table = next(t.value for t in app.dataframe if "Available dates" in t.value)
+        self.assertEqual(table["Available dates"].tolist(), [12, 12, 0])
+        self.assertTrue(blocked(app, "curve_use"))
+        with patch.object(curves, "fit", side_effect=AssertionError("unexpected recalibration")):
+            click(app, "sources")
+            app.multiselect(key="curve_years").set_value([2, 5]).run()
+            click(app, "next_curves")
+            self.assertFalse(app.button(key="curve_use").disabled)
+
+
     def test_single_date_and_source_reset(self):
         quotes = self.quotes(["2024-03-04"])
+        quotes.loc[1, ["coupon_pct", "dirty_price"]] = [3.125, 101.345]
+        quotes["coupon_pct"] = quotes.coupon_pct.map("{:.3f}".format)
+        quotes["dirty_price"] = quotes.dirty_price.map("{:.3f}".format)
         app = self.open_bonds(quotes)
         state = app.session_state
+        rows = state["curve_source"]["history"][pd.Timestamp("2024-03-04")]
+        self.assertEqual((rows.coupon_pct.iloc[1], rows.dirty_price.iloc[1]), (3.125, 101.345))
         click(app, "next_curves")
         self.assertEqual(len(app.echarts_chart), 1)
         point = app.echarts_chart(key="curve_yields").spec["series"][0]["data"][0]
@@ -276,6 +501,56 @@ class CurveRouteChecks(unittest.TestCase):
         right.run()
         for key in ("panel", "basis", "confirmed", "tests", "curve_result"):
             self.assertNotIn(key, state)
+
+
+class SourceReaderChecks(unittest.TestCase):
+    def test_delimited_layouts_preserve_source_locations(self):
+        raw = ("Daily quotes\n\nQuote;Annual;Clean\ndate;coupon;price\n"
+               "07.12.2012;3,50;110,735\nbad;;n/a\nSource: vendor\n").encode("utf-16")
+        frame = data.read_table(raw, "prices.txt")
+        self.assertEqual(list(frame), ["Quote date", "Annual coupon", "Clean price"])
+        self.assertEqual(frame.index.tolist(), [5, 6])
+        self.assertEqual(frame.loc[5, "Clean price"], "110,735")
+        self.assertEqual(frame.loc[6].tolist(), ["bad", "", "n/a"])
+        self.assertEqual([frame.attrs[k] for k in ("title", "header", "delimiter", "blanks", "footer")],
+                         ["Daily quotes", 4, ";", 1, 1])
+        raw = "Document\nKennung\tFälligkeit\n001\t04.01.2016".encode("cp1252")
+        frame = data.read_table(raw, "terms.tsv", header=2, delimiter="\t")
+        self.assertEqual(frame.loc[3, "Kennung"], "001")
+        self.assertIn("Fälligkeit", frame)
+        raw = b"000000001,NOTE,0.02625,05/03/2030,99,100,101"
+        frame = data.read_table(raw, "daily.csv")
+        self.assertEqual(frame.attrs["header"], 0)
+        self.assertEqual(frame.loc[1, "Column 1"], "000000001")
+        pd.testing.assert_frame_equal(data.read_table(raw, "daily.csv", header=0), frame)
+
+    def test_excel_cells_and_sheets(self):
+        book = Workbook()
+        book.active.title = "Notes"
+        sheet = book.create_sheet("07.12.2012")
+        sheet.append([date(2012, 12, 7)])
+        sheet.append(["ISIN", None, None, "Maturity", "Coupon", "Price", "Other"])
+        sheet.merge_cells("A2:C2")
+        sheet.append(["DE", 113529, 1, date(2016, 1, 4), .035, 110.735, "=1+2"])
+        sheet["B3"].number_format = "000000000"
+        sheet["E3"].number_format = "0.00%"
+        sheet.append(["Notes: nominal securities"])
+        content = BytesIO()
+        book.save(content)
+        self.assertEqual(data.sheet_names(content.getvalue()), ["Notes", "07.12.2012"])
+        frame = data.read_table(content.getvalue(), "quotes.xlsx", sheet.title)
+        self.assertEqual(frame.attrs["title"], "2012-12-07")
+        self.assertEqual(frame.attrs["percent"], ["Coupon"])
+        self.assertIn("Price", frame.attrs["numeric"])
+        self.assertEqual(frame.loc[3].tolist(), ["DE", "000113529", "1", "2016-01-04", "0.035",
+                                                "110.735", data.UNCACHED])
+        with self.assertRaises(ValueError):
+            data.sheet_names(b"broken")
+
+    def test_local_file_restrictions(self):
+        for name in ("../file.xlsx", "sub/file.csv", "test.xlsm", "test.xlsx:x.txt"):
+            with self.assertRaises(ValueError):
+                data.read_local(name)
 
 
 class ExecutionChecks(unittest.TestCase):
@@ -436,7 +711,7 @@ class PCADataChecks(unittest.TestCase):
             self.assertIn("Duplicate series", app.warning[0].value)
             app.multiselect(key="pca_columns").set_value(["DGS10", "DGS7"]).run()
             self.assertNotIn("pca_frequency", [w.key for w in app.selectbox])
-            self.assertFalse(next(e for e in app.expander if e.label == "Edit instruments").proto.expanded)
+            self.assertNotIn("Edit instruments", [e.label for e in app.expander])
             editor = app.data_editor[0].key
             app.session_state[editor] = {"edited_rows": {1: {"Label": "Seven", "Unit": "bp"}},
                                          "added_rows": [], "deleted_rows": []}
@@ -445,10 +720,12 @@ class PCADataChecks(unittest.TestCase):
             self.assertEqual(panel["frequency"], "Weekly")
             np.testing.assert_array_equal(panel["levels"].iloc[0], [1, 400])
             self.assertEqual(list(panel["levels"]), ["Seven", "DGS10"])
-            summary = app.container(key="instrument_summary").dataframe[0].value
-            self.assertEqual(list(summary.Maturity), ["7Y", "10Y"])
-            self.assertEqual(list(summary["Source unit"]), ["bp", "%"])
-            self.assertEqual(list(summary["Analysis unit"]), ["bp", "bp"])
+            self.assertEqual(list(panel["meta"].Maturity), [7, 10])
+            self.assertEqual(list(panel["meta"].Unit), ["bp", "%"])
+            self.assertEqual(panel["unit"], "bp")
+            for selection in (["DGS7", "DGS10", "DGS2"], ["DGS10", "DGS7"]):
+                app.multiselect(key="pca_columns").set_value(selection).run()
+                self.assertEqual(app.session_state["panel"]["meta"].loc["Seven", "Unit"], "bp")
             click(app, "individual")
             click(app, "sources")
             self.assertEqual(app.session_state["panel"]["identity"], panel["identity"])
@@ -636,6 +913,93 @@ class PCADataChecks(unittest.TestCase):
         np.testing.assert_array_equal(record.Scale, [.5, 4])
 
 
+class SeriesSourceChecks(unittest.TestCase):
+    def test_switch_to_long_mapping(self):
+        raw = (b"Date;VendorCode;Bid;Ask\n2024-01-03;DGS2;1;2\n2024-01-03;DGS10;4;5\n"
+               b"2024-01-10;DGS2;2;3\n2024-01-10;DGS10;3;4")
+        with patch.object(data, "local_files", return_value=["long.txt"]), patch.object(data, "read_local", return_value=raw):
+            app = dashboard()
+            app.multiselect(key="pca_files").set_value(["long.txt"]).run()
+            select(app, "Series identifier", "VendorCode")
+            select(app, "Quote", "Ask")
+            self.assertEqual(app.multiselect(key="pca_columns").value, ["DGS2", "DGS10"])
+            panel = app.session_state["panel"]
+            self.assertEqual(panel["currency"], "USD")
+            np.testing.assert_array_equal(panel["levels"], [[200., 500.], [300., 400.]])
+
+    def test_excel_quote_conventions(self):
+        book = Workbook()
+        book.active.append(["Date", "2Y", "5Y", "10Y"])
+        book.active.append([date(2024, 1, 2), .0425, 1.235, "=B2+C2"])
+        book.active["B2"].number_format = "0.00%"
+        stream = BytesIO()
+        book.save(stream)
+        file = data.parse_csv(stream.getvalue(), "quotes.xlsx")
+        self.assertEqual(data.series_instrument(file, 1, "Yield curve")["Unit"], "decimal")
+        self.assertEqual(data.clean(file, 1, "decimal")[0].iloc[0], .0425)
+        self.assertEqual(data.clean(file, 2)[0].iloc[0], 1.235)
+        with self.assertRaisesRegex(ValueError, "Excel percentages"):
+            data.clean(file, 1, "%")
+        with self.assertRaisesRegex(ValueError, "quotes.xlsx.*10Y.*row 2.*cached"):
+            data.clean(file, 3)
+
+    def test_equivalent_layouts_and_units(self):
+        wide = data.parse_csv(b"Date,DGS2,DGS5\n2024-01-02,4.25,4.1\n2024-01-03,4.3,4.2", "wide.csv")
+        long = data.parse_csv(b"Observation date;Series ID;Yield (bp);Published\n"
+                              b"2024-01-02;DGS2;425;2024-01-02\n2024-01-02;DGS5;410;2024-01-02\n"
+                              b"2024-01-03;DGS5;420;2024-01-03\n2024-01-03;DGS2;430;2024-01-03\n"
+                              b"2024-01-02;DGS2;900;2024-01-04", "long.txt")
+        separate = [data.parse_csv(b"Date\tDGS2\n2024-01-02\t0.0425\n2024-01-03\t0.043", "two.tsv"),
+                    data.parse_csv(b"Date\tDGS5\n2024-01-02\t0.041\n2024-01-03\t0.042", "five.tsv")]
+
+        def levels(files, unit=None):
+            units, series = {}, {}
+            for file in files:
+                for pos, name in file.labels.items():
+                    units[name] = unit or data.series_instrument(file, pos, "Yield curve")["Unit"]
+                    series[name] = data.asof_quotes(file, pos, units[name], pd.Timestamp("2024-01-03"))[0]
+            frame = data.common_quotes(series)
+            return data.transform(frame, frame.iloc[:0], pd.DataFrame({"Unit": units}), "Yield curve")[0]
+
+        expected = levels([wide])
+        np.testing.assert_array_equal(expected, [[425, 410], [430, 420]])
+        pd.testing.assert_frame_equal(levels([long]), expected)
+        pd.testing.assert_frame_equal(levels(separate, "decimal"), expected)
+        with self.assertRaisesRegex(ValueError, "long.txt.*Yield.*DGS2.*rows 2, 6"):
+            data.asof_quotes(long, long.defaults[0], "bp", None)
+
+    def test_future_revision_does_not_change_parsing(self):
+        raw = b"Date;Publication date;Rate\n31/01/2024;2024-01-31;4,2\n01/02/2024;2024-02-01;4,3"
+        revision = b"\n01/31/2024;2024-03-01;9.5"
+        quotes = [data.asof_quotes(data.parse_csv(b, "q.csv"), 2, "%", pd.Timestamp("2024-02-28"))[0]
+                  for b in (raw, raw + revision)]
+        pd.testing.assert_series_equal(*quotes)
+        self.assertEqual(quotes[0].attrs["digest"], quotes[1].attrs["digest"])
+
+        raw = (b"Date,Published,Series,Yield\n2024-01-03,2024-01-03,2Y,4%\n"
+               b"2024-01-03,2024-01-12,2Y,9.3\n2024-01-03,2024-01-15,,5.2")
+        frame = data.read_table(raw, "curve.csv")
+        file = data.series_file(frame, "curve.csv", "", **data.series_fields(frame), asof=pd.Timestamp("2024-01-09"))
+        self.assertEqual(data.series_instrument(file, file.defaults[0], "Yield curve")["Unit"], "%")
+
+    def test_mapping_and_tenors(self):
+        file = data.parse_csv(b"Date,ID,Volume,3M,6 months,2Y,10 years,12,T10Y2Y\n"
+                              b"2024-01-01,00001,800,4,5,6,7,8,9", "curve.csv")
+        self.assertEqual(file.defaults, [3, 4, 5, 6, 7, 8])
+        years = [data.series_instrument(file, p, "Yield curve")["Maturity"] for p in file.defaults]
+        np.testing.assert_allclose(years, [.25, .5, 2, 10, np.nan, np.nan])
+        self.assertEqual(data.series_instrument(file, 7, "Yield curve", "Months")["Maturity"], 1.)
+        frame = data.read_table(b"Date;Tenor (months);Bid;Ask\n2024-01-01;003;4,2;4,3", "q.txt")
+        fields = data.series_fields(frame)
+        self.assertEqual(fields["series"], "Tenor (months)")
+        self.assertIsNone(fields["quote"])
+        selected = data.series_file(frame, "q.txt", "digest", **(fields | {"quote": "Ask"}))
+        pos = selected.defaults[0]
+        self.assertEqual(selected.labels[pos], "003")
+        self.assertEqual(data.series_instrument(selected, pos, "Yield curve")["Maturity"], .25)
+        self.assertEqual(data.clean(selected, pos)[0].tolist(), [4.3])
+
+
 class DataChecks(unittest.TestCase):
     def test_require_panel(self):
         with (patch.object(data, "local_files", return_value=["a.csv"]),
@@ -726,9 +1090,9 @@ class DataChecks(unittest.TestCase):
             app.selectbox(key="pca_market").select("Other").run()
             app.multiselect(key="pca_files").set_value(["a.csv"]).run()
             app.selectbox(key="pca_unit").select("%").run()
-            app.selectbox(key="pca_a.csv_date_format").select("Day first").run()
-            app.selectbox(key="pca_x_decimal").select(".").run()
-            app.selectbox(key="pca_y_decimal").select(",").run()
+            next(w for w in app.selectbox if w.label == "Date format").select("Day first").run()
+            for name, mark in [("x", "."), ("y", ",")]:
+                next(w for w in app.selectbox if w.label.endswith("a.csv · " + name)).select(mark).run()
             app.checkbox(key="pca_weekly").uncheck().run()
             levels = app.session_state["panel"]["levels"]
             np.testing.assert_allclose(levels.x - levels.y, [.22, .191, .179])
