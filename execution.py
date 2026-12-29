@@ -9,28 +9,6 @@ STOP_TYPES = ("No stop", "Fixed level", "Moving 2 SD band")
 SIZE_RULES = ("One unit", "Capped scaling")
 
 
-def _moments(series, fit, steps, simulations, seed):
-    if fit.get("mean", "linear") == "linear" or steps == 1:
-        return models.forecast_moments(series, fit, steps)
-
-    # Pool independent pilot batches, keeping only the mean and sum of squared deviations.
-    count = 0
-    mean, ss = np.zeros(steps), np.zeros(steps)
-    for paths in models.path_batches(series, fit, steps, simulations, seed, stream=1):
-        future = paths[:, 1:]
-        n = len(paths)
-        delta = future.mean(axis=0) - mean
-        ss += n * future.var(axis=0) + delta**2 * count * n / (count + n)
-        mean += delta * n / (count + n)
-        count += n
-    if count != simulations:
-        raise ValueError("Incomplete pilot simulation.")
-    variance = ss / (count - 1)
-    first, h = models.forecast_moments(series, fit, 1)
-    mean[0], variance[0] = first[0], h[0]
-    return mean, variance
-
-
 def _account(paths, rules, band, direction, cap, carry_step, cost):
     """Update all rules (rows) on the same market paths (columns)."""
     target = np.array([r["target"] if r["target"] is not None else direction * np.inf for r in rules])[:, None]
@@ -130,9 +108,8 @@ def evaluate(series, fit, steps, periods, direction, *, target=None, stop_type, 
     if simulations < 2 or simulations != int(simulations):
         raise ValueError("Choose at least two paths.")
     steps, simulations = int(steps), int(simulations)
-    mean, variance = _moments(series, fit, steps, simulations, seed)
-    sd = np.sqrt(variance)
-    band = mean - 2 * direction * sd
+    values, _ = models.conditional_distributions(fit, entry, np.arange(1, steps + 1))
+    band = models.trade_outcomes(fit, entry, values, direction)["band"]
     if not np.isfinite(band).all():
         raise ValueError("The stop schedule is outside numerical precision.")
     moving = stop_type == "Moving 2 SD band"
@@ -150,4 +127,4 @@ def evaluate(series, fit, steps, periods, direction, *, target=None, stop_type, 
     for i, row in enumerate(rows):
         sample = {k: np.concatenate([part[k][i] for part in parts]) for k in parts[0]}
         row.update(_summary(sample, limit, tolerance))
-    return dict(rows=rows, mean=mean, sd=sd, band=band)
+    return dict(rows=rows, mean=values["mean"], sd=values["sd"], band=band)
