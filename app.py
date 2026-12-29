@@ -70,8 +70,9 @@ PAGES = {
         "Estimate how long individual paths take to reach the fitted mean or another level. "
         "Half-life measures how long the expected gap takes to halve."),
     "bonds": ("Trade Implementation", "Bond Selection & Carry",
-        "Select the bonds, translate the spread weights into face amounts and calculate carry over "
-        "the holding period."),
+        "Compare issues near each target maturity, size the chosen bonds using observed BPVs and estimate "
+        "dirty price change, coupons and funding under an unchanged curve. Issue forecasts are separate "
+        "from the constant-maturity portfolio model."),
     "execution": ("Trade Implementation", "Execution Strategies",
         "Evaluate the direction, size and exit rules you choose. Compare the result with holding "
         "the same side to the horizon."),
@@ -91,6 +92,8 @@ def source_key(prefix, *identity):
 
 def change_files(key):
     state.pop(key + "_columns", None)
+    if key == "valuations":
+        clear_issues()
     if key == "curve":
         drop_keys("curve_market", "curve_effects", "curve_loss")
     if key == "pca":
@@ -118,8 +121,8 @@ def read_source(name):
 
 
 def source_files(key, many, files, label="Local files"):
-    available = data.local_files("bond_data" if key in ("curve", "terms") else "market_series")
-    if key in ("pca", "curve", "terms", "parameters"):
+    available = data.local_files("bond_data" if key in ("curve", "terms", "valuations") else "market_series")
+    if key in ("pca", "curve", "terms", "parameters", "valuations"):
         with files.popover("Upload", width="content"):
             st.file_uploader("Add temporary files", type=[e[1:] for e in sorted(data.EXTENSIONS)],
                              accept_multiple_files=True, key=key + "_upload", on_change=add_uploads, args=(key,))
@@ -422,7 +425,10 @@ def instrument_table(columns, market):
         raise ValueError("Choose one yield curve. Incompatible series · " + ", ".join(edited.Column[curves.index]))
     if market == "Yield curve" and (not currency or expected and currency != expected):
         raise ValueError("Check the curve currency for " + ", ".join(edited.Column) + ".")
-    return data.coordinates(edited.set_index("Label"), market, minimum=1 if market == "Yield curve" else 2), currency
+    result = data.coordinates(edited.set_index("Label"), market, minimum=1 if market == "Yield curve" else 2)
+    if market == "Yield curve" and not curves.empty:
+        result.attrs["nominal"] = curves.iloc[0] != "Indexed"
+    return result, currency
 
 
 def tenor(years):
@@ -538,6 +544,10 @@ def add_reference(series, meta, currency, columns, digests, asof, weekly):
                 issuer = choice("Reference issuer", list(curves.FREQUENCY), None, "ref_issuer", "Unspecified")
             if not kind:
                 kind = choice("Yield convention", list(benchmarks.KINDS), None, "ref_kind", "Unspecified")
+            if info["nominal"] is None:
+                basis = choice("Yield basis", ["Nominal", "Real"], None, source_key("ref_basis", tuple(meta.Column)),
+                               "Unspecified")
+                meta.attrs["nominal"] = None if not basis else basis == "Nominal"
     levels = pd.concat(series, axis=1).sort_index().mul(meta.Unit.map(data.FACTORS))
     ref = benchmarks.reference(levels, meta, currency, columns=columns, issuer=issuer, kind=kind, asof=asof)
     ref.update(digests=digests, weekly=weekly)
@@ -596,7 +606,8 @@ def parameter_source():
             st.caption(f"Later observations unavailable · {exc}")
     panel = make_panel(levels, dict(future.items()), meta, "Yield curve", "USD", mode, start, asof, frequency, weekly,
                        ref["identity"], ref["digests"], clock="gsw")
-    ref["panel"] = dict(panel, origin=label, issuer=ref["issuer"], nominal=True, kind=kind)
+    ref["panel"] = dict(panel, origin=label, issuer=ref["issuer"], nominal=True, kind=kind,
+                        retrospective=ref["retrospective"])
 
 
 def pca_sources():
@@ -646,7 +657,8 @@ def pca_sources():
                            clock="ref" if state.route == "bonds" else "pca")
         ref = state.references.get("Reference rates")
         if ref is not None:
-            panel.update(origin="Reference rates", issuer=ref["issuer"], nominal=ref["nominal"])
+            panel.update(origin="Reference rates", issuer=ref["issuer"], nominal=ref["nominal"], kind=ref["kind"],
+                         retrospective=ref["retrospective"])
             ref["panel"] = panel
         with st.expander("Source details"):
             details.insert(2, "Unmatched", details.Quotes - len(common))
@@ -845,11 +857,10 @@ def bond_sources():
     st.caption(f"{len(sample):,} imported quotes · {len(dates):,} quote date{'s' if len(dates) != 1 else ''} · "
                f"{sample.issue_id.nunique():,} distinct issues · {span} issues per date before eligibility checks")
     failures = {d: msg for d, msg in history.items() if isinstance(msg, str)}
-    retrospective = any(not {"available_date", "available_timestamp"}.intersection(opts["mapping"].values())
-                        for _, opts in inputs.values())
+    retrospective = bool(data.valuation_timing(sample, source["asof"]))
     with st.expander("Source details", expanded=bool(failures)):
         if retrospective:
-            st.caption("Retrospective prices · Publication times are unknown for some or all quotes.")
+            st.caption("Retrospective prices · Some publication times are unknown or later than the quote date.")
         for name, (raw, options) in {**inputs, **terms}.items():
             attrs = raw.attrs
             st.caption(f"{name} · Header row {attrs['header']} · {attrs['blanks']} blank rows · "
@@ -907,10 +918,17 @@ def show_sources():
         load_pca(panel)
 
 
+def clear_issues():
+    drop_keys("bond_fit_", "bond_terms", "bond_cash", "bond_lot_", "bond_rate_", "bond_funding_",
+              "bond_choice", "bond_settlement", "bond_entry_date", "bond_date")
+
+
 def clear_curves():
-    if state.get("bond_fit_source") not in (None, "Manual"):
-        drop_keys("bond_terms", "bond_cash")
-    drop_keys("curve_result", "curve_rates", "curve_compare", "curve_later", "issue_fit_", "valuation_issue", "bond_fit_")
+    if state.pop("bond_active_fit", None) is not None:
+        clear_issues()
+        state.bond_review = True
+        state.pop("bond_valuation_source", None)
+    drop_keys("curve_result", "curve_rates", "curve_compare", "curve_later", "issue_fit_", "valuation_issue", "bond_analysis")
 
 
 def load_bonds():
@@ -1068,8 +1086,7 @@ def valuation_history(source):
             if not ids:
                 return
             issue = st.selectbox("Issue", ids, key="issue_fit_id")
-            values = {d: r["bonds"].set_index("issue_id").spread_bp.get(issue) for d, r in history.items()
-                      if "error" not in r}
+            values = pca.issue_history(history, [issue], max(history))[issue]
             label, unit = issue, "Issue spread (bp)"
         else:
             values = {d: r["coefficients"][field] for d, r in history.items() if "error" not in r}
@@ -1107,7 +1124,8 @@ def curve_panel(source, rates):
     panel = make_panel(rates, future, meta, "Yield curve", source["currency"], mode, source["start"], source["asof"],
                        source["frequency"], source["weekly"], (source["identity"], result["settings"]),
                        source["digests"], clock="book" if state.route == "existing" else "pca")
-    return dict(panel, origin="Bond curve", issuer=source["issuer"], nominal=True, method=result["settings"][-1])
+    return dict(panel, origin="Bond curve", issuer=source["issuer"], nominal=True, method=result["settings"][-1],
+                kind="Par", retrospective=source["retrospective"])
 
 
 def show_benchmarks(source, day):
@@ -1180,7 +1198,8 @@ def show_reference():
             vintage = ref["vintage"]
             value = vintage.loc[day] if hasattr(vintage, "loc") else vintage
             st.caption("Source vintage · " + ", ".join(map(str, pd.unique(np.atleast_1d(value)))))
-        st.caption(" · ".join(filter(None, [ref["issuer"], "Nominal" if ref["nominal"] else "Real",
+        nature = {True: "Nominal", False: "Real", None: "Yield basis unspecified"}[ref["nominal"]]
+        st.caption(" · ".join(filter(None, [ref["issuer"], nature,
                                            ref["compounding"], "Input units " + ", ".join(dict.fromkeys(ref["units"]))])))
         st.caption("Source series · " + ", ".join(ref["series"]))
         if complete < len(levels):
@@ -1282,7 +1301,7 @@ def show_book(source):
         finally:
             if progress:
                 progress.empty()
-        state.curve_result = dict(history=fitted, settings=settings)
+        state.curve_result = dict(history=fitted, settings=settings, source=source["identity"])
         st.rerun()
     if not result:
         return
@@ -1352,7 +1371,8 @@ def clear_confirmation():
         state.panel["equal_time"] = False
         state.pop(clock + "_schedule", None)
         state.pop(clock + "_equal_time", None)
-    drop_keys("bond_cash", "bond_scale")
+    clear_issues()
+    drop_keys("bond_scale")
     state.pop("tests", None)
     clear_results()
 
@@ -1387,7 +1407,9 @@ def clear_execution():
     state.pop("execution_result", None)
 
 
-def change_direction():
+def change_direction(side_changed=True):
+    if side_changed:
+        clear_issues()
     drop_keys("bond_cash", "execution_")
     for key in ("carry", "stop_type", "size_rule", "size_cap"):
         state.pop(key, None)
@@ -1400,7 +1422,7 @@ def clear_passage():
 
 
 def clear_results():
-    change_direction()
+    change_direction(False)
     drop_keys("passage_")
     for key in ("fit", "simulation", "simulations", "parameter", "refit_seed", "pc_overlay",
                 "cost", "drawdown_limit", "tolerance", "show_sharpe"):
@@ -1481,7 +1503,7 @@ def position_label(draft):
 
 
 def context_line():
-    if page in ("sources", "curves") or "panel" not in state:
+    if page in ("sources", "curves", "bonds") or "panel" not in state:
         return
     panel = state.panel
     if page == "maturities" and (view := complete_view()):
@@ -1506,7 +1528,7 @@ def context_line():
     elif "draft" in state and page not in ("individual", "structure", "factors", "external", "idea"):
         status = "Confirmed" if "confirmed" in state else "Draft"
         label = f"{status} · {position_label(state.draft)} · {panel['unit']} · {panel['frequency']}"
-        if page in ("distributions", "bonds", "execution"):
+        if page in ("distributions", "execution"):
             label += " · " + (state.get("side") or "No position")
         if "confirmed" in state and (page == "spread" or page in RESEARCH):
             label += " · " + period(state.confirmed["series"])
@@ -1694,7 +1716,7 @@ def chart_period(frame):
     return f"{frequency} · {period(frame)}"
 
 
-def dated_chart(values, label, key=None, *, right=None, height=310, limits=None, selected=None, frequency=None):
+def dated_chart(values, label, key=None, *, right=None, height=310, limits=None, selected=None, frequency=None, mean=None):
     """Leave a break in the displayed line wherever observation periods are missing."""
     dates = values.index
     frequency = state.panel["frequency"] if frequency is None else frequency
@@ -1708,6 +1730,9 @@ def dated_chart(values, label, key=None, *, right=None, height=310, limits=None,
             blank = dates[:-1][gaps] + pd.Timedelta(days=1)
             values = values.reindex(dates.union(blank))
     figure = diagnostics.timeline(values, label, right, selected=selected)
+    if mean is not None:
+        figure["series"][0]["markLine"]["data"].append(
+            dict(yAxis=mean, lineStyle=dict(type="dashed", color=diagnostics.ACCENT)))
     if limits:
         figure["yAxis"].update(min=limits[0], max=limits[1])
     pca_chart(figure, " and ".join(values.columns) + " by observation date", height, key=key)
@@ -3044,7 +3069,7 @@ def bond_grid(key, identity, initial, **options):
     if previous != identity:
         base = initial
     elif editor not in state:
-        base = edited
+        base = edited.reset_index(drop=True) if options.get("num_rows") == "dynamic" else edited
     edited = st.data_editor(base, key=editor, hide_index=True, **options)
     state[key] = identity, base, edited
     return edited
@@ -3054,186 +3079,535 @@ def duration(value, unit):
     return f"{value:.5g} {unit.removesuffix('s') if value == 1 else unit}"
 
 
+def supplied_issues(market, day, cutoff):
+    """Use one valuation basis for all pasted or imported issues."""
+    with st.container(horizontal=True):
+        settings = dict(on_change=clear_issues, persist_state="session")
+        basis = st.selectbox("Valuation basis", ["Issue-adjusted", "Curve-only"], key="bond_basis", **settings)
+        unit = st.selectbox("Supplied yield unit", ["Percent", "Decimal", "bp"], key="bond_unit", **settings)
+    with st.expander("Valuation file"):
+        files = source_files("valuations", True, st)
+        if files:
+            tables, _ = source_tables("valuations", files)
+            frame = pd.concat(tables.values(), ignore_index=True)
+            st.dataframe(frame.head(), hide_index=True, alt="Original issue valuation rows and headings")
+    if not files:
+        st.caption("Paste ID, issuer, currency, quote date, maturity and spread in bp, or both yields. "
+                   "Use YYYY-MM-DD. Prices and coupons are per 100. BPV uses the supplied face unit.")
+        fields = ["ID", "Issuer", "Currency", "Quote", "Maturity", "Spread", "Observed yield", "Fitted yield",
+                  "Coupon %", "Settlement", "Clean price", "Dirty price", "Fitted price", "BPV", "Face",
+                  "Published", "Repo rate %"]
+        frame = bond_grid("bond_issues", (market, day), pd.DataFrame(columns=fields, dtype=str),
+                          num_rows="dynamic", on_change=clear_issues, alt="Supplied issue valuations and optional terms")
+        if frame.empty:
+            return
+    rows = data.issue_valuations(frame, market, day, cutoff, basis, unit, start=state.get("pca_start"))
+    timing = data.valuation_timing(rows, cutoff)
+    if timing:
+        st.caption(timing)
+    history = {d: dict(bonds=group) for d, group in rows.groupby("quote_date")}
+    values = rows.drop(columns="bond", errors="ignore").to_csv(index=False)
+    version = (basis, unit, data.sha256(values.encode()).hexdigest())
+    return history, data.source_frequency(pd.DatetimeIndex(history)), False, version
+
+
+def fitted_issues(panel, market, day):
+    """Keep the original cross-section and curve, independent of the inspection dates."""
+    source = state.get("curve_source")
+    result = state.get("curve_result")
+    cutoff = panel["asof"]
+    match = result["history"].get(day) if result else None
+    problem = None
+    if not source or not result:
+        problem = "Fit the optional bond prices on Yield Curves or supply issue valuations below."
+    elif (source["currency"] != panel["currency"] or source["market"] != market
+          or source["issuer"].lower() not in data._MARKETS[market][1]):
+        problem = "The fitted issuer differs from the PCA issuer."
+    elif source["asof"] > cutoff or result.get("source") != source["identity"]:
+        problem = f"Refit the bonds with an information cutoff no later than {cutoff:%Y-%m-%d}."
+    elif not match or "error" in match:
+        problem = f"No successful issue fit on {day:%Y-%m-%d}."
+    else:
+        _, _, effects, loss, method = result["settings"]
+        terms = (*effects, "price_variance") if loss == curves.LOSSES[2] else effects
+        try:
+            timing = data.valuation_timing(match["bonds"], cutoff, terms)
+        except ValueError as exc:
+            problem = str(exc)
+    if problem:
+        st.caption(problem)
+        forward("sources" if not source or result else "curves")
+    else:
+        basis = "Issue-adjusted" if effects else "Curve-only"
+        label = f"{method} · {basis}"
+        choice = st.segmented_control("Issue valuations", [label, "Supplied valuations"],
+                                      default=None if state.get("bond_review") else label,
+                                      key="bond_valuation_source", persist_state="session", on_change=clear_issues)
+        if choice is None:
+            st.caption("Choose the new fit or supply valuations before selecting bonds.")
+            return
+        if choice == label:
+            state.pop("bond_review", None)
+            state.bond_active_fit = True
+            if timing:
+                st.caption(timing)
+            elif source["retrospective"]:
+                st.caption("Retrospective history · Some publication times are unknown or later than the quote date.")
+            return (result["history"], source["frequency"], source["weekly"],
+                    (source["identity"], result["settings"]))
+    state.pop("bond_active_fit", None)
+    return supplied_issues(market, day, cutoff)
+
+
+def issue_analysis(history, day, frequency, weekly, groups, directions, labels):
+    """Estimate only the displayed issues. Cache a unit buy so a side reversal changes only the sign."""
+    with st.expander("Compare issues", key="bond_compare", on_change="rerun") as comparison:
+        if comparison.open:
+            leg = st.selectbox("Compare candidates for", list(groups), format_func=labels.get,
+                               key="bond_compare_leg", persist_state="session")
+            table = groups[leg]
+            table = table[table.independent]
+            if len(table) != len(groups[leg]):
+                st.caption("Mechanically fitted issues are excluded from this comparison.")
+    with st.expander("Issue history", key="bond_history", on_change="rerun") as detail:
+        if detail.open:
+            ids = sorted({i for group in groups.values() for i in group.index})
+            if not ids:
+                return
+            issue = st.selectbox("Inspect issue", ids, key="bond_inspect", persist_state="session")
+    if not comparison.open and not detail.open:
+        return
+    clock = "Weekly" if weekly else frequency
+    cache = state.bond_analysis
+    entry = history[day]["bonds"]
+    if "lines" not in cache:
+        cache["lines"] = pca.issue_history(history, entry.issue_id, day, clock == "Weekly")
+    lines = cache["lines"]
+    options = horizons(clock, grid=True) if clock and len(lines) > 1 else {}
+    horizon = None
+    if options:
+        area = comparison if comparison.open else detail
+        default = "2W" if "2W" in options else next(iter(options))
+        with area:
+            horizon = st.selectbox("Issue forecast horizon", list(options), index=list(options).index(default),
+                                   key="bond_issue_horizon", persist_state="session", width=220)
+    steps = options.get(horizon)
+    requested = list(table.index) if comparison.open else []
+    if detail.open and issue not in requested:
+        requested.append(issue)
+    stats = cache.get(steps, pd.DataFrame())
+    missing = [i for i in requested if i not in stats.index]
+    if missing:
+        calculated = pca.issue_stats(lines[missing], entry, clock, steps, direction=1)
+        stats = cache[steps] = pd.concat([stats, calculated])
+    if comparison.open:
+        with comparison:
+            current = stats.reindex(table.index)
+            display = table[["maturity_date", "spread_bp", "status"]].rename(columns={
+                "maturity_date": "Maturity", "spread_bp": "Issue spread (bp)", "status": "Value"})
+            if len(lines) > 1 and not display.empty:
+                display["Observations"] = current["count"]
+                display["Z-score"] = current["z"]
+                if clock:
+                    display[f"Half-life ({PERIODS[clock]})"] = current["half_life"]
+                if horizon and directions[leg]:
+                    display[f"Gross issue Sharpe · {horizon}"] = directions[leg] * current["sharpe"]
+            st.dataframe(display.rename_axis("ID"), placeholder="—", alt="Independent issue valuations near the target",
+                         column_config={"Maturity": st.column_config.DateColumn(format="YYYY-MM-DD")})
+            if len(lines) > 1:
+                if not directions[leg]:
+                    st.caption("Choose a spread direction on Hedge Ratios for signed issue Sharpes.")
+                if not clock:
+                    st.caption("The issue observation frequency is unknown.")
+                if not current.empty and current.reason.fillna("").ne("").any():
+                    st.caption("Unavailable estimates · Inspect the issue history for the reason.")
+                st.caption("Exploratory estimates can be unreliable with short histories or slopes near 0 or 1. "
+                           "Gross Sharpe excludes funding, costs, outright rate risk and model uncertainty.")
+    if len(lines) == 1:
+        (detail if detail.open else comparison).caption("Only the entry valuation is available.")
+        return
+    if not detail.open:
+        return
+    row, line = stats.loc[issue], lines[issue]
+    with detail:
+        valid = line.dropna()
+        if not valid.empty:
+            dated_chart(line.to_frame(), "Issue spread (bp)", "bond_history_line", frequency=clock,
+                        mean=row["mean"], selected=valid.index[-1])
+            st.caption(f"{valid.index[0]:%Y-%m-%d} to {day:%Y-%m-%d} · {int(row['count'])} observations · "
+                       "Dashed line denotes the sample mean. Missing or mechanically fitted values leave gaps.")
+        if clock == "Weekly" and day.day_of_week != 4:
+            st.caption("Partial final week · Observations through entry only.")
+        details = {"Current (bp)": row.current, "Mean (bp)": row["mean"], "Sample SD (bp)": row.sd, "Z-score": row.z}
+        if np.isfinite(row.mu):
+            details.update({"OU mean (bp)": row.mu, f"Half-life ({PERIODS[clock]})": row.half_life,
+                            f"Expected change · {horizon} (bp)": row.change})
+        st.dataframe(pd.DataFrame([details]), hide_index=True, placeholder="—", alt="Issue spread history and estimates")
+        if row.reason:
+            st.caption(row.reason)
+        st.caption("Repo and benchmark premiums may persist. These estimates do not establish stationarity.")
+
+
+def select_issues(panel, weights, day, side, market):
+    source = fitted_issues(panel, market, day)
+    if source is None:
+        return
+    history, frequency, weekly, version = source
+    current = history[day]
+    entry = current["bonds"].copy()
+    if "status" not in entry:
+        entry["status"] = np.where(np.isclose(entry.spread_bp, 0), "At fitted value",
+                                   np.where(entry.spread_bp > 0, "Cheap", "Rich"))
+    identity = (version, market, day, panel["asof"], frequency, weekly)
+    if state.get("bond_analysis", {}).get("identity") != identity:
+        clear_issues()
+        state.bond_analysis = dict(identity=identity)
+    trade = (state.draft["identity"], side)
+    if state.get("bond_choice") != trade:
+        clear_issues()
+        state.bond_choice = trade
+
+    state.setdefault("bond_months", 2)
+    with st.container(horizontal=True):
+        months = st.number_input("Maximum distance from target (months)", min_value=0, step=1, value=None,
+                                 placeholder="All maturities", key="bond_months", persist_state="session")
+        with st.expander("Filters"):
+            cap = st.date_input("Latest maturity date", None, format="YYYY-MM-DD", key="bond_latest",
+                                min_value=day.date(), max_value=date(2199, 12, 31), persist_state="session")
+    labels, groups, directions, chosen = {}, {}, {}, {}
+    for leg, weight in weights.items():
+        years = panel["meta"].at[leg, "Maturity"]
+        target = pca.bond_target(day, years)
+        if target is None:
+            value = st.date_input(f"Target maturity for {leg}", None, key=f"bond_target_{leg}", min_value=day.date(),
+                                  max_value=date(2199, 12, 31), format="YYYY-MM-DD", persist_state="session")
+            if value is None:
+                state.pop(f"bond_fit_{leg}", None)
+                continue
+            target = pd.Timestamp(value)
+        direction = directions[leg] = pca.bond_side(weight, side)
+        action = {1: "Buy", -1: "Sell", None: "Inspect"}[direction]
+        labels[leg] = f"{tenor(years)} · {action}"
+        candidates = groups[leg] = pca.bond_candidates(entry, target, direction, months, cap)
+        key = f"bond_fit_{leg}"
+        if state.get(key) not in candidates.index:
+            state.pop(key, None)
+        options = {}
+        for ident, row in candidates.iterrows():
+            coupon = f" · {row.coupon_pct:g}%" if pd.notna(row.coupon_pct) else ""
+            status = row.status if row.independent else "Mechanically fitted"
+            options[ident] = f"{ident} · {row.maturity_date:%Y-%m-%d}{coupon} · {row.spread_bp:+.3f} bp · {status}"
+        count = len(options)
+        title = f"{labels[leg]} · {count} candidate{'s' if count != 1 else ''}"
+        selected = st.selectbox(title, list(options), index=None, format_func=options.get, key=key,
+                                placeholder="Select an issue" if count else "Adjust the maturity filters",
+                                disabled=not count, on_change=drop_keys, args=("bond_cash", "bond_terms", "bond_date"),
+                                persist_state="session")
+        if selected:
+            chosen[leg] = selected
+            if not candidates.at[selected, "independent"]:
+                st.warning(f"{selected} is mechanically fitted. Its residual provides no independent evidence.")
+    if groups:
+        issue_analysis(history, day, frequency, weekly, groups, directions, labels)
+    if not side:
+        st.caption("Choose Long spread or Short spread on Hedge Ratios to size the trade.")
+        return
+    if len(chosen) != len(weights):
+        return
+    if len(set(chosen.values())) < len(chosen):
+        st.info("Select a different issue for each leg.")
+        return
+    selected = entry.set_index("issue_id").loc[list(chosen.values())]
+    quotes = pd.DataFrame(dict(Curve=weights.index, ID=selected.index, Currency=selected.currency.to_numpy(),
+                               Quote=selected.quote_date.to_numpy(), Maturity=selected.maturity_date.to_numpy(),
+                               Spread=selected.spread_bp.to_numpy(), Use=True))
+    issues = pca.bond_issues(quotes, weights.index, day, panel["currency"])
+    if "spline" not in current:
+        prices = ["ytm", "fitted_ytm", "dirty_price", "clean_price", "fitted_price"]
+        missing = selected.settlement_date.isna()
+        need = missing & selected.coupon_pct.notna() & selected[prices].notna().any(axis=1)
+        if need.any():
+            settlement = settlement_input("Entry settlement", day, curves.settlement_date(day, market), "bond_settlement")
+            if not settlement:
+                return
+            selected.loc[missing, "settlement_date"] = settlement
+            for ident in selected.index[need]:
+                row = curves.supplied_valuation(dict(selected.loc[ident], settlement_date=settlement), market)
+                for key in ("bpv", "dirty_price"):
+                    selected.at[ident, key] = row[key]
+    return issues, selected, current.get("spline")
+
+
+def position_size(weights, issues, rows, side, currency):
+    st.subheader("Position size")
+    # Quote all amounts per 100. Only supplied BPVs can need a face conversion here.
+    issues["Face"] = 100.
+    issues["BPV"] = rows.bpv.to_numpy()
+    missing = issues.BPV.isna()
+    if missing.any():
+        blank = issues.loc[missing, ["ID"]].assign(Face=np.nan, BPV=np.nan)
+        terms = bond_grid("bond_terms", tuple(issues.ID), blank, disabled=["ID"],
+                          alt="Missing BPV and matching face unit by issue")
+        if terms.isna().any().any():
+            st.caption("Enter each missing BPV and its matching face unit.")
+            return
+        if not (terms[["BPV", "Face"]] > 0).all().all():
+            raise ValueError("Supply positive BPVs and matching face units.")
+        issues.loc[missing, "BPV"] = 100 * terms.BPV / terms.Face
+    bases = {"Money per synthetic bp": None, **{f"Absolute face of {row.ID}": leg for leg, row in issues.iterrows()}}
+    with st.container(horizontal=True):
+        basis = st.selectbox("Sizing basis", list(bases), key="bond_scale_basis", persist_state="session")
+        amount = st.number_input(f"{basis} ({currency})", value=None, format="%.8g",
+                                 key=f"bond_scale_{basis}", persist_state="session")
+    with st.expander("Rounding"), st.container(horizontal=True):
+        lots = [st.number_input(f"Lot · {i}", value=None, key=f"bond_lot_{i}", persist_state="session")
+                for i in issues.ID]
+        issues["Lot"] = np.asarray(lots, dtype=float)
+    if amount is None:
+        return
+    anchor = bases[basis]
+    scale, positions = pca.bond_size(weights, issues, side, amount, anchor)
+    table = pd.DataFrame({"Tenor": leg_labels(state.panel, weights.index), "Issue": positions.ID,
+                          "Side": np.where(positions.Ideal > 0, "Buy", "Sell"), "BPV per 100": positions.BPV,
+                          f"Signed face ({currency})": positions.Traded})
+    st.dataframe(table, hide_index=True, column_config={"BPV per 100": st.column_config.NumberColumn(format="%.9f")},
+                 alt="Actual signed face amounts after rounding and observed BPVs per 100")
+    with st.expander("Details"):
+        base = anchor if anchor is not None else weights.index[0]
+        check = positions[["ID", "Ideal", "Traded", "Exposure"]].copy()
+        check["Ideal ratio"] = positions.Ideal / abs(positions.at[base, "Ideal"])
+        check["Target exposure"] = side * weights
+        st.dataframe(check, alt="Ideal face ratios and target versus traded yield weights")
+        loadings = state.basis["loadings"].loc[weights.index].T
+        ideal, actual = loadings @ (side * weights), loadings @ positions.Exposure
+        st.dataframe(pd.DataFrame(dict(Ideal=ideal, Traded=actual, Difference=actual-ideal)),
+                     alt="Factor exposures before and after rounding")
+        st.caption(f"{scale:,.8g} {currency} per synthetic bp · Ratios use the absolute ideal face of {issues.at[base, 'ID']}. "
+                   "Coupon and maturity differences can leave residual risk.")
+    lost = positions.ID[np.sign(positions.Ideal) != np.sign(positions.Traded)]
+    if not lost.empty:
+        st.warning("Rounding eliminated or reversed a leg. Check the lot size for " + ", ".join(lost))
+        return
+    return scale, positions
+
+
 def carry_horizon(series, paths, maturity):
     start, frequency = series.index[-1], series.attrs["frequency"]
-    if not frequency:
-        st.info("Specify the observation frequency on Sources to date the carry horizon.")
-        return
-    unit = observation_unit(series)
     choices = {}
-    if paths:
-        grid = state.get("passage_grid", False)
-        stats, mean, slow = pca.carry_horizons(paths, grid)
-        method = "Observation dates" if grid else "Approximate continuous monitoring"
-        st.caption(f"{method} · Reference {paths['reference']:.7g} bp · Horizon {duration(state.passage_steps, unit)} · "
-                   f"{len(stats['times']):,} paths · Seed {state.passage_seed}")
-        if mean is None:
-            st.caption(f"Restricted mean {duration(stats['mean'], unit)} · {1-stats['fraction']:.2%} censored.")
-        else:
-            choices["Mean hitting time"] = mean
-        if np.isfinite(slow):
-            choices["90th percentile"] = slow
-        else:
-            st.caption("90th percentile · Beyond the horizon")
-    else:
-        st.caption("For simulated horizons, confirm this spread and run First Passage Times.")
-    settings: dict = dict(on_change=drop_keys, args=("bond_cash",), persist_state="session")
-    names = {f"{label} · {duration(n, unit)}": n for label, n in choices.items()}
-    choice = st.selectbox("Carry horizon", [*names, "Manual"], key="bond_horizon", **settings) if names else "Manual"
-    value = names.get(choice)
-    if value is None:
-        value = st.number_input(f"Manual carry horizon ({unit})", 1, value=None, key="bond_steps", **settings)
+    if frequency:
+        unit = observation_unit(series)
+        if paths:
+            grid = state.get("passage_grid", False)
+            stats, mean, slow = pca.carry_horizons(paths, grid)
+            method = "Observation dates" if grid or "bridge" not in paths else "Approximate continuous monitoring"
+            st.caption(f"{method} · Portfolio equilibrium {paths['reference']:.7g} bp")
+            if mean is None:
+                st.caption(f"Mean hitting time unavailable · {1-stats['fraction']:.2%} of paths censored.")
+            else:
+                choices["Mean hitting time"] = mean
+            if np.isfinite(slow):
+                choices["90th percentile"] = slow
+            else:
+                st.caption("90th percentile · Beyond the simulation horizon.")
+        choices["Manual periods"] = None
+    choices["Manual date"] = None
+    reset = dict(on_change=drop_keys, args=("bond_cash", "bond_date"), persist_state="session")
+    choice = st.selectbox("Holding horizon", list(choices), key="bond_horizon", **reset)
+    value = choices[choice]
+    if choice == "Manual periods":
+        value = st.number_input(f"Holding period ({unit})", min_value=0, step=1, value=None, key="bond_steps", **reset)
         if value is None:
             return
-    steps = math.ceil(value)
-    if steps != value:
-        st.caption(f"Rounded up to {duration(steps, unit)} for carry quotes.")
-    date = None
-    if frequency == "Daily" and steps:
-        date = st.date_input(f"Confirm date after {duration(steps, unit)}", value=None, min_value=start.date(),
-                             max_value=maturity.date(), key="bond_cash_date", persist_state="session")
-    end = pca.carry_date(start, steps, frequency, date)
-    st.text(f"{start:%Y-%m-%d} to {end:%Y-%m-%d} · {duration(steps, unit)} · {duration((end-start).days, 'calendar days')}")
-    return end, steps
+    steps = math.ceil(value) if value is not None else None
+    date_value = None
+    if steps is None or frequency == "Daily" and steps:
+        label = "Horizon quote date" if steps is None else f"Confirm date after {duration(steps, unit)}"
+        date_value = st.date_input(label, None, min_value=start.date(), max_value=maturity.date(),
+                                   key="bond_date", format="YYYY-MM-DD", on_change=drop_keys, args=("bond_cash",),
+                                   persist_state="session")
+        if not date_value:
+            return
+    end = pd.Timestamp(date_value) if steps is None else pca.carry_date(start, steps, frequency, date_value)
+    if end >= maturity:
+        raise ValueError("Choose a horizon before the earliest redemption.")
+    if choices[choice] is not None:
+        rounding = f", rounded up to {duration(steps, unit)}" if steps != value else ""
+        st.caption(f"{duration(value, unit)}{rounding}")
+    st.caption(f"Quote dates · {start:%Y-%m-%d} to {end:%Y-%m-%d}")
+    return end, steps, choice == "Mean hitting time" and "90th percentile" in choices
 
 
-def show_bond_carry(series, positions, side, scale, confirmed):
-    st.markdown("**Horizon carry**")
-    paths = state.get("passage_result") if confirmed else None
-    horizon = carry_horizon(series, paths, positions["Maturity"].max())
+def settlement_input(label, day, default, key):
+    value = st.date_input(label, default, min_value=day.date(), max_value=date(2199, 12, 31), format="YYYY-MM-DD",
+                          key=key, persist_state="session", on_change=drop_keys, args=("bond_cash_value_",))
+    return pd.Timestamp(value) if value else None
+
+
+def carry_quotes(positions, rows, end, market, spline):
+    quotes = positions[["ID", "Currency", "Quote", "Face", "Traded"]].assign(
+        Horizon=end, Settlement=rows.settlement_date.to_numpy(), Entry=rows.dirty_price.to_numpy(),
+        Roll=np.nan, Flows=np.nan, Rate=np.nan, Funding=np.nan)
+    start = quotes.Quote.iloc[0]
+    with st.container(horizontal=True):
+        missing = quotes.Settlement.isna()
+        if missing.any():
+            settlement = settlement_input("Entry settlement", start, curves.settlement_date(start, market),
+                                          "bond_entry_date")
+            if not settlement:
+                return
+            quotes.loc[missing, "Settlement"] = settlement
+        default = quotes.Settlement.iloc[0] if end == start else curves.settlement_date(end, market)
+        exit_date = settlement_input("Horizon settlement", end, default, "bond_cash_exit")
+        if exit_date is None:
+            return
+        if (quotes.Settlement > exit_date).any() or exit_date >= positions.Maturity.min():
+            raise ValueError("Use entry settlement ≤ horizon settlement < redemption for every issue.")
+        quotes["Exit"] = exit_date
+        repo = st.number_input("Repo rate (% p.a.)", value=None, key="bond_repo", format="%.6f",
+                               placeholder="Shared GC scenario", persist_state="session")
+        basis = st.selectbox("Financing day count", [360, 365], format_func=lambda n: f"ACT/{n}",
+                             key="bond_day_count", persist_state="session")
+        quotes["Basis"] = basis
+
+    amounts = positions[["ID", "Ideal", "Traded", "Lot"]].fillna(0)
+    scope = (end, exit_date, basis, tuple(quotes.Settlement), tuple(amounts.itertuples(name=None)))
+    if state.get("bond_cash_scope") != scope:
+        drop_keys("bond_cash_value_")
+        state.bond_cash_scope = scope
+    currency = quotes.Currency.iloc[0]
+    with st.expander("Financing overrides"):
+        for leg, ident in quotes.ID.items():
+            with st.container(horizontal=True):
+                method = st.selectbox(f"Funding · {ident}", ["Repo rate", "Signed funding"], key=f"bond_funding_{ident}",
+                                      persist_state="session", on_change=drop_keys, args=(f"bond_cash_value_{ident}_fund",))
+                if method == "Signed funding":
+                    cash = st.number_input(f"Net funding · {ident} ({currency})", value=None, format="%.6f",
+                                           key=f"bond_cash_value_{ident}_fund", persist_state="session")
+                    quotes.at[leg, "Funding"] = cash
+                else:
+                    rate = rows.loc[ident].get("repo_rate_pct")
+                    rate = st.number_input(f"Repo · {ident} (% p.a.)", value=None if pd.isna(rate) else float(rate),
+                                           format="%.6f", key=f"bond_rate_{ident}", placeholder="Use shared rate",
+                                           persist_state="session")
+                    rate = repo if rate is None else rate
+                    if rate is not None:
+                        quotes.at[leg, "Rate"] = rate / 100
+    details = []
+    for leg, ident in quotes.ID.items():
+        row = dict(rows.loc[ident], settlement_date=quotes.at[leg, "Settlement"])
+        same = row["settlement_date"] == exit_date
+        info = {}
+        if spline is not None:
+            try:
+                info = curves.roll(row, market, spline, exit_date)
+            except ValueError as exc:
+                st.caption(f"{ident} · {exc}")
+        if not info and same:
+            info = dict(roll_price=row["dirty_price"], coupons=0.)
+        if not info and pd.notna(row["coupon_pct"]):
+            try:
+                info = curves.coupon_flows(row, market, exit_date)
+            except ValueError as exc:
+                st.caption(f"{ident} · {exc}")
+        quotes.at[leg, "Roll"] = info.get("roll_price", np.nan)
+        quotes.at[leg, "Flows"] = info.get("coupons", np.nan)
+        if not same:
+            for field, name in (("Entry", "Entry dirty"), ("Roll", "Rolled dirty"), ("Flows", "Interim coupons")):
+                if pd.isna(quotes.at[leg, field]):
+                    quotes.at[leg, field] = st.number_input(
+                        f"Supplied · {ident} · {name} per 100", value=None, format="%.9f",
+                        key=f"bond_cash_value_{ident}_{field}", persist_state="session")
+        details.append({"Issue": ident, "Entry settlement": row["settlement_date"], "Horizon settlement": exit_date,
+                        "Days": (exit_date - row["settlement_date"]).days, "Entry dirty": quotes.at[leg, "Entry"],
+                        "Rolled dirty": quotes.at[leg, "Roll"], "Full gap (bp)": info.get("gap_bp"),
+                        "Coupons": quotes.at[leg, "Flows"], "Repo (%)": quotes.at[leg, "Rate"] * 100,
+                        "Signed funding": quotes.at[leg, "Funding"], "Receivable": info.get("receivable"),
+                        **{name: ", ".join(f"{d:%Y-%m-%d}" for d in info.get(key, ()))
+                           for key, name in (("coupon_dates", "Entitlement"), ("payment_dates", "Payment"))}})
+    return quotes, pd.DataFrame(details)
+
+
+def show_bond_carry(series, positions, rows, market, spline, side, scale, confirmed):
+    st.subheader("Carry")
+    fit = state.get("fit") if confirmed else None
+    paths = state.get("passage_result") if fit else None
+    if paths and paths["reference"] != fit["mu"]:
+        paths = None
+    horizon = carry_horizon(series, paths, positions.Maturity.min())
     if not horizon:
         return
-    end, steps = horizon
-    currency = positions["Currency"].iloc[0]
-    quotes = None
-    if steps and end < positions["Maturity"].min():
-        st.caption(f"{currency} per Face · Entry and unchanged-curve Roll are dirty prices. Flows include coupons "
-                   "and other interim receipts. Enter signed net Funding for the entire traded amount, including "
-                   "borrow costs. Receipts are positive. Exclude convergence and count each cash flow once.")
-        keys = ["ID", "Traded", "Face", "Quote", "Currency"]
-        cash = positions[keys].assign(Horizon=end, Entry=positions.get("Entry", np.nan),
-                                      Roll=np.nan, Flows=np.nan, Funding=np.nan)
-        if "Entry" in positions:
-            keys.append("Entry")
-        identity = (tuple(cash[keys].itertuples(name=None)), end, side, scale, paths and paths["reference"],
-                    state.get("passage_grid"), state.get("passage_steps"), state.get("passage_seed"))
-        quotes = bond_grid("bond_cash", identity, cash, disabled=keys + ["Horizon"],
-                           column_order=["ID", "Traded", "Face", "Entry", "Roll", "Flows", "Funding"],
-                           alt="Dirty prices, interim receipts and signed funding for the displayed dates")
-    income = pca.bond_carry(positions, end, quotes)
-    st.dataframe(positions[["ID"]].assign(Carry=income), hide_index=True, alt=f"Signed carry in {currency} by issue")
-    st.text(f"Total horizon carry {income.sum():+,.2f} {currency}")
-    if not confirmed or "fit" not in state:
-        return
-    change = 0.
-    if steps:
-        values, _ = models.conditional_distributions(state.fit, series.iloc[-1], steps)
-        change = values["change"][0]
-    cost = state.get("cost")
-    costs = f"Round-trip cost {2*cost*scale:,.2f}" if cost is not None else "Enter a one-way cost on Conditional Distributions"
-    st.caption(f"Ideal spread at this horizon · {currency} · Expected gross convergence "
-               f"{side*scale*change:+,.2f} · {costs}. "
-               "Keep horizon carry separate from the annual carry assumption.")
-
-
-def fitted_issues(legs, start, currency):
-    """Offer the adjusted valuations only for the position's issuer and exact entry date."""
-    result = state.get("curve_result")
+    end, steps, longer = horizon
+    result = carry_quotes(positions, rows, end, market, spline)
     if not result:
         return
-    source, panel = state.curve_source, state.panel
-    match = result["history"].get(start)
-    issuer = panel.get("issuer")
-    compatible = issuer == source["issuer"] or (
-        issuer == source["market"] and source["issuer"].lower() in data._MARKETS[issuer][1])
-    if source["currency"] != currency or not panel.get("nominal") or not compatible or not match or "error" in match:
-        st.caption("No compatible issue valuation on the entry date. Enter dated quotes manually.")
-        return
-    method = result["settings"][-1]
-    if st.radio("Issue valuations", [f"{method} · {start:%Y-%m-%d}", "Manual"], horizontal=True,
-                key="bond_fit_source", persist_state="session") == "Manual":
-        return
-    bonds = match["bonds"].sort_values("maturity_date").set_index("issue_id")
-    labels = {id_: f"{id_} · {b.maturity_date:%Y-%m-%d} · {b.spread_bp:+.3f} bp"
-              + ("" if b.independent else " · Mechanically fitted") for id_, b in bonds.iterrows()}
-    with st.container(horizontal=True):
-        ids = [st.selectbox(str(leg), list(labels), format_func=labels.get, index=None, key=f"bond_fit_{leg}",
-                            persist_state="session") for leg in legs]
-    if None in ids:
-        return pd.DataFrame()
-    selected = bonds.loc[ids]
-    return pd.DataFrame(dict(Curve=legs, ID=ids, Quote=start, Currency=currency,
-                             Maturity=selected.maturity_date.to_numpy(), Spread=selected.spread_bp.to_numpy(),
-                             Entry=selected.dirty_price.to_numpy(), BPV=selected.bpv.to_numpy(), Use=True))
-
-
-def bond_section(series, weights, vectors, currency, *, confirmed=False):
-    side = SIDES.get(state.get("side"))
-    if not currency:
-        st.info("Supply one valuation currency on Sources.")
-        return
-    weights = weights[weights.ne(0)]
-    legs, start = weights.index, series.index[-1]
-    st.caption(f"Select one {currency} issue per curve point as of {start:%Y-%m-%d}. Use YYYY-MM-DD. "
-               "Spread = observed yield less fitted issue yield in bp, independent of PCA residuals. "
-               "For fixed coupons, positive means relatively cheap and negative means rich.")
-    reset: dict = dict(on_change=drop_keys, args=("bond_cash",))
-    quotes = fitted_issues(legs, start, currency)
-    if quotes is None:
-        blank = pd.DataFrame(dict(Curve=legs, ID="", Quote="", Currency="", Maturity="", Spread=np.nan, Use=False))
-        quotes = bond_grid("bond_issues", (tuple(legs), start, currency), blank, num_rows="dynamic",
-                           column_config={"Curve": st.column_config.SelectboxColumn(options=list(legs)),
-                                          "Spread": st.column_config.NumberColumn("Issue spread (bp)")},
-                           alt="Dated bond candidates with observed minus fitted yield", **reset)
-        if quotes.empty or quotes.equals(blank):
-            return
-    elif quotes.empty:
-        return
+    quotes, details = result
+    parts = pca.bond_carry(positions, end, quotes, details=True)
+    currency = positions.Currency.iloc[0]
+    columns = ["Dirty price change", "Coupons", "Funding", "Net carry"]
+    display = parts.set_axis(columns, axis=1)
+    display.insert(0, "Issue", positions.ID)
+    st.dataframe(display, hide_index=True, placeholder="—", alt=f"Signed carry components in {currency}",
+                 column_config={name: st.column_config.NumberColumn(format="%.2f") for name in columns})
+    if parts.Carry.notna().all():
+        total = parts.Carry.sum()
+        st.markdown(f"**Total carry · {total:+,.2f} {currency} · {end:%Y-%m-%d}**")
+        if total < 0 and longer:
+            st.caption("Select the 90th percentile to check the cost of a longer wait.")
+    elif parts[["Price", "Coupons"]].isna().any().any():
+        st.caption("Complete the missing dirty prices and interim coupons. Enter zero explicitly for no coupons.")
     else:
-        st.dataframe(quotes.drop(columns=["Use", "Currency"]).rename(columns={"Spread": "Issue spread (bp)",
-                     "Entry": "Observed dirty"}), hide_index=True, alt="Selected dated issues and adjusted spreads")
-    try:
-        issues = pca.bond_issues(quotes, legs, start, currency)
-        st.caption(f"BPV = {currency} loss per 1 bp yield rise per stated Face at entry. Lot is optional. "
-                   "The mapped constant-maturity loadings approximate actual issue sensitivities.")
-        fitted = "BPV" in issues
-        blank = issues[["ID"]].assign(Face=100. if fitted else np.nan, BPV=issues.get("BPV", np.nan), Lot=np.nan)
-        terms = bond_grid("bond_terms", tuple(issues.itertuples(name=None)), blank,
-                          disabled=["ID", "Face", "BPV"] if fitted else ["ID"],
-                          alt="BPV face units, BPV and optional lot increments", **reset)
-        if not terms["ID"].equals(issues["ID"]):
-            raise ValueError("Match each BPV to its selected issue.")
-        bases = {"Money per synthetic bp": None, **{f"Absolute face of {row.ID}": leg
-                                                    for leg, row in issues.iterrows()}}
-        with st.container(horizontal=True):
-            basis = st.selectbox("Sizing basis", list(bases), key="bond_scale_basis",
-                                 persist_state="session", **reset)
-            amount = st.number_input(f"{basis} ({currency})", value=None, format="%.8g",
-                                     key=f"bond_scale_{basis}", persist_state="session", **reset)
-        if side is None or amount is None:
-            st.caption("Choose a direction on Hedge Ratios and enter a positive size for signed amounts.")
-            return
-        anchor = bases[basis]
-        terms = issues.drop(columns="BPV", errors="ignore").join(terms[["Face", "BPV", "Lot"]])
-        scale, bonds = pca.bond_size(weights, terms, side, amount, anchor)
-        leg = anchor if anchor is not None else legs[0]
-        ratio = bonds["Ideal"] / abs(bonds.loc[leg, "Ideal"])
-        st.caption(f"B = {scale:,.8g} {currency} per synthetic bp · Positive face means buy. "
-                   f"Ratios use the absolute ideal face of {issues.loc[leg, 'ID']}.")
-        st.dataframe(bonds[["ID", "Ideal", "Traded", "Exposure"]].assign(Ratio=ratio),
-                     column_config={"Exposure": "Yield weight"},
-                     alt="Signed theoretical and traded face amounts, yield exposures and theoretical ratios")
-        if bonds["Lot"].notna().any():
-            loadings = vectors.loc[legs].T
-            ideal, actual = loadings @ (side * weights), loadings @ bonds["Exposure"]
-            st.dataframe(pd.DataFrame(dict(Ideal=ideal, Traded=actual, Difference=actual-ideal)),
-                         alt="Factor exposures before and after rounding to the nearest lot")
-            if (np.sign(bonds["Ideal"]) != np.sign(bonds["Traded"])).any():
-                st.warning("Rounding removed a leg or changed its sign.")
-            st.caption("Rounding can leave residual factor risk. Forecasts describe the ideal spread.")
-        show_bond_carry(series, bonds, side, scale, confirmed)
-    except (ValueError, OverflowError) as exc:
-        st.info(str(exc))
+        gross = parts.Price.sum() + parts.Coupons.sum()
+        st.caption(f"Before financing · {gross:+,.2f} {currency} · Supply a rate or signed funding for each issue.")
+    with st.expander("Calculation details"):
+        st.dataframe(details, hide_index=True, placeholder="—", alt="Settlement, prices per 100, coupon dates and financing")
+        st.caption("Prices and coupons per 100. The entry curve and full yield gap to that curve stay fixed. "
+                   "Coupons earned after entry through exit count once, including unpaid receivables. No reinvestment.")
+        st.caption(f"Simple repo · ACT/{quotes.Basis.iloc[0]} · Full cash financing, no haircut or margin repricing. "
+                   f"Signed funding in {currency} replaces repo for the whole leg and includes any borrowing fees.")
+        if market == "US Treasury":
+            st.caption("US Treasury settlement defaults to T+1 on the Fedwire calendar when available.")
+    if fit and steps:
+        values, _ = models.conditional_distributions(fit, series.iloc[-1], steps)
+        gross = side * scale * values["change"][0]
+        cost = state.get("cost")
+        costs = f" Round-trip cost {2 * cost * scale:,.2f} {currency}." if cost is not None else ""
+        st.caption(f"Ideal synthetic spread · Expected gross convergence at this horizon {gross:+,.2f} {currency}.{costs} "
+                   "Horizon carry is separate from the annual carry assumption.")
+
+
+def bond_section(panel, draft):
+    series = draft["position"]
+    weights = draft["weights"].loc[lambda w: w.ne(0)]
+    day, currency = series.index[-1], panel["currency"]
+    confirmed = state.get("confirmed")
+    if day != panel["levels"].index[-1] or day > panel["asof"] or confirmed and (
+            confirmed["identity"] != draft["identity"] or confirmed["series"].index[-1] != day
+            or not confirmed["weights"].equals(draft["weights"])):
+        st.info("Review the current position and its entry date on Hedge Ratios.")
+        return
+    market = next((name for name, (unit, aliases) in data._MARKETS.items()
+                   if unit == currency and (panel.get("issuer") or "").lower() in aliases), None)
+    if not market or not panel.get("nominal") or not panel.get("kind"):
+        st.info("Bond selection requires an identified nominal US Treasury or German federal yield curve "
+                "with matching currency and yield convention.")
+        forward("sources")
+        return
+    side = SIDES.get(state.get("side"))
+    tenors = "–".join(leg_labels(panel, weights.index))
+    source = panel.get("method") or panel["origin"]
+    timing = " · Retrospective" if panel.get("retrospective") else ""
+    st.caption(f"{day:%Y-%m-%d} · {currency} · {tenors} · {state.get('side') or 'No direction'} · "
+               f"PCA · {source} · {panel['kind']} · {panel['mode']}{timing}")
+    if "zero" in panel["kind"].lower():
+        st.caption("Translating zero-yield exposures to coupon-bond yields is approximate.")
+    st.subheader("Bond selection")
+    selected = select_issues(panel, weights, day, side, market)
+    if selected:
+        issues, rows, spline = selected
+        size = position_size(weights, issues, rows, side, currency)
+        if size:
+            scale, positions = size
+            show_bond_carry(series, positions, rows, market, spline, side, scale, confirmed)
 
 
 def show_precision(series):
@@ -3689,9 +4063,7 @@ def render_page():
     elif page in RESEARCH:
         show_research(state.confirmed["series"])
     elif page == "bonds":
-        draft = state.draft
-        bond_section(draft["position"], draft["weights"], state.basis["loadings"], panel["currency"],
-                     confirmed="confirmed" in state)
+        bond_section(panel, state.draft)
     elif page != "spread":
         b = state.basis
         if b["changes"] and page not in ("hedge", "exposure", "stability"):

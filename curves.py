@@ -21,7 +21,7 @@ FREQUENCY = {"US Treasury": 2, "German federal": 1}
 
 @lru_cache
 def _calendar(market):
-    """Regular Fedwire and TARGET payment holidays. Settlement is supplied explicitly."""
+    """Regular Fedwire and TARGET payment holidays."""
     if market == "US Treasury":
         # Fedwire stays open on Friday when a fixed-date holiday falls on Saturday.
         rules = [holiday.Holiday(h.name, month=h.month, day=h.day, start_date=h.start_date,
@@ -37,6 +37,18 @@ def _calendar(market):
     return np.busdaycalendar(holidays=dates.to_numpy(dtype="datetime64[D]"))
 
 
+def settlement_date(quote, market):
+    """Regular-way secondary Treasury trades use T+1 on the Fedwire calendar."""
+    quote = pd.Timestamp(quote)
+    if market != "US Treasury" or not 1986 <= quote.year < 2200:
+        return None
+    day, calendar = np.datetime64(quote.date()), _calendar(market)
+    if not np.is_busday(day, busdaycal=calendar):
+        return None
+    date = pd.Timestamp(np.busday_offset(day, 1, busdaycal=calendar))
+    return date if date.year < 2200 else None
+
+
 def _roll(anchor, months):
     """Shift directly from the contractual anchor, preserving month ends through February."""
     years, month = divmod(anchor.month - 1 + months, 12)
@@ -45,13 +57,16 @@ def _roll(anchor, months):
     return anchor.replace(year=year, month=month + 1, day=last if anchor.is_month_end else min(last, anchor.day))
 
 
+def _payments(dates, market):
+    return np.busday_offset(np.array(dates, dtype="datetime64[D]"), 0, roll="forward",
+                            busdaycal=_calendar(market))
+
+
 def _times(settlement, dates, market):
     """ACT/365 fixed to following business-day payments. Accrual dates stay unadjusted."""
     if settlement.year < (1971 if market == "US Treasury" else 1999) or dates[-1].year >= 2200:
         raise ValueError("Payment dates outside the supported calendar.")
-    payments = np.busday_offset(np.array(dates, dtype="datetime64[D]"), 0, roll="forward",
-                                busdaycal=_calendar(market))
-    return (payments - np.datetime64(settlement, "D")).astype(float) / 365
+    return (_payments(dates, market) - np.datetime64(settlement, "D")).astype(float) / 365
 
 
 def benchmark(settlement, years, market):
@@ -77,6 +92,12 @@ class Bond:
         if self.frequency == 2 and self.periods[-1] <= 1:
             return self.flows[-1] / (1 + rate * self.periods[-1])
         return self.flows @ np.exp(-self.periods * np.log1p(rate))
+
+    def bpv(self, y):
+        value = (self.price(y - .0001) - self.price(y + .0001)) / 2
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("Nonpositive or nonfinite BPV. Check price and terms.")
+        return value
 
     def yield_from_price(self, dirty):
         if not np.isfinite(dirty) or dirty <= 0:
@@ -107,20 +128,15 @@ def unfamiliar_type(label):
     return all(re.sub("[^a-z]", "", label.lower()) not in issue_types(m) for m in FREQUENCY)
 
 
-def _schedule(row, market, min_years):
-    """Regular bullet coupons, Actual/Actual ICMA. The original issue date only affects age."""
-    settlement, maturity = row["settlement_date"], row["maturity_date"]
-    coupon, frequency = row["coupon_pct"], FREQUENCY[market]
-    if pd.isna(settlement) or pd.isna(maturity) or not row["quote_date"] <= settlement < maturity:
-        raise ValueError("Use quote date ≤ settlement < maturity.")
-    if row.get("issue_date", pd.NaT) > row["quote_date"]:
+def _convention(row, market):
+    if market not in FREQUENCY:
+        raise ValueError("Choose US Treasury or German federal bond conventions.")
+    if pd.notna(row.get("frequency")) and row["frequency"] != FREQUENCY[market]:
+        raise ValueError(f"Use {FREQUENCY[market]} payment(s) per year.")
+    if pd.notna(row.get("issue_date")) and row["issue_date"] > row["quote_date"]:
         raise ValueError("Original issue date follows the quote date.")
-    if maturity < _roll(settlement, round(12 * min_years)):
-        raise ValueError("Below the minimum remaining maturity.")
-    if pd.isna(coupon) or not np.isfinite(coupon) or coupon < 0 or row["frequency"] != frequency:
-        raise ValueError(f"Supply a nonnegative coupon and {frequency} payment(s) per year.")
     flags = ("inflation_linked", "floating_rate", "callable", "stripped", "amortising")
-    if any(row.get(key) == 1 for key in flags):
+    if any(pd.notna(row.get(key)) and row[key] == 1 for key in flags):
         raise ValueError("Only nominal fixed-rate bullet issues are supported.")
     allowed = {
         "instrument_type": issue_types(market),
@@ -130,6 +146,18 @@ def _schedule(row, market, min_years):
         if pd.notna(row.get(key)) and re.sub("[^a-z]", "", str(row[key]).lower()) not in options:
             raise ValueError(f"Unsupported {key} {row[key]}.")
 
+
+def _cashflows(row, market, min_years):
+    """Regular bullet coupons, Actual/Actual ICMA. The original issue date only affects age."""
+    _convention(row, market)
+    settlement, maturity = row["settlement_date"], row["maturity_date"]
+    coupon, frequency = row.get("coupon_pct"), FREQUENCY[market]
+    if pd.isna(settlement) or pd.isna(maturity) or not row["quote_date"] <= settlement < maturity:
+        raise ValueError("Use quote date ≤ settlement < maturity.")
+    if maturity < _roll(settlement, round(12 * min_years)):
+        raise ValueError("Below the minimum remaining maturity.")
+    if pd.isna(coupon) or not np.isfinite(coupon) or coupon < 0 or pd.isna(row.get("frequency")):
+        raise ValueError(f"Supply a nonnegative coupon and {frequency} payment(s) per year.")
     months = 12 // frequency
     dates = []
     previous = maturity
@@ -158,34 +186,102 @@ def _schedule(row, market, min_years):
     periods = np.arange(1, len(dates) + 1) - elapsed
     if not coupon:
         dates, periods, flows = dates[-1:], periods[-1:], flows[-1:]
-    return Bond(_times(settlement, dates, market), flows, periods, frequency), payment * elapsed
+    return Bond(_times(settlement, dates, market), flows, periods, frequency), payment * elapsed, dates
+
+
+def _schedule(row, market, min_years):
+    return _cashflows(row, market, min_years)[:2]
+
+
+def _entry_price(row, interest):
+    """Combine observed clean price and accrued interest exactly once, in units per 100."""
+    clean, dirty = row.get("clean_price"), row.get("dirty_price")
+    accrued = row.get("accrued")
+    if pd.isna(accrued):
+        accrued = interest
+    if pd.isna(accrued) and pd.notna(clean) and pd.notna(dirty):
+        accrued = dirty - clean
+    precision = row.get("quote_precision")
+    precision = .001 if pd.isna(precision) else precision
+    maximum = np.inf
+    if pd.notna(row.get("coupon_pct")) and pd.notna(row.get("frequency")):
+        maximum = 0 if interest == 0 else row["coupon_pct"] / row["frequency"]
+    if (not np.isfinite(precision) or precision <= 0 or
+            pd.notna(accrued) and (not np.isfinite(accrued) or not 0 <= accrued <= maximum)):
+        raise ValueError("Check accrued interest and positive quote precision per 100.")
+    if pd.notna(clean):
+        if not np.isfinite(clean) or clean <= 0:
+            raise ValueError("Supply a finite positive clean price.")
+        if pd.notna(accrued):
+            if pd.notna(dirty) and not np.isclose(dirty, clean + accrued, rtol=1e-14, atol=precision):
+                raise ValueError("Clean price plus accrued interest differs from dirty price.")
+            if pd.isna(dirty):
+                dirty = clean + accrued
+    return accrued, dirty, precision
 
 
 def _terms(row, market, min_years):
     bond, interest = _schedule(row, market, min_years)
-    accrued = row.get("accrued")
-    if pd.isna(accrued):
-        accrued = interest
-    precision = row.get("quote_precision")
-    precision = .001 if pd.isna(precision) else precision
-    maximum = row["coupon_pct"] / bond.frequency if interest else 0
-    if not np.isfinite([accrued, precision]).all() or precision <= 0 or not 0 <= accrued <= maximum:
-        raise ValueError("Check accrued interest and positive quote precision per 100.")
-    clean, dirty = row.get("clean_price"), row.get("dirty_price")
-    if pd.notna(clean):
-        if not np.isfinite(clean) or clean <= 0:
-            raise ValueError("Supply a finite positive clean price.")
-        if pd.notna(dirty) and not np.isclose(dirty, clean + accrued, rtol=1e-14, atol=precision):
-            raise ValueError("Clean price plus accrued interest differs from dirty price.")
-        if pd.isna(dirty):
-            dirty = clean + accrued
+    accrued, dirty, _ = _entry_price(row, interest)
     if pd.isna(dirty):
         raise ValueError("Supply a dirty or clean price per 100.")
     y = bond.yield_from_price(dirty)
-    bpv = (bond.price(y - .0001) - bond.price(y + .0001)) / 2
-    if not np.isfinite(bpv) or bpv <= 0:
-        raise ValueError("Nonpositive or nonfinite BPV. Check price and terms.")
-    return dict(row, bond=bond, accrued=accrued, dirty_price=dirty, ytm=y, bpv=bpv)
+    return dict(row, bond=bond, accrued=accrued, dirty_price=dirty, ytm=y, bpv=bond.bpv(y))
+
+
+def supplied_valuation(row, market):
+    """Complete an issue valuation from per-100 prices, decimal yields or a spread in bp."""
+    result = dict(row)
+    for key in ("dirty_price", "fitted_price", "bpv", "coupon_pct", "ytm", "fitted_ytm", "spread_bp"):
+        value = result.get(key)
+        if pd.isna(value):
+            result[key] = np.nan
+        elif (not np.isfinite(value) or key in ("dirty_price", "fitted_price", "bpv") and value <= 0
+              or key == "coupon_pct" and value < 0):
+            raise ValueError(f"Check the supplied {key}.")
+    settlement = result.get("settlement_date")
+    if pd.notna(settlement) and not result["quote_date"] <= settlement < result["maturity_date"]:
+        raise ValueError("Use quote date ≤ settlement < maturity.")
+    bond, interest = None, np.nan
+    if all(pd.notna(result.get(k)) for k in ("settlement_date", "coupon_pct", "frequency")):
+        bond, interest = _schedule(result, market, min_years=0)
+        result["bond"] = bond
+    else:
+        _convention(result, market)
+    accrued, dirty, precision = _entry_price(result, interest)
+    if bond and not np.isclose(accrued, interest, atol=precision, rtol=0):
+        raise ValueError("Accrued interest differs from the coupon schedule.")
+    result.update(accrued=accrued, dirty_price=dirty)
+    pairs = (("dirty_price", "ytm"), ("fitted_price", "fitted_ytm"))
+    for price, y in pairs:
+        if bond and pd.notna(result[price]):
+            implied = bond.yield_from_price(result[price])
+            if pd.notna(result[y]) and not np.isclose(bond.price(result[y]), result[price], atol=precision, rtol=0):
+                raise ValueError(f"Supplied {y} and {price} disagree.")
+            result[y] = implied
+    y, fitted, spread = result["ytm"], result["fitted_ytm"], result["spread_bp"]
+    if pd.notna(y) and pd.notna(fitted):
+        implied = (y - fitted) * 1e4
+        if pd.notna(spread) and not np.isclose(spread, implied, atol=.001, rtol=0):
+            raise ValueError("Supplied spread and yields disagree.")
+        result["spread_bp"] = implied
+    elif pd.isna(spread):
+        raise ValueError("Supply a spread in bp, both yields or both prices with complete bond terms.")
+    elif pd.notna(y):
+        result["fitted_ytm"] = y - spread / 1e4
+    elif pd.notna(fitted):
+        result["ytm"] = fitted + spread / 1e4
+    if bond and pd.notna(result["ytm"]):
+        for price, y in pairs:
+            if pd.isna(result[price]):
+                result[price] = bond.price(result[y])
+                if not np.isfinite(result[price]) or result[price] <= 0:
+                    raise ValueError(f"Invalid price implied by {y}.")
+        bpv = bond.bpv(result["ytm"])
+        if pd.notna(result["bpv"]) and not np.isclose(result["bpv"], bpv, rtol=1e-6, atol=1e-8):
+            raise ValueError("Supplied BPV differs from the observed-yield BPV per 100.")
+        result["bpv"] = bpv
+    return result
 
 
 def prepare(rows, market, min_years=1.):
@@ -268,6 +364,58 @@ def discount(spline, times):
     if not np.isfinite(factors).all() or np.any(factors <= 0):
         raise ValueError("Check discount factors and keep payments inside the knot range.")
     return factors
+
+
+def _holding_period(row, market, settlement):
+    start = row.get("settlement_date")
+    if pd.isna(start) or pd.isna(settlement) or not start <= settlement < row["maturity_date"]:
+        raise ValueError("Use entry settlement ≤ horizon settlement < maturity.")
+    bond, interest, dates = _cashflows(row, market, min_years=0)
+    # The entry schedule already excludes the seller's coupon. At exit the seller is entitled.
+    earned = tuple(d for d in dates if d <= settlement)
+    payments = tuple(pd.to_datetime(_payments(earned, market)))
+    amounts = bond.flows[:len(earned)]
+    pending = sum(v for v, date in zip(amounts, payments) if date > settlement)
+    return bond, interest, dict(coupon_dates=earned, payment_dates=payments,
+                                coupons=amounts.sum(), receivable=pending)
+
+
+def coupon_flows(row, market, settlement):
+    """Unsigned coupons per 100, including any earned but unpaid coupon once."""
+    return _holding_period(row, market, pd.Timestamp(settlement))[2]
+
+
+def roll(row, market, spline, settlement):
+    """Age the bond on the entry curve, preserving its full observed-to-common yield gap."""
+    settlement = pd.Timestamp(settlement)
+    entry, interest, flows = _holding_period(row, market, settlement)
+    if spline is None:
+        raise ValueError("Supply the rolled dirty price without a fitted discount curve.")
+    _, dirty, _ = _entry_price(row, interest)
+    if pd.isna(dirty) or not np.isfinite(dirty) or dirty <= 0:
+        raise ValueError("Supply an entry dirty price.")
+    common = entry.flows @ discount(spline, entry.times)
+    if pd.notna(row.get("common_price")):
+        if not np.isclose(row["common_price"], common, rtol=1e-11, atol=1e-11):
+            raise ValueError("Entry common price differs from the fitted curve.")
+        common = row["common_price"]
+    y = row.get("ytm")
+    if pd.isna(y):
+        y = entry.yield_from_price(dirty)
+    if not np.isclose(entry.price(y), dirty, rtol=1e-11, atol=1e-11):
+        raise ValueError("Entry yield differs from the observed dirty price.")
+    gap = y - entry.yield_from_price(common)
+    terms = dict(row, settlement_date=settlement, ex_coupon_date=pd.NaT)
+    aged, _ = _schedule(terms, market, min_years=0)
+    curve_ytm = aged.yield_from_price(aged.flows @ discount(spline, aged.times))
+    price = aged.price(curve_ytm + gap)
+    if not np.isfinite(price) or price <= 0:
+        raise ValueError("Check the rolled yield and remaining cash flows.")
+    if settlement == row["settlement_date"]:
+        if not np.isclose(price, dirty, rtol=1e-11, atol=1e-11):
+            raise ValueError("The unchanged settlement must reproduce the observed dirty price.")
+        price = dirty
+    return dict(flows, roll_price=price, curve_ytm=curve_ytm, gap_bp=gap * 1e4)
 
 
 def zero_rate(spline, years, compounding="continuous"):

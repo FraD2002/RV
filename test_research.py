@@ -348,6 +348,8 @@ class IssueCharacteristicChecks(unittest.TestCase):
                  "2024-01-03,002,4.2,410,ON,2024-01-02,USD,101,100.02,2024-01-03T19:00Z,200,1d,0,1,0")
         first, next_day = self.history(terms)
         self.assertEqual(first.repo_specialness_bp.iloc[0], -1.)
+        self.assertEqual(first.repo_rate_pct.iloc[0], 3.51)
+        self.assertTrue(pd.isna(first.repo_rate_pct.iloc[1]))
         self.assertAlmostEqual(first.bid_ask_price.iloc[0], .02)
         self.assertTrue(first.loc[first.issue_id == "002", ["repo_specialness_bp", "bid_ask_price"]].isna().all().all())
         np.testing.assert_allclose(first.net_flow_bn, [-.3, .2])
@@ -641,16 +643,107 @@ class CurveRouteChecks(unittest.TestCase):
         self.assertTrue(blocked(app, "curve_use"))
         confirm_portfolio(app, {"DGS2": 1., "DGS5": -1.})
         click(app, "bonds")
-        ids = bonds.sort_values("spread_bp").index[[0, -1]].tolist()
-        for leg, issue in zip(["DGS2", "DGS5"], ids):
+        legs, ids = ["DGS2", "DGS5"], ["002", "004"]
+        for leg in legs:
+            self.assertIsNone(app.selectbox(key="bond_fit_" + leg).value)
+        self.assertEqual(app.number_input(key="bond_months").value, 2)
+        self.assertTrue(app.selectbox(key="bond_fit_DGS2").disabled)
+        app.number_input(key="bond_months").set_value(None).run()
+        self.assertEqual(len(app.selectbox(key="bond_fit_DGS2").options), len(bonds))
+        for leg in legs:
+            app.selectbox(key="bond_fit_" + leg).select("002")
+        app.run()
+        self.assertFalse(any(w.key == "bond_scale_basis" for w in app.selectbox))
+        click(app, "hedge")
+        app.selectbox(key="side").select("Short spread").run()
+        click(app, "bonds")
+        app.number_input(key="bond_months").set_value(5).run()
+        for leg, issue in zip(legs, ids):
             app.selectbox(key="bond_fit_" + leg).select(issue)
+        state["bond_compare"] = True
+        state["bond_history"] = True
         app.run()
         self.assertFalse(app.exception)
+        self.assertTrue(any("Only the entry valuation" in w.value for w in app.caption))
         shown = next(t.value for t in app.dataframe if "Issue spread (bp)" in t.value)
-        np.testing.assert_allclose(shown["Issue spread (bp)"], bonds.loc[ids, "spread_bp"])
-        np.testing.assert_allclose(state["bond_terms"][2]["BPV"], bonds.loc[ids, "bpv"])
-        np.testing.assert_allclose(shown["Observed dirty"], bonds.loc[ids, "dirty_price"])
-        self.assertGreater(shown["Issue spread (bp)"].iloc[1], 0.)
+        self.assertAlmostEqual(shown.at[ids[0], "Issue spread (bp)"], bonds.at[ids[0], "spread_bp"])
+        app.number_input(key="bond_scale_Money per synthetic bp").set_value(1000.).run()
+        sized = next(t.value for t in app.dataframe if "BPV per 100" in t.value)
+        np.testing.assert_allclose(sized["BPV per 100"], bonds.loc[ids, "bpv"])
+        self.assertEqual(sized.Side.tolist(), ["Buy", "Sell"])
+        app.number_input(key="bond_lot_002").set_value(1e9).run()
+        self.assertTrue(any("002" in w.value for w in app.warning))
+        self.assertFalse(any(w.key == "bond_horizon" for w in app.selectbox))
+        app.number_input(key="bond_lot_002").set_value(None).run()
+        app.selectbox(key="bond_horizon").select("Manual date").run()
+        app.date_input(key="bond_date").set_value(date(2024, 4, 5)).run()
+        details = next(t.value for t in app.dataframe if "Entry dirty" in t.value)
+        np.testing.assert_allclose(details["Entry dirty"], bonds.loc[ids, "dirty_price"])
+        self.assertFalse(any("Total carry" in w.value for w in app.markdown))
+        app.number_input(key="bond_repo").set_value(0.).run()
+        self.assertTrue(any("Total carry" in w.value for w in app.markdown))
+        self.assertIs(state["basis"], basis)
+        app.date_input(key="bond_latest").set_value(date(2027, 1, 1)).run()
+        self.assertEqual(app.selectbox(key="bond_fit_DGS2").value, "002")
+        self.assertIsNone(app.selectbox(key="bond_fit_DGS5").value)
+        app.date_input(key="bond_latest").set_value(None).run()
+        self.assertIsNone(app.selectbox(key="bond_fit_DGS5").value)
+        click(app, "hedge")
+        app.selectbox(key="side").select("Long spread").run()
+        click(app, "bonds")
+        self.assertIsNone(app.selectbox(key="bond_fit_DGS2").value)
+        click(app, "curves")
+        app.selectbox(key="curve_loss").select(curves.LOSSES[0]).run()
+        click(app, "curve_run")
+        click(app, "bonds")
+        self.assertIsNone(state["bond_valuation_source"])
+        self.assertIs(state["basis"], basis)
+        state["curve_source"]["asof"] += pd.Timedelta(days=1)
+        app.run()
+        self.assertTrue(any("information cutoff" in w.value for w in app.caption))
+        state["curve_source"]["asof"] = dates[-1]
+        state["curve_result"]["history"][dates[-1]]["error"] = "Failed fit"
+        app.run()
+        self.assertTrue(any("No successful issue fit" in w.value for w in app.caption))
+
+    def test_supplied_valuations_and_cash(self):
+        dates = pd.bdate_range("2024-03-04", periods=20)
+        i = np.arange(len(dates))
+        self.files["rates.csv"] = pd.DataFrame(dict(Date=dates, DGS2=4 + np.sin(i), DGS5=3 + np.cos(i))).to_csv(
+            index=False).encode()
+        self.files["values.csv"] = (b"ID,Issuer,Currency,Quote,Maturity,Spread,BPV,Face,Dirty price,Repo rate %\n"
+                                    b"A,US,USD,2024-03-29,2026-03-29,2,.02,100,100,0\n"
+                                    b"B,US,USD,2024-03-29,2029-03-29,-3,.5,1000,101,-.25")
+        app = dashboard()
+        app.multiselect(key="pca_files").set_value(["rates.csv"]).run()
+        confirm_portfolio(app, {"DGS2": 1., "DGS5": -1.})
+        click(app, "hedge")
+        app.selectbox(key="side").select("Short spread").run()
+        click(app, "bonds")
+        app.multiselect(key="valuations_files").set_value(["values.csv"]).run()
+        self.assertFalse(app.exception)
+        app.selectbox(key="bond_fit_DGS2").select("A")
+        app.selectbox(key="bond_fit_DGS5").select("B").run()
+        app.number_input(key="bond_scale_Money per synthetic bp").set_value(10.).run()
+        app.selectbox(key="bond_horizon").select("Manual date").run()
+        app.date_input(key="bond_date").set_value(date(2024, 4, 5)).run()
+        self.assertEqual(app.number_input(key="bond_rate_B").value, -.25)
+        app.selectbox(key="bond_funding_B").select("Signed funding").run()
+        for issue in ("A", "B"):
+            app.number_input(key=f"bond_cash_value_{issue}_Roll").set_value(101.)
+            app.number_input(key=f"bond_cash_value_{issue}_Flows").set_value(0.)
+        app.number_input(key="bond_cash_value_B_fund").set_value(-10.).run()
+        self.assertFalse(app.exception)
+        self.assertTrue(any("Total carry · +490.00 USD" in w.value for w in app.markdown))
+        app.date_input(key="bond_date").set_value(date(2024, 4, 8)).run()
+        self.assertIsNone(app.number_input(key="bond_cash_value_B_fund").value)
+        self.assertIsNone(app.number_input(key="bond_cash_value_A_Roll").value)
+        self.assertEqual(app.number_input(key="bond_rate_A").value, 0.)
+        self.assertFalse(any("Total carry" in w.value for w in app.markdown))
+        app.session_state["panel"]["nominal"] = False
+        app.run()
+        self.assertFalse(any(w.key == "valuations_files" for w in app.multiselect))
+        self.assertTrue(any("nominal" in w.value for w in app.info))
 
     def test_parameter_history_without_bonds(self):
         self.files["p.csv"] = (b"Date,Beta0,Beta1,Beta2,Beta3,Tau1,Tau2\n"
@@ -4300,3 +4393,280 @@ class BenchmarkChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same issuer"):
             benchmarks.compare(benchmarks.reference(observed, meta.assign(Column=["DFII2", "DFII5"]), "USD"),
                                history, "US Treasury", [2, 5])
+
+
+class BondRollChecks(unittest.TestCase):
+    def setUp(self):
+        self.market = "US Treasury"
+        self.note = dict(issue_id="A", quote_date=pd.Timestamp("2024-02-28"),
+                         settlement_date=pd.Timestamp("2024-02-29"), maturity_date=pd.Timestamp("2025-02-28"),
+                         coupon_pct=4., frequency=2)
+        self.due = pd.Timestamp("2024-08-31")
+        self.paid = pd.Timestamp("2024-09-03")
+
+    def test_constant_gap_roll(self):
+        # Both splines give D(t) = exp(-.03 t). The fitted issue has a premium to this curve.
+        splines = (curves.CubicSpline([0., 1.], [0., .03]),
+                   curves.ExponentialSpline(.03, np.polynomial.Polynomial([1.]), 1.))
+        for market, frequency in curves.FREQUENCY.items():
+            terms = dict(self.note, frequency=frequency)
+            bond, _ = curves._schedule(terms, market, 0)
+            common = bond.flows @ np.exp(-.03 * bond.times)
+            y = bond.yield_from_price(common)
+            row = curves.supplied_valuation(dict(terms, ytm=y+.001, fitted_ytm=y-.002,
+                                                  common_price=common), market)
+            self.assertGreater(row["fitted_price"], common)
+            self.assertAlmostEqual(row["spread_bp"], 30.)
+            for spline in splines:
+                with self.subTest(market=market, spline=type(spline).__name__):
+                    same = curves.roll(row, market, spline, terms["settlement_date"])
+                    self.assertEqual(same["roll_price"], row["dirty_price"])
+                    self.assertEqual(same["coupons"], 0.)
+                    result = curves.roll(row, market, spline, self.due)
+                    self.assertAlmostEqual(result["gap_bp"], 10.)
+                    self.assertEqual(result["coupons"], 2. if frequency == 2 else 0.)
+                    # A single remaining payment, with 181 days to redemption.
+                    periods = 1. if frequency == 2 else 181/365
+                    rate = np.expm1(.03 * 181/365 / periods) + .001 / frequency
+                    self.assertAlmostEqual(result["roll_price"], (100+4/frequency) / (1+rate)**periods)
+
+    def test_coupon_entitlement(self):
+        note = dict(self.note, clean_price=100., ex_coupon_date=self.due)
+        before = curves.coupon_flows(note, self.market, self.due - pd.Timedelta(days=1))
+        self.assertEqual(before["coupons"], 0.)
+        earned = curves.roll(note, self.market, curves.CubicSpline([0, 1], [0, 0]), self.due)
+        self.assertEqual(earned["coupon_dates"], (self.due,))
+        self.assertEqual(earned["payment_dates"], (self.paid,))
+        self.assertEqual((earned["coupons"], earned["receivable"]), (2., 2.))
+        paid = curves.coupon_flows(note, self.market, self.paid)
+        self.assertEqual((paid["coupons"], paid["receivable"]), (2., 0.))
+        for terms in (dict(self.note, settlement_date=self.due), dict(self.note, coupon_pct=0.)):
+            self.assertEqual(curves.coupon_flows(terms, self.market, self.paid)["coupons"], 0.)
+
+    def test_settlement_and_coverage(self):
+        self.assertEqual(curves.settlement_date(date(2018, 12, 31), self.market), pd.Timestamp("2019-01-02"))
+        self.assertEqual(curves.settlement_date(date(2019, 4, 1), self.market), pd.Timestamp("2019-04-02"))
+        self.assertIsNone(curves.settlement_date(self.due, self.market))
+        self.assertIsNone(curves.settlement_date(self.paid, "German federal"))
+        for end in (self.note["quote_date"], self.note["maturity_date"]):
+            with self.assertRaises(ValueError):
+                curves.coupon_flows(self.note, self.market, end)
+        for spline in (curves.CubicSpline([0., .5], [0., .01]),
+                       curves.ExponentialSpline(.03, np.polynomial.Polynomial([1.]), .5)):
+            with self.assertRaises(ValueError):
+                curves.roll(dict(self.note, dirty_price=100.), self.market, spline, self.due)
+
+    def test_supplied_prices_and_yields(self):
+        terms = dict(self.note, settlement_date=pd.Timestamp("2024-05-01"), clean_price=99.5,
+                     fitted_price=101.)
+        result = curves.supplied_valuation(terms, self.market)
+        dirty = 99.5 + 2 * 62/184
+        self.assertAlmostEqual(result["dirty_price"], dirty)
+        bond, y = result["bond"], result["ytm"]
+        self.assertAlmostEqual(bond.price(y), dirty)
+        self.assertAlmostEqual(bond.price(result["fitted_ytm"]), 101.)
+        self.assertAlmostEqual(result["bpv"], (bond.price(y-.0001) - bond.price(y+.0001)) / 2)
+        self.assertAlmostEqual(result["spread_bp"], (y - result["fitted_ytm"]) * 1e4)
+        self.assertEqual(curves.supplied_valuation(dict(spread_bp=-2.), self.market)["spread_bp"], -2.)
+        pair = curves.supplied_valuation(dict(ytm=.021, fitted_ytm=.022), self.market)
+        self.assertAlmostEqual(pair["spread_bp"], -10.)
+        for change in (dict(ytm=.01), dict(fitted_ytm=.04), dict(accrued=.01), dict(dirty_price=99.5),
+                       dict(spread_bp=-2.), dict(bpv=2.), dict(inflation_linked=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                curves.supplied_valuation(dict(terms, **change), self.market)
+
+
+class ValuationSourceChecks(unittest.TestCase):
+    day = pd.Timestamp("2024-01-03")
+    prices = ("Date,ID,Settlement,Dirty,Quote timestamp,Available timestamp\n"
+              "2024-01-03,001,2024-01-05,101,2024-01-03T15:00Z,2024-01-03T15:00Z")
+
+    def test_intraday_bid_ask(self):
+        def match(bid, ask, release):
+            terms = ("Date,ID,Maturity,Coupon %,Repo rate %,Bid price,Ask price,Bid timestamp,Ask timestamp,"
+                     "Available timestamp\n2024-01-03,001,2032-01-31,3,-0.2,100,100.02,"
+                     f"2024-01-03T{bid},2024-01-03T{ask},2024-01-03T{release}")
+            return IssueCharacteristicChecks().history(terms, self.prices)[0]
+
+        timely = match("14:00Z", "09:00-05:00", "14:30Z")
+        self.assertAlmostEqual(timely.bid_ask_price.iloc[0], .02)
+        self.assertEqual(data.valuation_timing(timely, self.day, ["bid_ask_price"]), "")
+        for bid, ask in (("20:00Z", "20:00Z"), ("20:00Z", "14:00Z"), ("14:00Z", "20:00Z")):
+            late = match(bid, ask, "14:30Z")
+            self.assertTrue(late.bid_ask_price.isna().all())
+            self.assertEqual(late.coupon_pct.iloc[0], 3)
+            self.assertEqual(late.repo_rate_pct.iloc[0], -.2)
+        self.assertIn("Missing applicable terms", match("14:00Z", "14:00Z", "16:00Z"))
+
+    def test_all_inputs_at_cutoff(self):
+        terms = "Date,ID,Outstanding bn\n2024-01-03,001,5"
+        prices = self.prices.replace("Dirty", "Maturity,Coupon %,Dirty").replace(",101,", ",2032-01-31,3,101,")
+        rows = IssueCharacteristicChecks().history(terms, prices)[0]
+        self.assertEqual(data.valuation_timing(rows, self.day), "")
+        self.assertIn("Retrospective", data.valuation_timing(rows, self.day, ["amount_outstanding_bn"]))
+        later = rows.assign(issue_id="002", available_date=pd.Timestamp("2024-01-04"))
+        with self.assertRaisesRegex(ValueError, "cutoff"):
+            data.valuation_timing(pd.concat([rows, later]), self.day)
+        self.assertIn("Retrospective", data.valuation_timing(later, pd.Timestamp("2024-01-04")))
+
+    def test_supplied_issue_history(self):
+        raw = data.read_table(b"Quote,ID,Issuer,Currency,Maturity,Spread,Published,Repo rate %\n"
+                              b"2024-01-02,001,UST,USD,2030-01-31,2,2024-01-02,2\n"
+                              b"2024-01-03,001,US Treasury,USD,2030-01-31,-1,2024-01-03,0\n"
+                              b"2024-01-03,001,US Treasury,USD,2030-01-31,9,2024-01-04,1\n"
+                              b"2024-01-04,001,UST,USD,2030-01-31,bad,2024-01-04,1", "issues.csv")
+        rows = data.issue_valuations(raw, "US Treasury", self.day, self.day)
+        self.assertEqual(rows.issue_id.tolist(), ["001", "001"])
+        self.assertEqual(rows.spread_bp.tolist(), [2, -1])
+        latest = data.issue_valuations(raw, "US Treasury", self.day, self.day, start=self.day)
+        self.assertEqual(latest.spread_bp.tolist(), [-1])
+        self.assertEqual(rows.repo_rate_pct.tolist(), [2, 0])
+        self.assertTrue(rows.bpv.isna().all())
+        self.assertEqual(data.valuation_timing(rows, self.day), "")
+        revised = data.issue_valuations(raw, "US Treasury", self.day, pd.Timestamp("2024-01-04"))
+        self.assertEqual(revised.spread_bp.tolist(), [2, 9])
+
+    def test_supplied_units_and_identity(self):
+        raw = pd.DataFrame([["001", "US", "USD", "2024-01-03", "2030-01-31", 2.5, 2.51, 2, 1000]],
+                           columns=["ID", "Issuer", "Currency", "Quote", "Maturity",
+                                    "Observed yield", "Fitted yield", "BPV", "Face"])
+
+        def load(table, unit="Percent"):
+            return data.issue_valuations(table, "US Treasury", self.day, self.day, "Curve-only", unit)
+
+        rows = load(raw)
+        self.assertAlmostEqual(rows.spread_bp.iloc[0], -1)
+        self.assertAlmostEqual(rows.bpv.iloc[0], .2)
+        self.assertIn("Retrospective", data.valuation_timing(rows, self.day))
+        for unit, factor in (("Decimal", .01), ("bp", 100)):
+            changed = raw.copy()
+            changed[["Observed yield", "Fitted yield"]] *= factor
+            self.assertAlmostEqual(load(changed, unit).spread_bp.iloc[0], -1)
+        for override in (dict(Issuer="Other"), dict(Currency="EUR"), dict(Spread=1), dict(Face=None),
+                         dict(TIPS="yes"), dict(Basis="Issue-adjusted"), dict(Quote="2024-01-04")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                load(raw.assign(**override))
+
+    def test_indexed_metadata_overrides_nominal_label(self):
+        self.assertEqual(data.instrument("TIPSY02", "Yield curve")["Curve"], "Indexed")
+        file = data.parse_csv(b"Date,DGS2\n2024-01-03,2\n2024-01-04,2.1", "test.csv")
+        file.raw.attrs["metadata"] = {"DGS2": {"description": "Real 2-year government yield"}}
+        self.assertEqual(data.series_instrument(file, 1, "Yield curve")["Curve"], "Indexed")
+
+
+class SelectionChecks(unittest.TestCase):
+    def test_calendar_window_and_issue_order(self):
+        day = pd.Timestamp("2018-12-31")
+        target = pca.bond_target(day, 5)
+        self.assertEqual(pca.bond_target(pd.Timestamp("2023-02-28"), 1), pd.Timestamp("2024-02-29"))
+        self.assertIsNone(pca.bond_target(day, 1.01))
+        bonds = pd.DataFrame(dict(issue_id=list("BACDEF"), spread_bp=[2., 2., 2., -1., 9., 7.],
+                                  independent=[True]*5 + [False], maturity_date=pd.to_datetime([
+                                      "2023-10-31", "2023-10-31", "2023-12-31", "2024-02-29",
+                                      "2024-03-01", "2023-11-30"])))
+        for weight, side, expected in [(1, -1, "CABDF"), (-1, -1, "DCABF"), (1, 1, "DCABF"),
+                                       (1, None, "ABFCD")]:
+            direction = pca.bond_side(weight, side)
+            self.assertEqual(list(pca.bond_candidates(bonds, target, direction).index), list(expected))
+        self.assertEqual(list(pca.bond_candidates(bonds, target, 1, 0).index), ["C"])
+        self.assertTrue(pca.bond_candidates(bonds, target, 1, 0, "2023-12-30").empty)
+        self.assertEqual(len(pca.bond_candidates(bonds, target, 1, None)), 6)
+
+    def test_issue_evidence(self):
+        levels = [.68, .71, .70, .77, .79, .79, .82, .86]
+        dates = pd.date_range("2020-01-03", periods=len(levels), freq="W-FRI")
+        bonds = pd.DataFrame(dict(issue_id=["A", "B"], independent=True, maturity_date=pd.Timestamp("2024-01-01")))
+        history = {d: dict(bonds=bonds.assign(spread_bp=[v, -v]), method="Cubic spline")
+                   for d, v in zip(dates, levels)}
+        lines = pca.issue_history(history, ["A"], dates[-1], weekly=True)
+        self.assertEqual(list(lines.A), levels)
+        fit = models.fit_ou(levels)
+        buy = pca.issue_stats(lines, bonds, "Weekly", 2, 1).loc["A"]
+        sell = pca.issue_stats(lines, bonds, "Weekly", 2, -1).loc["A"]
+        self.assertEqual(buy.mu, sell.mu)
+        self.assertAlmostEqual(buy.mu, fit["mu"])
+        self.assertAlmostEqual(buy.z, (levels[-1] - np.mean(levels)) / np.std(levels, ddof=1))
+        self.assertAlmostEqual(buy.change, (buy.mu - levels[-1]) * (1 - np.exp(-2 * fit["k"])))
+        self.assertAlmostEqual(buy.sharpe, -sell.sharpe)
+        forecast = dict(change=np.array([-.4]), sd=np.array([.8]))
+        with patch.object(models, "conditional_distributions", return_value=(forecast, 1)):
+            for direction in (1, -1):
+                ratios = pca.issue_stats(lines, bonds, "Weekly", 2, direction)
+                self.assertAlmostEqual(ratios.at["A", "sharpe"], .5 * direction)
+        mature = bonds.assign(maturity_date=dates[-1] + pd.Timedelta(14, "D"))
+        self.assertTrue(pd.isna(pca.issue_stats(lines, mature, "Weekly", 2, 1).at["A", "change"]))
+        self.assertEqual(pca.issue_stats(lines, bonds, "").at["A", "count"], len(levels))
+        history[dates[1]]["method"] = "Exponential spline"
+        history[dates[2]]["error"] = "failed"
+        history[dates[3]]["bonds"].loc[0, "independent"] = False
+        del history[dates[4]]
+        gaps = pca.issue_history(history, ["A"], dates[-2], weekly=True)
+        self.assertTrue(gaps.A.iloc[1:5].isna().all())
+        self.assertEqual(gaps.index[-1], dates[-2])
+        self.assertTrue(pd.isna(pca.issue_stats(gaps, bonds, "Weekly", 2, 1).at["A", "mu"]))
+
+    def test_funding_and_partial_carry(self):
+        entry, exit_date = pd.Timestamp("2019-01-02"), pd.Timestamp("2019-04-02")
+        end = pd.Timestamp("2019-04-01")
+        positions = pd.DataFrame(dict(ID=["A", "B"], Traded=[1000., -2000.], Face=100., Currency="USD",
+                                      Quote=pd.Timestamp("2018-12-31"), Maturity=pd.Timestamp("2025-01-01")))
+        quotes = positions.assign(Horizon=end, Settlement=entry, Exit=exit_date, Rate=.02, Basis=360,
+                                  Entry=100., Roll=101., Flows=.5)
+        parts = pca.bond_carry(positions, end, quotes, details=True)
+        np.testing.assert_allclose(parts.Funding, [-5, 10])
+        np.testing.assert_allclose(parts.Carry, [10, -20])
+        special = quotes.assign(Rate=[0., -.01])
+        np.testing.assert_allclose(pca.bond_carry(positions, end, special), [15, -35])
+        manual = quotes.assign(Rate=np.nan, Funding=[10., np.nan])
+        parts = pca.bond_carry(positions, end, manual, details=True)
+        np.testing.assert_allclose(parts.Carry, [25., np.nan])
+        np.testing.assert_allclose(parts.Coupons, [5, -10])
+        with self.assertRaises(ValueError):
+            pca.bond_carry(positions, end, quotes.assign(Funding=10.))
+        with self.assertRaises(ValueError):
+            pca.bond_carry(positions, end, quotes.assign(Settlement=end, Exit=entry))
+        same = quotes.assign(Settlement=exit_date)
+        np.testing.assert_allclose(pca.bond_carry(positions, end, same), [0., 0.])
+
+    def test_treasury_selection_and_carry(self):
+        name = next((f for f in data.local_files("bond_data")
+                     if f.endswith("US_Treasury_FedInvest_2014-2018_weekly.csv")), None)
+        if not name:
+            self.skipTest("Local Treasury quotes unavailable")
+        day, market = pd.Timestamp("2018-12-31"), "US Treasury"
+        history = BondSourceChecks.history(data.bond_csv(data.read_local(name)), asof=day)["history"]
+        fits = curves.fit_history(history, market, 1, curves.KNOTS, (), curves.LOSSES[0])
+        rates, errors = curves.par_history(fits, (2, 5, 7, 10), market)
+        self.assertFalse(errors)
+        entry = fits[day]["bonds"]
+        self.assertEqual((len(rates), len(entry)), (262, 261))
+        legs = ["2Y", "5Y", "10Y"]
+        weights = pca.hedge(pca.fit(rates * 1e4), legs, "5Y", -1, "PC3").loc[legs]
+        np.testing.assert_allclose(weights, [.421, -1, .60824], atol=5e-6)
+        ids = ["912828P87", "9128285P1", "912810FF0"]
+        for tenor, weight, count, issue in zip((2, 5, 10), weights, (20, 10, 3), ids):
+            rows = pca.bond_candidates(entry, pca.bond_target(day, tenor), pca.bond_side(weight, -1))
+            self.assertEqual((len(rows), rows.index[0]), (count, issue))
+        self.assertIn("9128285M8", rows.index)
+        lines = pca.issue_history(fits, ids, day, weekly=True)
+        stats = pca.issue_stats(lines, entry, "Weekly", 2)
+        np.testing.assert_array_equal(stats["count"], [149, 6, 262])
+        np.testing.assert_allclose(stats["mean"], [-.214, -2.683, -.366], atol=.001)
+        np.testing.assert_allclose(stats.z, [.96, -.21, 2.81], atol=.005)
+        self.assertTrue(pd.isna(stats.at[ids[1], "mu"]))
+        chosen = entry.set_index("issue_id").loc[ids]
+        np.testing.assert_allclose(chosen.spread_bp, [1.360556, -2.720296, 1.453036], atol=1e-6)
+        np.testing.assert_allclose(chosen.bpv, [.0205042544, .0464030962, .0967846879], atol=1e-10)
+        terms = pd.DataFrame(dict(Curve=legs, ID=ids, Currency="USD", Quote=day, Use=True, Face=100., Lot=1000.,
+                                  Maturity=chosen.maturity_date.values, Spread=chosen.spread_bp.values, BPV=chosen.bpv.values))
+        _, positions = pca.bond_size(weights, pca.bond_issues(terms, weights.index, day, "USD"), -1, 1000)
+        np.testing.assert_array_equal(positions.Traded, [2053000, -2155000, 628000])
+        end, exit_date = pca.carry_date(day, 13, "Weekly"), pd.Timestamp("2019-04-02")
+        rolls = [curves.roll(row, market, fits[day]["spline"], exit_date) for _, row in chosen.iterrows()]
+        cash = positions.assign(Horizon=end, Entry=chosen.dirty_price.values, Roll=[r["roll_price"] for r in rolls],
+                                Flows=[r["coupons"] for r in rolls], Settlement=chosen.settlement_date.values,
+                                Exit=exit_date, Rate=.0246, Basis=360)
+        parts = pca.bond_carry(positions, end, cash, details=True)
+        np.testing.assert_allclose(parts.Funding, [-12311.61, 13519.73, -4732.74], atol=.005)
+        np.testing.assert_allclose(parts.Carry, [-712.95, -741.83, 876.98], atol=.005)
+        self.assertAlmostEqual(parts.Carry.sum(), -577.80, delta=.05)

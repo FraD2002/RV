@@ -63,7 +63,11 @@ def describe(meta, currency, *, issuer=None, kind=None):
     info = {next((tuple(g) for pattern, *g in groups if re.fullmatch(pattern, c, re.I)), None) for c in ids}
     if len(info) != 1:
         raise ValueError("Select one compatible reference universe and yield convention.")
-    provider, market, unit, quote, nominal = info.pop() or ("External", issuer or "", currency, kind or "", True)
+    known = info.pop()
+    basis = meta.attrs.get("nominal")
+    provider, market, unit, quote, nominal = known or ("External", issuer or "", currency, kind or "", basis)
+    if known and basis is not None and nominal != basis:
+        raise ValueError("Check the nominal or inflation-linked classification of the reference series.")
     if (currency and unit != currency) or (issuer and issuer != market) or (kind and kind != quote):
         raise ValueError("Issuer, currency or yield convention conflicts with the selected reference.")
     return dict(provider=provider, issuer=market, currency=unit, nominal=nominal, kind=quote,

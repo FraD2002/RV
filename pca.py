@@ -3,8 +3,110 @@
 import numpy as np
 import pandas as pd
 
+import curves
 import data
 import models
+
+
+def bond_target(date, years):
+    """Translate a numeric curve tenor to a contractual date, preserving month ends."""
+    months = 12 * years
+    if not np.isfinite(months) or months <= 0 or not np.isclose(months, round(months), rtol=8 * _EPS, atol=0):
+        return None
+    return curves._roll(pd.Timestamp(date), round(months))
+
+
+def bond_side(weight, side):
+    """A positive signed yield exposure requires selling the bond."""
+    return None if side is None or weight == 0 else -side * np.sign(weight)
+
+
+def _by_issue(bonds):
+    return bonds.set_index("issue_id") if "issue_id" in bonds else bonds
+
+
+def bond_candidates(bonds, target, direction, months=2, cap=None):
+    """Filter fitted issues after calibration. Separate mechanical fits from independent evidence."""
+    rows = _by_issue(bonds)
+    target = pd.Timestamp(target)
+    if pd.isna(target) or not rows.index.is_unique:
+        raise ValueError("Supply the target maturity date and unique issue IDs.")
+    if months is not None:
+        if not np.isfinite(months) or months < 0 or months != int(months):
+            raise ValueError("Use whole nonnegative months or clear the distance.")
+        lower, upper = (curves._roll(target, n) for n in (-int(months), int(months)))
+        rows = rows[rows.maturity_date.between(lower, upper)]
+    if cap is not None:
+        rows = rows[rows.maturity_date <= pd.Timestamp(cap)]
+    rows = rows.sort_index()
+    if direction is None:
+        return rows.sort_values("maturity_date", kind="stable")
+    rank = pd.DataFrame(dict(mechanical=~rows.independent.fillna(False), spread=-direction * rows.spread_bp,
+                             distance=(rows.maturity_date - target).abs(), issue=rows.index), index=rows.index)
+    return rows.loc[rank.sort_values(list(rank)).index]
+
+
+def issue_history(history, ids, entry, weekly=False):
+    """Keep the same issues and fitted specification through entry, including failures as gaps."""
+    dates = pd.DatetimeIndex(sorted([d for d in history if d < entry] + [entry]))
+    if weekly:
+        dates = dates[~dates.to_period("W-FRI").duplicated(keep="last")]
+    lines = pd.DataFrame(index=dates, columns=ids, dtype=float)
+    specification = None
+    for day in reversed(dates):
+        result = history.get(day)
+        if not result or "error" in result:
+            continue
+        key = result.get("method"), tuple(result.get("coefficients", {}).keys())
+        if specification is None:
+            specification = key
+        if key != specification:
+            continue
+        rows = _by_issue(result["bonds"])
+        spreads = rows.spread_bp.where(rows.independent)
+        lines.loc[day] = spreads.reindex(ids)
+    if weekly and len(dates):
+        weeks = pd.period_range(dates[0], dates[-1], freq="W-FRI")
+        missing = weeks.difference(dates.to_period("W-FRI"))
+        lines = lines.reindex(dates.union(missing.to_timestamp(how="end").normalize()))
+    return lines.where(np.isfinite(lines))
+
+
+def issue_stats(lines, bonds, frequency, steps=None, direction=None):
+    """Descriptive evidence uses all valid dates. An OU fit needs consecutive observations."""
+    result = pd.DataFrame(dict(count=lines.count(), current=lines.iloc[-1], mean=lines.mean(), sd=lines.std()))
+    result.loc[(result["count"] > 1) & lines.max().eq(lines.min()), "sd"] = 0.
+    result["z"] = (result.current - result["mean"]) / result.sd.where(result.sd > 0)
+    result[["mu", "half_life", "change", "sharpe"]] = np.nan
+    result["reason"] = ""
+    maturities = _by_issue(bonds).maturity_date
+    entry = lines.index[-1]
+    for issue, series in lines.items():
+        try:
+            if pd.isna(series.iloc[-1]):
+                raise ValueError("No current independent valuation.")
+            if frequency not in data.FREQUENCIES:
+                raise ValueError("Unknown observation frequency.")
+            x = series.loc[series.first_valid_index():]
+            if x.isna().any() or (len(x) > 1 and not data.regular(x.index, frequency)):
+                raise ValueError("Gaps or irregular observation dates.")
+            fit = models.fit_ou(x)
+            result.loc[issue, ["mu", "half_life"]] = fit["mu"], fit["half_life"]
+            if steps is None:
+                continue
+            if not np.isfinite(steps) or steps < 1 or steps != int(steps):
+                raise ValueError("Choose a positive whole number of observations.")
+            end = entry + pd.offsets.BDay(steps) if frequency == "Daily" else carry_date(entry, steps, frequency)
+            if pd.isna(maturities.loc[issue]) or end >= maturities.loc[issue]:
+                raise ValueError("Forecast reaches redemption.")
+            values, _ = models.conditional_distributions(fit, x.iloc[-1], steps)
+            result.at[issue, "change"] = values["change"][0]
+            if direction is not None:
+                ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], -direction)
+                result.at[issue, "sharpe"] = ratios["sharpe"][0]
+        except ValueError as exc:
+            result.at[issue, "reason"] = str(exc)
+    return result
 
 
 def bond_issues(quotes, legs, date, currency):
@@ -73,7 +175,7 @@ def carry_horizons(paths, grid):
 
 def carry_date(start, steps, frequency, confirmed=None):
     """Map whole observation intervals to a date, with an explicit daily calendar."""
-    if steps < 0 or steps != int(steps):
+    if not np.isfinite(steps) or steps < 0 or steps != int(steps):
         raise ValueError("Use a nonnegative whole observation count.")
     if not steps:
         return start
@@ -86,22 +188,51 @@ def carry_date(start, steps, frequency, confirmed=None):
     return start + pd.DateOffset(months=steps * {"Monthly": 1, "Quarterly": 3, "Annual": 12}[frequency])
 
 
-def bond_carry(positions, end, quotes):
-    """Unchanged-curve dirty-price carry plus signed net funding for each traded position."""
+def bond_carry(positions, end, quotes, *, details=False):
+    """Signed cash by traded issue. Preserve available components when a financing term is missing."""
+    end = pd.Timestamp(end)
     if (positions["Maturity"] <= end).any():
         raise ValueError("Carry is unavailable for horizons reaching an issue's redemption date.")
-    if positions["Quote"].eq(end).all():
-        return positions["Traded"] * 0.
+    traded = positions["Traded"]
+    invalid = traded.eq(0) | np.sign(traded).ne(np.sign(positions.get("Ideal", traded)))
+    if invalid.any():
+        ids = ", ".join(positions.loc[invalid, "ID"])
+        raise ValueError(f"{ids} rounded to zero or changed sign. Check the lot size.")
+    if positions["Quote"].eq(end).all() and quotes is None:
+        zeros = pd.DataFrame(0., index=positions.index, columns=["Price", "Coupons", "Funding", "Carry"])
+        return zeros if details else zeros.Carry
     keys = ["ID", "Currency", "Quote", "Face", "Traded"]
     if (quotes is None or not quotes[keys].equals(positions[keys]) or not quotes["Horizon"].eq(end).all()
-            or not positions["Quote"].lt(end).all()):
+            or not positions["Quote"].le(end).all()):
         raise ValueError("Match each carry quote to the dates, currency, issue, face unit and signed amount.")
-    if not np.isfinite(quotes[["Entry", "Roll", "Flows", "Funding"]].to_numpy(float)).all():
+    cash = quotes.reindex(columns=["Entry", "Roll", "Flows", "Funding", "Rate", "Basis"]).apply(pd.to_numeric)
+    if np.isinf(cash.to_numpy(float)).any() or (cash[["Entry", "Roll"]] <= 0).any().any() or (cash.Flows < 0).any():
+        raise ValueError("Use finite values, positive dirty prices and nonnegative coupon amounts.")
+    units = traded / positions["Face"]
+    repo = cash.Rate.notna()
+    if (repo & (cash.Funding.notna() | ~cash.Basis.isin([360, 365]))).any():
+        raise ValueError("Use either a repo rate with ACT/360 or ACT/365, or a signed cash amount per issue.")
+    same = positions["Quote"].eq(end)
+    if repo.any() or "Settlement" in quotes or "Exit" in quotes:
+        if not {"Settlement", "Exit"} <= set(quotes):
+            raise ValueError("Supply both settlement dates.")
+        start, exit_date = pd.to_datetime(quotes.Settlement), pd.to_datetime(quotes.Exit)
+        if not ((start >= positions.Quote) & (exit_date >= end) & (exit_date >= start)).all():
+            raise ValueError("Check settlement dates against the quote dates and each other.")
+        if (exit_date >= positions.Maturity).any():
+            raise ValueError("A settlement reaches redemption.")
+        same = start.eq(exit_date)
+        interest = -units * cash.Entry * cash.Rate * (exit_date - start).dt.days / cash.Basis
+        cash.loc[repo, "Funding"] = interest[repo]
+    parts = pd.DataFrame(dict(Price=units * (cash.Roll - cash.Entry), Coupons=units * cash.Flows,
+                              Funding=cash.Funding))
+    parts.loc[same] = 0.
+    parts["Carry"] = parts.sum(axis=1, skipna=False)
+    if details:
+        return parts
+    if not np.isfinite(parts.Carry).all():
         raise ValueError("Enter both dirty prices, interim flows and signed funding. Enter zeros explicitly.")
-    if ((positions["Traded"] == 0) & (quotes["Funding"] != 0)).any():
-        raise ValueError("Funding must be zero for any leg rounded to zero.")
-    income = quotes["Roll"] - quotes["Entry"] + quotes["Flows"]
-    return positions["Traded"] / positions["Face"] * income + quotes["Funding"]
+    return parts.Carry
 
 
 _EPS = np.finfo(float).eps
