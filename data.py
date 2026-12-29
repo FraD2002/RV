@@ -19,7 +19,8 @@ import pandas as pd
 from openpyxl import load_workbook
 
 
-RAW_DIR = Path(__file__).resolve().parent / "data" / "raw"
+DATA_DIR = Path(os.environ.get("RV_DATA_DIR") or Path(__file__).resolve().parent / "data").expanduser().resolve()
+RAW_DIR = DATA_DIR / "raw"
 EXTENSIONS = {".csv", ".txt", ".tsv", ".xlsx"}
 UNCACHED = "Formula without a cached value"
 AS_QUOTED = "as quoted"
@@ -108,7 +109,7 @@ def _delimiter(sample):
     return max(",;\t|", key=score)
 
 
-def _csv_rows(content, delimiter):
+def _csv_rows(content, delimiter, last):
     text = re.sub(r'" +(?=[,;|\t\r\n]|$)', '"', _decode(content))
     sep = delimiter or _delimiter(text[:4096].splitlines())
     reader = csv.reader(StringIO(text, newline=""), delimiter=sep, skipinitialspace=True, strict=True)
@@ -122,6 +123,8 @@ def _csv_rows(content, delimiter):
             else:
                 blanks += 1
             number = reader.line_num + 1
+            if last is not None and number > last:
+                break
     except csv.Error as exc:
         raise ValueError(f"Check quotes at row {reader.line_num}.") from exc
     return records, blanks, sep
@@ -141,7 +144,7 @@ def sheet_names(content):
         return [ws.title for ws in book.worksheets]
 
 
-def _excel_rows(content, sheet):
+def _excel_rows(content, sheet, last):
     records, numeric, percent = {}, {}, {}
     with _workbook(content) as book, _workbook(content, cached=True) as stored:
         ws = book[sheet] if sheet else book.worksheets[0]
@@ -149,15 +152,15 @@ def _excel_rows(content, sheet):
         ws.reset_dimensions()
         stored[ws.title].reset_dimensions()
         cached = stored[ws.title].rows
-        last = 0
-        for number, cells in enumerate(ws.rows, 1):
+        cached_row = 0
+        for number, cells in enumerate(ws.iter_rows(max_row=last), 1):
             row = []
             for i, cell in enumerate(cells):
                 if cell.data_type == "f":
                     # Read only the saved result, never the expression or its linked source.
-                    while last < number:
+                    while cached_row < number:
                         values = next(cached)
-                        last += 1
+                        cached_row += 1
                     cell = values[i]
                     if cell.value in (None, "") or cell.data_type == "e":
                         row.append(UNCACHED)
@@ -204,32 +207,38 @@ def _headings(records):
     return headings[-2:] if split and not any(DATE.fullmatch(v) for v in upper) else headings[-1:]
 
 
-def read_table(content, name, sheet=None, header=None, delimiter=None):
+def read_table(content, name, sheet=None, header=None, delimiter=None, first=None, last=None):
     """Keep raw strings, source row numbers and Excel number conventions for both routes."""
+    if (first is not None and first <= (header or 0)) or (last is not None and last < (first or 1)):
+        raise ValueError("Check the header and data rows. Use one-based row numbers in order.")
     excel = Path(name).suffix.lower() == ".xlsx"
     if excel:
-        records, sheet, numeric, percent = _excel_rows(content, sheet)
+        records, sheet, numeric, percent = _excel_rows(content, sheet, last)
         blanks = max(records, default=0) - len(records)
         delimiter = None
     else:
-        records, blanks, delimiter = _csv_rows(content, delimiter)
+        records, blanks, delimiter = _csv_rows(content, delimiter, last)
         numeric, percent = {}, {}
     if not records:
         raise ValueError("No data rows.")
     footer = 0
-    while records:
+    while records and last is None:
         fields = [v for v in records[next(reversed(records))] if v]
         if not (re.match(r"[*†‡]|\d+\)", fields[0]) or len(fields) == 1 and
                 re.match(r"(?:sources?|notes?|footnotes?|quelle|hinweis)\b", fields[0], re.I)):
             break
         records.popitem()
         footer += 1
-    headings = _headings(records) if header is None else [header] if header else []
+    if header is None:
+        headings = _headings({n: r for n, r in records.items() if n < first} if first else records)
+    else:
+        headings = [header] if header else []
     header = headings[-1] if headings else 0
     if header and header not in records:
         raise ValueError(f"Header row {header} is missing or empty.")
-    titles = [row for n, row in records.items() if n < header and n not in headings]
-    rows = {n: row for n, row in records.items() if n > header}
+    first = first or header + 1
+    titles = [row for n, row in records.items() if n < first and n not in headings]
+    rows = {n: row for n, row in records.items() if n >= first}
     if not rows:
         raise ValueError("No data rows.")
     width = max((len(records[n]) for n in headings), default=0)
@@ -257,8 +266,8 @@ def read_table(content, name, sheet=None, header=None, delimiter=None):
             for label, value in zip(names[1:], row[1:]):
                 metadata.setdefault(label, {})[field] = value
     frame.attrs.update(header=header, title=title, metadata=metadata, sheet=sheet, delimiter=delimiter, blanks=blanks,
-                       footer=footer, numeric=[v for i, v in enumerate(names) if numeric.get(i, 0) > header],
-                       percent=[v for i, v in enumerate(names) if percent.get(i, 0) > header])
+                       footer=footer, numeric=[v for i, v in enumerate(names) if numeric.get(i, 0) >= first],
+                       percent=[v for i, v in enumerate(names) if percent.get(i, 0) >= first])
     return frame
 
 
@@ -323,8 +332,8 @@ def series_file(frame, name, digest, date, publication=None, series=None, quote=
             tenor_unit = "Months" if tenor[1].startswith("m") else "Years"
     else:
         labels, defaults = {}, []
-        metadata = (_IDENTIFIER + "|" + _TENOR + r"|.*(?:date|volume|flag|count)|timestamp|status|frequency"
-                    r"|currency|code|revision|rowid|rownumber|metadata|publication|published|publishedat|availableat")
+        metadata = (_IDENTIFIER + "|" + _TENOR + r"|.*(?:date|volume|flag|count|identifier|code)|timestamp|status"
+                    r"|frequency|currency|revision|rowid|rownumber|metadata|publication|published|publishedat|availableat")
         for i, label in enumerate(frame):
             if label in columns:
                 continue
@@ -353,17 +362,18 @@ _BOND_ALIASES = {
     "issue_id": "id isin cusip security_id bond_id identifier",
     "settlement_date": "settlement settle_date settle",
     "maturity_date": "maturity redemption_date mat_date faelligkeit faellig_am",
-    "coupon_pct": "coupon coupon_rate coupon_percent annual_coupon_pct cpn kupon kupon_pct zinssatz interest_rate",
+    "coupon_pct": "coupon coupon_rate coupon_percent annual_coupon annual_coupon_pct coupon_decimal "
+                  "annual_coupon_decimal cpn kupon kupon_pct zinssatz interest_rate",
     "frequency": "coupon_frequency payments_per_year coupons_per_year freq",
-    "price": "market_price px_last bid ask buy sell eod bid_price ask_price end_of_day end_of_day_price closing_price",
-    "dirty_price": "dirty full_price price_dirty", "clean_price": "clean price_clean flat_price",
+    "price": "market_price px_last bid ask buy sell eod bid_price ask_price end_of_day end_of_day_price closing_price kurs",
+    "dirty_price": "dirty full_price price_dirty kurs_mit_stueckzinsen", "clean_price": "clean price_clean flat_price",
     "accrued": "accrued_interest ai stueckzinsen",
     "issuer": "issuer_name", "currency": "ccy", "market": "market_convention convention",
     "available_date": "availability_date publication_date release_date published",
     "issue_date": "original_issue_date issuance_date", "effective_date": "effective_from valid_from",
     "amount_outstanding_bn": "outstanding_bn amount_outstanding_billions",
     "amount_outstanding_mn": "outstanding_mn amount_outstanding_millions",
-    "issue_volume_bn": "issue_volume_billions", "issue_volume_mn": "issue_volume_millions",
+    "issue_volume_bn": "issue_volume_billions volumen_mrd_eur", "issue_volume_mn": "issue_volume_millions volumen_mio_eur",
     "price_variance": "relative_price_variance", "quote_precision": "price_precision",
     "instrument_type": "type bond_type security_type typ gattung", "dated_date": "accrual_start_date",
     "first_coupon_date": "first_coupon first_interest_payment_date", "last_coupon_date": "penultimate_coupon_date",
@@ -373,7 +383,8 @@ _BOND_ALIASES = {
     "amortising": "amortizing",
 }
 BOND_LABELS = {"": "Ignore", **{k: k.replace("_", " ").capitalize() for k in _BOND_ALIASES},
-               "issue_id": "Issue ID", "issue_part": "ISIN part", "coupon_pct": "Annual coupon",
+               "issue_id": "Issue ID", **{f"issue_part_{i}": f"Issue ID part {i}" for i in (1, 2, 3)},
+               "coupon_pct": "Annual coupon",
                "frequency": "Payments per year", "price": "Price", "wide_price": "Price by issue ID",
                "amount_outstanding_bn": "Amount outstanding (bn)", "amount_outstanding_mn": "Amount outstanding (mn)",
                "accrued": "Accrued interest", "available_date": "Publication date"}
@@ -402,75 +413,38 @@ def bond_fields(columns):
     return fields
 
 
+def coupon_unit(frame, column):
+    """Use only the mapped field's explicit units and stored Excel representation."""
+    name = _bond_name(column)
+    if column in frame.attrs.get("percent", ()) or "decimal" in name:
+        return "Decimal"
+    if re.search("pct|percent", name) or frame[column].str.endswith("%").any():
+        return "Percent"
+
+
 def bond_layout(frame, terms=False):
-    """Suggest editable assignments from headings and recognised vendor layouts."""
+    """Suggest roles from headings alone. The analyst can override every field."""
     fields = bond_fields(frame)
     names = {col: key for key, columns in fields.items() for col in columns}
     mapping = {col: names.get(col, "") for col in frame}
-    layout = dict(mapping=mapping, source="", market=None, coupon_unit=None,
-                  date_format=None, decimal=None, prices=[])
-    cols = list(frame)
-    headers = [_bond_name(c) for c in cols]
-    if set(BOND_REQUIRED).issubset(cols) and frame.attrs.get("delimiter") == ",":
-        # The standard RV price file uses a point even when all quotes have three decimals.
-        layout["decimal"] = "."
-    fed = ["cusip", "security_type", "rate", "maturity_date", "buy", "sell", "end_of_day"]
-    if not terms and len(cols) == 7:
-        sample = frame.head(10)
-        if headers == fed or (not frame.attrs.get("header", 1)
-                and sample.iloc[:, 0].str.fullmatch(r"[0-9A-Z]{9}").all()
-                and sample.iloc[:, 1].str.contains(r"note|bill|bond|tips|frn|inflation", case=False).any()
-                and sample.iloc[:, 3].str.fullmatch(DATE.pattern).all()):
-            mapping.update(zip(cols, ["issue_id", "instrument_type", "coupon_pct", "maturity_date"]))
-            mapping.update(dict.fromkeys(cols[4:], ""))
-            layout.update(source="FedInvest", market="US Treasury", decimal=".", date_format="Month first",
-                          coupon_unit="Decimal", prices=cols[4:])
-            return layout
-    title = frame.attrs.get("title", "")
-    sample = frame.head(10)
-    split = next((i for i, c in enumerate(cols[:-2]) if sample[c].str.fullmatch(r"DE[0-9A-Z]{0,8}").any()
-                  and sample.iloc[:, i+2].str.fullmatch(r"\d").any()), None)
-    if not terms and (split is not None or re.search("bundesbank|bundeswertpapiere", title, re.I) or
-                      "faellig" in " ".join(headers) and any("kupon" in s or "kurs" in s for s in headers)):
-        layout.update(source="Bundesbank", market="German federal", date_format="Day first", coupon_unit="Percent")
-        if split is not None:
-            mapping.update(dict.fromkeys(cols[split:split+3], "issue_part"))
-        for column, field in zip(cols, headers):
-            if field.startswith(("kupon", "zinssatz")):
-                mapping[column] = "coupon_pct"
-            elif field.startswith("faellig"):
-                mapping[column] = "maturity_date"
-            elif "dirty_price" in field or "kurs_mit_stueckzinsen" in field:
-                mapping[column] = "dirty_price"
-            elif field.startswith(("kurs", "clean_price")) and not re.search("rendite|aenderung|veraenderung", field):
-                mapping[column] = "clean_price"
-            elif "volumen" in field or "issue_volume" in field:
-                if re.search(r"mrd|billion|_bn", field):
-                    mapping[column] = "issue_volume_bn"
-                elif re.search(r"mio|million|_mn", field):
-                    mapping[column] = "issue_volume_mn"
-    for column in (c for c in cols if mapping[c] == "coupon_pct"):
-        if column in frame.attrs.get("percent", ()):
-            layout["coupon_unit"] = "Decimal"
-        elif (re.search("pct|percent", _bond_name(column))
-              or frame[column].str.endswith("%").any()):
-            layout["coupon_unit"] = "Percent"
+    standard = set(BOND_REQUIRED).issubset(frame) and frame.attrs.get("delimiter") == ","
+    prices = []
     if terms:
         # A reopening date is not the original issue date.
-        auction = any(c.replace("_", "") in ("originalissuedate", "reopening", "auctiondate") for c in headers)
+        auction = any(_bond_name(c).replace("_", "") in ("originalissuedate", "reopening", "auctiondate") for c in frame)
         for column, key in mapping.items():
             if key == "quote_date" or (auction and _bond_name(column).replace("_", "") == "issuedate"):
                 mapping[column] = "effective_date"
             elif key in ("price", "clean_price", "dirty_price"):
                 mapping[column] = ""
     elif "issue_id" not in fields and "quote_date" in fields:
-        for col in cols:
+        for col in frame:
             if not mapping[col] and re.fullmatch(r"(?:[A-Z]{2}[A-Z0-9]{9}\d|[A-Z0-9]{8}\d|\d+)", col):
                 mapping[col] = "wide_price"
     elif len(fields.get("price", [])) > 1:
-        layout["prices"] = fields["price"]
-        mapping.update(dict.fromkeys(fields["price"], ""))
-    return layout
+        prices = fields["price"]
+        mapping.update(dict.fromkeys(prices, ""))
+    return dict(mapping=mapping, decimal="." if standard else None, prices=prices)
 
 
 def bond_quote_dates(frame, mapping, quote_date=None, date_format=None, asof=None):
@@ -544,11 +518,22 @@ def _bond_values(values, parse, choice, eligible):
         return matches[0].where(matches[0] == matches[1])
 
 
+def _valid_issue_id(value):
+    """Validate a split ISIN or CUSIP, including its check digit."""
+    if not re.fullmatch(r"(?:[A-Z]{2}[A-Z0-9]{9}|[A-Z0-9]{8})\d", value):
+        return False
+    digits = [int(c, 36) for c in value]
+    if len(value) == 12:  # ISIN expands letters to two digits before applying the weights.
+        digits = list(map(int, "".join(map(str, digits))))
+    return sum(sum(divmod(n * (1 + i % 2), 10)) for i, n in enumerate(reversed(digits))) % 10 == 0
+
+
 def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, date_format=None,
-              decimal=None, terms=False, price_basis=None, asof=None):
+              decimal=None, terms=False, price_basis=None, asof=None, classifications=None):
     """Convert one editable source to the same fields as a standard long bond CSV."""
     rows = pd.DataFrame(index=frame.index)
     rows["_source"] = source
+    rows["_row"] = frame.index
     rows["_location"] = [f"{source}, row {i}" if source else f"row {i}" for i in frame.index]
     eligible = pd.Series(True, index=frame.index)
     if not terms:
@@ -556,26 +541,25 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
         rows["quote_date"] = dates.dt.strftime("%Y-%m-%d")
         if asof is not None:
             eligible &= dates <= pd.Timestamp(asof)
-    parts = [col for col in frame if mapping.get(col) == "issue_part"]
+    parts = sorted((key, col) for col, key in mapping.items() if key.startswith("issue_part_"))
     if parts:
-        if len(parts) != 3:
-            raise ValueError("Select the three ISIN parts in source order.")
-        first, middle, last = (frame[c].str.strip() for c in parts)
-        rows["issue_id"] = first + middle + last
-        pad = first.str.startswith("DE") & last.str.fullmatch(r"\d") & middle.str.isdigit()
-        rows.loc[pad, "issue_id"] = [f"{a}{b.zfill(11-len(a))}{c}" for a, b, c in zip(first[pad], middle[pad], last[pad])]
-        bad = ~rows.issue_id.str.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}\d")
+        if "issue_id" in mapping.values() or len(parts) < 2 or any(
+                key != f"issue_part_{i}" for i, (key, _) in enumerate(parts, 1)):
+            raise ValueError("Map one complete issue ID or consecutive ID parts starting at 1.")
+        values = frame[[col for _, col in parts]]
+        rows["issue_id"] = values.agg("".join, axis=1)
+        bad = values.eq("").any(axis=1) | ~rows.issue_id.map(_valid_issue_id)
         if bad.any():
-            rows.loc[bad, "_error"] = "Check the split ISIN at " + rows._location[bad]
+            rows.loc[bad, "_error"] = "Check the assembled ISIN or CUSIP at " + rows._location[bad]
     wide = []
     for column in sorted(frame, key=lambda c: mapping.get(c) not in ("available_date", "effective_date")):
         key = mapping.get(column)
-        if not key or key == "issue_part" or key == "quote_date" and not terms:
+        if not key or key.startswith("issue_part_") or key == "quote_date" and not terms:
             continue
         if key == "quote_date":
             key = "effective_date"
         if key in ("price", "wide_price", "dirty_price", "clean_price") and re.search(
-                r"yield|rendite|fitted|spread|redemption", column, re.I):
+                r"yield|rendite|ytm|fitted|spread|redemption", column, re.I):
             raise ValueError(f"{column} is not an observed bond price.")
         if key in ("price", "wide_price"):
             if price_basis not in ("clean_price", "dirty_price"):
@@ -604,12 +588,12 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
                 if asof is not None:
                     eligible &= dates.isna() | (dates <= pd.Timestamp(asof))
             rows[key] = dates.dt.strftime("%Y-%m-%d")
-        elif (key in ("issue_id", "market", "issuer", "currency", "instrument_type", "day_count",
+        elif key == "instrument_type":
+            rows[key] = values.replace(classifications or {})
+            if values.isna().any():
+                rows["_missing_type"] = values.isna()
+        elif (key in ("issue_id", "market", "issuer", "currency", "day_count",
                       "payment_adjustment", *_BOND_FLAGS) or key.startswith("deliverable_")):
-            if key == "instrument_type":
-                values = values.replace({"Bundesanleihe": "Bund", "Bundesobligation": "Bobl",
-                                         "Bundesschatzanweisung": "Schatz", "Treasury Notes": "Note",
-                                         "Treasury Bonds": "Bond"})
             rows[key] = values
         else:
             if key == "frequency":
@@ -635,7 +619,7 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
     if wide:
         if any(c in rows for c in ("issue_id", "clean_price", "dirty_price")):
             raise ValueError("Use either price columns named by issue ID or one row per issue.")
-        rows = rows.melt(rows.columns.difference(wide, sort=False), wide, "issue_id", price_basis)
+        rows = rows.melt(rows.columns.difference(wide, sort=False), sorted(wide), "issue_id", price_basis)
     if "issue_id" not in rows:
         raise ValueError("Map an issue ID such as ISIN or CUSIP.")
     if not terms and not {"dirty_price", "clean_price"}.intersection(rows):
@@ -644,7 +628,7 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
         rows = rows.loc[eligible | rows.issue_id.notna()]
     else:
         rows = rows.loc[rows.quote_date.notna()]
-    return rows.reset_index(drop=True)
+    return rows.sort_index(axis=1).reset_index(drop=True)
 
 
 def _join_terms(prices, terms):
@@ -659,7 +643,7 @@ def _join_terms(prices, terms):
         raise ValueError(f"Missing issue ID at {updates._location[updates.issue_id.isna()].iloc[0]}.")
     dates = updates.filter(items=["effective_date", "available_date", "issue_date"]).fillna("").max(axis=1)
     updates["_from"] = pd.to_datetime(dates.replace("", "1900-01-01"))
-    updates = updates.drop_duplicates(subset=updates.columns.difference(["_source", "_location"]))
+    updates = updates.drop_duplicates(subset=updates.columns.difference(["_source", "_location", "_row"]))
     conflict = updates.duplicated(keys, keep=False)
     if conflict.any():
         updates.loc[conflict, "_error"] = "Conflicting terms at " + updates._location[conflict]
@@ -673,6 +657,8 @@ def _join_terms(prices, terms):
     left = prices[["issue_id"]].assign(_from=pd.to_datetime(prices.quote_date), _order=prices.index)
     matched = pd.merge_asof(left.sort_values("_from"), values, by="issue_id", on="_from")
     matched = matched.set_index("_order").sort_index()
+    if "_missing_type" in matched:
+        prices["_missing_type"] = matched._missing_type.fillna(False) | prices.get("_missing_type", False)
     needed = prices.reindex(columns=["maturity_date", "coupon_pct"]).isna().any(axis=1)
     quoted = prices.filter(items=["clean_price", "dirty_price"]).notna().any(axis=1)
     problems = pd.Series(index=prices.index, dtype="str")
@@ -704,6 +690,8 @@ def prepare_bonds(prices, market, settlement_date=None, terms=None):
         rows.loc[missing, "_error"] = "Missing issue ID at " + rows._location[missing]
     if terms is not None:
         rows = _join_terms(rows, terms)
+    if "_missing_type" in rows:
+        rows.loc[rows.pop("_missing_type").eq(True) & rows.instrument_type.isna(), "instrument_type"] = "Unknown"
     if settlement_date is not None:
         if rows.quote_date.nunique() != 1:
             raise ValueError("Supply dated settlements for a price history.")
@@ -840,7 +828,7 @@ def bond_history(frame, mapping, issuer, currency, market, start=None, asof=None
     dates, eligible, asof = bond_sample(frame, start, asof, mapping)
     raw = frame.loc[eligible, list(mapping.values())].set_axis(list(mapping), axis=1)
     # A field first supplied after the cutoff cannot change the historical specification.
-    raw = raw.drop(columns=[key for key in raw if key in ("_location", "_source") or
+    raw = raw.drop(columns=[key for key in raw if key in ("_location", "_source", "_row") or
                             key not in BOND_REQUIRED and raw[key].fillna("").str.lower().isin(MISSING).all()])
     terms = bond_market(raw, issuer, currency, market)
     digest = sha256(raw.to_csv(index=False).encode()).hexdigest()
@@ -1103,7 +1091,7 @@ def instrument(label, market, tenor_unit=None):
         result["Maturity"] = years
         if market == "Yield curve" and rate:
             result["Currency"] = "EUR" if rate[1] == "ECB" else "USD"
-            result["Curve"] = rate[1]
+            result["Curve"] = "Indexed" if rate[1] == "DFII" else "Nominal"
     elif market == "Volatility surface":
         result["Expiry"], result["Underlying"] = tenors if len(tenors) == 2 else (np.nan, np.nan)
     elif market == "Swap forwards":
@@ -1117,13 +1105,14 @@ def series_instrument(file, pos, market, tenor_unit=None):
     result = instrument(file.labels[pos], market, tenor_unit or file.tenor_unit)
     column = file.column(pos)
     metadata = file.raw.attrs.get("metadata", {}).get(column, {})
-    description = metadata.get("description", "").lower()
-    if (market == "Yield curve" and description.startswith("yields on australian government")
-            and "interpolated" in description):
-        years = _tenors(description)
-        if len(years) == 1:
-            result["Maturity"] = years[0]
-        result["Curve"] = "Australian indexed" if "indexed" in description else "Australian nominal"
+    if market == "Yield curve" and metadata:
+        description = " ".join(metadata.get(k, "") for k in ("title", "description")).lower()
+        years = set(_tenors(description))
+        if len(years) == 1 and pd.isna(result["Maturity"]) and not _tenors(file.labels[pos]):
+            result["Maturity"] = years.pop()
+        if "bond" in description:
+            indexed = re.search(r"\b(?:real|indexed|inflation[- ]linked)\b", description)
+            result.setdefault("Curve", "Indexed" if indexed else "Nominal")
     field = (column + " " + metadata.get("units", "")).lower().replace("_", " ")
     if column in file.raw.attrs.get("percent", ()) or re.search(r"\bdecimal\b", field):
         result["Unit"] = "decimal"

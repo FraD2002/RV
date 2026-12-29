@@ -135,21 +135,31 @@ def source_tables(key, names):
             tables[source] = (name, sheet, content, digest)
 
     result = {}
+    labels = ["Header row", "First data row", "Last data row"]
+    saved = state.setdefault("source_rows", {})
     with st.expander("File settings") as settings:
         for source, (name, sheet, content, digest) in tables.items():
             ident = source_key(key, source)
             with st.container(horizontal=True):
                 if len(tables) > 1:
                     st.caption(source)
-                header = st.number_input("Header row", min_value=0, value=None, placeholder="Automatic",
-                                         help="Count from 1. Enter 0 for no header.", key=ident + "_header",
-                                         persist_state="session", on_change=change_files, args=(key,))
+                previous = saved.get(ident, {})
+                limits = st.data_editor(
+                    pd.DataFrame([previous], columns=labels, dtype="Int64"),
+                    key=ident + "_rows", hide_index=True, placeholder="Automatic",
+                    column_config={c: st.column_config.NumberColumn(min_value=int(c != "Header row"), step=1,
+                                   help="Use 0 for no header." if c == "Header row" else "Original row number, starting at 1.")
+                                   for c in labels}, alt="Optional header and data boundaries")
+                saved[ident] = limits.iloc[0].dropna().to_dict()
+                header, first, last = (saved[ident].get(c) for c in labels)
+                if header != previous.get("Header row"):
+                    change_files(key)
                 delimiter = None
                 if not sheet:
                     delimiter = delimiters[st.selectbox("Delimiter", list(delimiters), key=ident + "_delimiter",
                                                        persist_state="session", on_change=change_files, args=(key,))]
             try:
-                frame = parse(content, name, sheet, header, delimiter)
+                frame = parse(content, name, sheet, header, delimiter, first, last)
             except ValueError as exc:
                 raise ValueError(f"{source} · {exc} Check File settings.") from exc
             frame.attrs.update(file=name, digest=digest)
@@ -168,7 +178,7 @@ def source_preview(key, tables):
     if interpreted:
         area.caption("Complete the mapping to preview the interpreted quotes.")
     else:
-        area.dataframe(tables[source].head(5), hide_index=True, row_height=28, alt="Original source values")
+        area.dataframe(tables[source].head(5).rename_axis("Row"), row_height=28, alt="Original source rows and values")
     return source, area if interpreted else None
 
 
@@ -382,7 +392,7 @@ def instrument_table(columns, market):
         edits[ident] = edited.loc[i, changed.loc[i]].to_dict()
     if any(unit is None for unit in numeric.values()):
         raise ValueError("Choose months or years for numeric tenors.")
-    if curves.nunique() > 1:
+    if curves.nunique() > 1 or suggested.nunique() > 1:
         raise ValueError("Choose one yield curve. Incompatible series · " + ", ".join(edited.Column[curves.index]))
     if market == "Yield curve" and (not currency or expected and currency != expected):
         raise ValueError("Check the curve currency for " + ", ".join(edited.Column) + ".")
@@ -541,59 +551,58 @@ def pca_sources():
 
 
 def bond_mapping(role, key, group, fields, settings):
-    """Edit a layout once. Store only overrides against the original column names."""
+    """Keep edits with the source column and classify unfamiliar labels in the same table."""
     source = next(iter(group))
     frame = group[source]
     defaults = fields["mapping"]
-    labels = data.BOND_LABELS.copy()
-    for field in defaults.values():
-        if field.startswith("deliverable_"):
-            labels[field] = field.replace("_", " ").capitalize()
-    if fields["source"] or len(group) > 1:
-        st.caption(" · ".join(filter(None, (fields["source"], ", ".join(group)))))
-    convention_key = source_key(role, source, fields["source"], fields["date_format"], fields["decimal"])
-    formats = conventions(settings, convention_key, group, fields)
+    labels = data.BOND_LABELS | {k: k.replace("_", " ").capitalize() for k in defaults.values()
+                                 if k.startswith("deliverable_")}
     saved = state.setdefault("curve_assignments", {})
-    editor = key + "_map"
-    overrides = saved.get((role, source, fields["source"]), {})
-    # Read the current edit for the read-only interpretation and adjacent controls.
-    edits = state.get(editor, {}).get("edited_rows", {})
+    overrides, types = saved.get((role, source), ({}, {}))
+    mapping = defaults | {c: k for (c, original), k in overrides.items() if defaults.get(c) == original and k in labels}
     names = {label: field for field, label in labels.items()}
-    mapping = {}
-    for i, (col, default) in enumerate(defaults.items()):
-        field = overrides.get((col, default), default)
-        mapping[col] = names.get(edits.get(i, {}).get("Use as"), field if field in labels else default)
-    choices = fields["prices"]
-    if choices:
-        prices = (", ".join(f"{c} ({price})" for c, price in zip(choices, ("Buy", "Sell", "End of day")))
-                  if fields["source"] == "FedInvest" else ", ".join(choices))
-        st.caption(f"Assign one observed price in Use as · {prices}.")
+    formats = conventions(settings, source_key(role, source, fields["decimal"]), group, fields)
+    if fields["prices"]:
+        st.caption("Assign one observed price in Use as · " + ", ".join(fields["prices"]))
     coupon = basis = None
     with st.container(horizontal=True):
-        if "coupon_pct" in mapping.values():
-            coupon_columns = [c for c, k in mapping.items() if k == "coupon_pct"]
-            coupon = choice("Annual coupon unit", ["Percent", "Decimal"], fields["coupon_unit"],
-                            source_key(convention_key, coupon_columns, fields["coupon_unit"]), "Choose a unit")
-        if {"price", "wide_price"}.intersection(mapping.values()):
-            price_columns = [c for c, k in mapping.items() if k in ("price", "wide_price")]
+        coupon_col = next((c for c, k in mapping.items() if k == "coupon_pct"), None)
+        if coupon_col:
+            unit = data.coupon_unit(frame, coupon_col)
+            coupon = choice("Annual coupon unit", ["Percent", "Decimal"], unit,
+                            source_key(role, source, coupon_col, unit), "Choose a unit")
+        price_cols = [c for c, k in mapping.items() if k in ("price", "wide_price")]
+        if price_cols:
             basis = choice("Price basis", ["Clean", "Dirty"], None,
-                           source_key(convention_key, price_columns), "Choose a basis")
-    examples = [next((v for v in frame[col] if v), "") for col in mapping]
-    table = pd.DataFrame({"Source column": list(mapping), "Example": examples,
-                          "Use as": [labels[field] for field in mapping.values()],
-                          "Interpretation": [data.bond_interpretation(field, v, coupon, **formats)
-                                             for field, v in zip(mapping.values(), examples)]})
-    config = {"Use as": st.column_config.SelectboxColumn(options=list(labels.values()), required=True)}
-    edited = st.data_editor(table, hide_index=True, column_config=config, key=editor, row_height=30,
-                            disabled=["Source column", "Example", "Interpretation"],
-                            alt="Original columns, example values and assigned bond fields")
-    mapping = {col: names[field] for col, field in zip(frame, edited["Use as"])}
+                           source_key(role, source, price_cols), "Choose a basis")
+
+    rows = []
+    for col, field in mapping.items():
+        example = next((v for v in frame[col] if v), "")
+        rows.append((col, example, labels[field], data.bond_interpretation(field, example, coupon, **formats)))
+    type_col = next((c for c, k in mapping.items() if k == "instrument_type"), None)
+    unknown = sorted({v for f in group.values() for v in f[type_col].unique()
+                      if v.lower() not in data.MISSING and curves.unfamiliar_type(v)}) if type_col else []
+    categories = ["Bond", "Note", "Exclude"] if unknown else []
+    rows.extend((type_col, v, types.get(v, "Exclude"), "Bond, Note or Exclude") for v in unknown)
+    table = pd.DataFrame(rows, columns=["Source column", "Example", "Use as", "Interpretation"])
+    config = {"Use as": st.column_config.SelectboxColumn(options=[*names, *categories], required=True)}
+    edited = st.data_editor(table, hide_index=True, column_config=config, key=source_key(key, type_col, unknown) + "_map",
+                            disabled=["Source column", "Example", "Interpretation"], row_height=30,
+                            alt="Source columns, assigned bond fields and security classifications")["Use as"]
+    n = len(mapping)
+    if not edited.iloc[:n].isin(names).all() or not edited.iloc[n:].isin(categories).all():
+        raise ValueError("Assign fields to source columns and Bond, Note or Exclude to security labels.")
+    assigned = {c: names[v] for c, v in zip(frame, edited)}
+    types = dict(zip(unknown, edited.iloc[n:]))
     for name in group:
-        saved[role, name, fields["source"]] = {(col, defaults[col]): field for col, field in mapping.items()
-                                              if field != defaults[col]}
-    if sum(mapping[col] in ("price", "dirty_price", "clean_price") for col in choices) > 1:
-        raise ValueError(f"{source} · Choose only one observed price from the alternatives.")
-    return dict(mapping=mapping, **formats, coupon_unit=coupon, price_basis=basis and basis.lower() + "_price")
+        saved[role, name] = ({(c, defaults[c]): k for c, k in assigned.items() if k != defaults[c]}, types)
+    if assigned != mapping:
+        st.rerun()
+    if sum(mapping[col] in ("price", "dirty_price", "clean_price") for col in fields["prices"]) > 1:
+        raise ValueError(f"{source} · Choose one observed price from the alternatives.")
+    return dict(mapping=mapping, **formats, coupon_unit=coupon, price_basis=basis and basis.lower() + "_price",
+                classifications={v: k for v, k in types.items() if k != "Exclude"})
 
 
 def snapshot_dates(group, formats):
@@ -616,25 +625,14 @@ def snapshot_dates(group, formats):
 
 def bond_inputs(key, tables, settings, terms=False):
     inputs = {}
-    markets = set()
-    needs_terms = False
     for ident, group, fields in layouts(key, tables, settings, lambda frame: data.bond_layout(frame, terms)):
-        if len(group) != len(tables) and len(group) == 1:
-            st.caption(next(iter(group)))
+        if len(tables) > 1:
+            st.caption(", ".join(group))
         options = bond_mapping(key, ident, group, fields, settings)
-        days = {}
-        if not terms and "quote_date" not in options["mapping"].values():
-            days = snapshot_dates(group, options)
+        days = {} if terms or "quote_date" in options["mapping"].values() else snapshot_dates(group, options)
         for source, frame in group.items():
             inputs[source] = (frame, dict(options, quote_date=days.get(source), source=source, terms=terms))
-            required = {"maturity_date", "coupon_pct"}
-            columns = [c for c, k in options["mapping"].items() if k in required]
-            if fields["source"] == "FedInvest" or len(columns) < 2 or any(
-                    frame[c].str.lower().isin(data.MISSING).any() for c in columns):
-                needs_terms = True
-        if fields["market"]:
-            markets.add(fields["market"])
-    return inputs, markets, needs_terms
+    return inputs
 
 
 def mapped_bonds(inputs, asof):
@@ -651,11 +649,11 @@ def mapped_bonds(inputs, asof):
 
 def bond_preview(area, rows, selected):
     if area is not None:
-        fields = ["issue_id", "quote_date", "settlement_date", "maturity_date", "coupon_pct",
-                  "frequency", "clean_price", "dirty_price"]
-        sample = rows.loc[rows._source == selected, [k for k in fields if k in rows]].head(5)
+        fields = ["issue_id", "instrument_type", "quote_date", "settlement_date", "maturity_date",
+                  "coupon_pct", "frequency", "clean_price", "dirty_price"]
+        sample = rows.loc[rows._source == selected].head(5).set_index("_row").rename_axis("Row").filter(items=fields)
         area.dataframe(sample.rename(columns=data.BOND_LABELS | {"coupon_pct": "Annual coupon (%)"}),
-                       row_height=28, hide_index=True, placeholder="—", alt="Interpreted bond quotes per 100")
+                       row_height=28, placeholder="—", alt="Interpreted bond quotes per 100")
 
 
 def settlement_dates(prices):
@@ -684,34 +682,36 @@ def bond_sources():
     preview_area = st.container()
     st.subheader("Column mapping")
     defaults = st.empty()
-    inputs, markets, needs_terms = bond_inputs("curve", tables, settings)
+    inputs = bond_inputs("curve", tables, settings)
     terms = {}
-    if needs_terms:
-        term_files = source_files("terms", True, st, "Bond terms")
+    required = {"maturity_date", "coupon_pct"}
+    needs_terms = any(required.difference(opts["mapping"].values()) or
+                      any(raw[c].str.lower().isin(data.MISSING).any() for c, k in opts["mapping"].items() if k in required)
+                      for raw, opts in inputs.values())
+    with st.expander("Bond terms", expanded=needs_terms):
+        term_files = source_files("terms", True, st, "Bond terms files")
         if term_files:
             term_tables, term_settings = source_tables("terms", term_files)
             if set(tables).intersection(term_tables):
                 raise ValueError("Choose separate sources for prices and bond terms.")
-            terms, _, _ = bond_inputs("terms", term_tables, term_settings, terms=True)
+            terms = bond_inputs("terms", term_tables, term_settings, terms=True)
             tables.update(term_tables)
     with preview_area:
         selected, preview = source_preview("curve", tables)
     settlements = st.container()
     start, asof, mode_area = analysis_period()
-    prices = None
-    if not markets and any("market" in opts["mapping"].values() for _, opts in inputs.values()):
+    prices = suggested = None
+    if any("market" in opts["mapping"].values() for _, opts in inputs.values()):
         prices = mapped_bonds(inputs, asof)
         _, eligible, _ = data.bond_sample(prices, start, asof)
         if prices.loc[eligible, "market"].notna().any():
-            markets.add(data.bond_market(prices.loc[eligible, ["market"]], None, None, None)[2])
-    if len(markets) > 1:
-        raise ValueError("Choose bond files for a single market.")
+            suggested = data.bond_market(prices.loc[eligible, ["market"]], None, None, None)[2]
     with market_area:
-        market = choice("Market convention", list(curves.FREQUENCY), next(iter(markets), None),
-                        "curve_market", "Choose a market")
+        market = choice("Market convention", list(curves.FREQUENCY), suggested, "curve_market", "Choose a market")
     if prices is None:
         prices = mapped_bonds(inputs, asof)
     if not market:
+        st.info("Choose the market convention for the selected bonds.")
         return
     currency, frequency = ("USD", "semiannual") if market == "US Treasury" else ("EUR", "annual")
     defaults.caption(f"{currency} · {frequency.capitalize()} coupons when payments per year are absent · Prices per 100")
@@ -755,7 +755,7 @@ def bond_sources():
         return
     mapped = {**inputs, **terms}
     digests = {raw.attrs["file"]: raw.attrs["digest"] for raw, _ in mapped.values()}
-    used = set(source["fields"]) | {"price", "wide_price", "issue_part", "effective_date"}
+    used = set(source["fields"]) | {"price", "wide_price", "effective_date", "issue_part_1", "issue_part_2", "issue_part_3"}
     columns = tuple((name, tuple((col, k) for col, k in opts["mapping"].items() if k.replace("_mn", "_bn") in used),
                      opts["date_format"], opts["decimal"], opts["coupon_unit"], opts["price_basis"])
                     for name, (_, opts) in mapped.items())

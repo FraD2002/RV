@@ -92,6 +92,19 @@ class Bond:
         return y
 
 
+def issue_types(market):
+    issues = (("treasury", "treasurynote", "treasurybond", "ustreasurynote", "ustreasurybond", "tnote", "tbond")
+              if market == "US Treasury" else ("bund", "bobl", "schatz", "bko", "obl", "dbr"))
+    return ("bond", "note", "bullet", "nominal", "fixed", "fixedrate", "fixedratebullet",
+            "governmentbond", "fixedratebond", "zerocoupon", "zerocouponbond", *issues)
+
+
+def unfamiliar_type(label):
+    if re.search(r"\b(tips|frns?|bills?|strips?|floating|inflation|callable|amorti[sz]ing)\b", label, re.I):
+        return False
+    return all(re.sub("[^a-z]", "", label.lower()) not in issue_types(m) for m in FREQUENCY)
+
+
 def _schedule(row, market, min_years):
     """Regular bullet coupons, Actual/Actual ICMA. The original issue date only affects age."""
     settlement, maturity = row["settlement_date"], row["maturity_date"]
@@ -107,11 +120,8 @@ def _schedule(row, market, min_years):
     flags = ("inflation_linked", "floating_rate", "callable", "stripped", "amortising")
     if any(row.get(key) == 1 for key in flags):
         raise ValueError("Only nominal fixed-rate bullet issues are supported.")
-    issues = (("treasury", "treasurynote", "treasurybond", "ustreasurynote", "ustreasurybond", "tnote", "tbond")
-              if market == "US Treasury" else ("bund", "bobl", "schatz", "bko", "obl", "dbr"))
     allowed = {
-        "instrument_type": ("bond", "note", "bullet", "nominal", "fixed", "fixedrate", "fixedratebullet",
-                            "governmentbond", "fixedratebond", "zerocoupon", "zerocouponbond", *issues),
+        "instrument_type": issue_types(market),
         "payment_adjustment": ("f", "following"),
         "day_count": ("actualactual", "actact", "actacticma", "actualactualicma", "actactisma")}
     for key, options in allowed.items():
