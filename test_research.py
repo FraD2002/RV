@@ -460,6 +460,7 @@ class CurveWorkflowChecks(unittest.TestCase):
         self.assertFalse(blocked(app, "curve_run"))
         click(app, "curve_run")
         self.assertIn("error", app.session_state["curve_result"]["history"][days[-1]])
+        self.assertTrue(any("Fit failed" in w.value and "2024-03-08" in w.value for w in app.warning))
         self.assertEqual(len(app.session_state["curve_rates"][0].dropna()), 3)
 
     @staticmethod
@@ -565,18 +566,20 @@ class CurveWorkflowChecks(unittest.TestCase):
     def test_coverage_without_refitting(self):
         app = self.open_bonds(self.quotes(pd.bdate_range("2024-03-04", periods=12)))
         click(app, "next_curves")
+        self.assertEqual(app.selectbox(key="curve_loss").value, "Squared price errors")
         app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
         click(app, "curve_run")
+        self.assertFalse(app.warning)
+        self.assertNotIn("Fit details", [e.label for e in app.expander])
         app.multiselect(key="curve_years").set_value([2, 5, 35]).run()
-        app.session_state["curve_details"] = True
-        app.run()
-        table = next(t.value for t in app.dataframe if "Available dates" in t.value)
-        self.assertEqual(table["Available dates"].tolist(), [12, 12, 0])
+        self.assertTrue(any("35Y" in w.value for w in app.warning))
+        self.assertEqual(app.session_state["curve_rates"][0].count().tolist(), [12, 12, 0])
         self.assertTrue(blocked(app, "curve_use"))
         with patch.object(curves, "fit", side_effect=AssertionError("unexpected recalibration")):
             click(app, "sources")
             click(app, "next_curves")
             app.multiselect(key="curve_years").set_value([2, 5]).run()
+            self.assertFalse(app.warning)
             self.assertFalse(app.button(key="curve_use").disabled)
 
 
@@ -670,8 +673,9 @@ class CurveWorkflowChecks(unittest.TestCase):
         app.run()
         self.assertFalse(app.exception)
         self.assertTrue(any("Only the entry valuation" in w.value for w in app.caption))
-        shown = next(t.value for t in app.dataframe if "Issue spread (bp)" in t.value)
-        self.assertAlmostEqual(shown.at[ids[0], "Issue spread (bp)"], bonds.at[ids[0], "spread_bp"])
+        shown = next(t.value for t in app.dataframe if "Yield residual (bp)" in t.value)
+        self.assertAlmostEqual(shown.at[ids[0], "Yield residual (bp)"], bonds.at[ids[0], "spread_bp"])
+        self.assertEqual(shown.at[ids[0], "Status"], bonds.at[ids[0], "status"])
         app.number_input(key="bond_scale_Money per synthetic bp").set_value(1000.).run()
         sized = next(t.value for t in app.dataframe if "BPV per 100" in t.value)
         np.testing.assert_allclose(sized["BPV per 100"], bonds.loc[ids, "bpv"])
@@ -858,7 +862,7 @@ class CurveWorkflowChecks(unittest.TestCase):
                 if files == ["fed.csv"]:
                     table = app.table[0].value
                     self.assertEqual(table["External source"].tolist(), ["Published quote", "Derived", "Derived"])
-                    self.assertEqual(table.iloc[0]["External yield (%)"], 5.25)
+                    self.assertEqual(table.iloc[0]["External par yield (%)"], 5.25)
 
     def test_select_curve_history_and_inspect_residuals(self):
         dates = pd.bdate_range("2024-03-04", periods=15)
@@ -876,16 +880,18 @@ class CurveWorkflowChecks(unittest.TestCase):
         last = state["curve_result"]["history"][dates[-1]]
         par = state["curve_rates"][0]
         table = app.table[0].value
-        self.assertTrue(table["External yield (%)"].iloc[2:].isna().all())
+        self.assertTrue(table["External zero-coupon yield (%)"].iloc[2:].isna().all())
         zero = curves.zero_rate(last["spline"], np.array([2., 5., 7., 10.]))
-        np.testing.assert_allclose(table["Fitted yield (%)"], zero * 100)
+        np.testing.assert_allclose(table["Fitted zero-coupon yield (%)"], zero * 100)
         graph = app.echarts_chart(key="curve_yields")
         self.assertEqual(graph.spec["xAxis"]["type"], "value")
+        self.assertEqual(graph.spec["yAxis"]["name"], "Zero-coupon yield (%)")
         np.testing.assert_array_equal(plotted(graph).Years, [2, 5, 7, 10])
         with patch.object(curves, "fit", side_effect=AssertionError("unexpected recalibration")):
-            state["curve_reference_details"] = True
-            app.run()
-            self.assertTrue(any("3 matched dates · 6 matched" in c.value for c in app.caption))
+            self.assertNotIn("Comparison details", [e.label for e in app.expander])
+            gap = state["curve_compare"][1][2].iloc[4::5, :2]
+            mean = np.abs(gap.to_numpy()).mean()
+            self.assertIn(f"Mean absolute difference · {mean:.2f} bp · 3 common dates", [c.value for c in app.caption])
             app.selectbox(key="curve_pca_source").select("Bond curve").run()
             click(app, "curve_use")
             basis = state["basis"]
@@ -894,16 +900,22 @@ class CurveWorkflowChecks(unittest.TestCase):
             self.assertEqual(app.selectbox(key="curve_pca_source").value, "Bond curve")
             app.segmented_control(key="curve_view").set_value("Residuals").run()
             self.assertEqual([c.key for c in app.echarts_chart], ["curve_residual"])
+            self.assertEqual(app.echarts_chart[0].spec["yAxis"]["name"], "Price residual (USD)")
             app.segmented_control(key="curve_unit").set_value("Basis points").run()
             self.assertEqual([c.key for c in app.echarts_chart], ["curve_residual_bp"])
+            self.assertEqual(app.echarts_chart[0].spec["yAxis"]["name"], "Price residual (bp)")
             points = app.echarts_chart[0].spec["series"][0]["data"]
             np.testing.assert_allclose([p["value"][1] for p in points], last["bonds"].residual / last["bonds"].bpv)
             state["issue_fit_history"] = True
             state["curve_valuations"] = True
             app.run()
             self.assertEqual([c.key for c in app.echarts_chart], ["issue_fit_line"])
-            table = next(t.value for t in app.dataframe if "Issue spread (bp)" in t.value)
-            np.testing.assert_array_equal(table["Issue spread (bp)"], last["bonds"].spread_bp)
+            self.assertEqual(app.echarts_chart[0].spec["yAxis"]["name"], "Yield residual (bp)")
+            table = next(t.value for t in app.dataframe if "Yield residual (bp)" in t.value)
+            self.assertIn("Status", table)
+            np.testing.assert_array_equal(table["Yield residual (bp)"], last["bonds"].spread_bp)
+            np.testing.assert_array_equal(table["Price residual (USD)"], last["bonds"].residual)
+            np.testing.assert_array_equal(table["Price residual (bp)"], last["bonds"].residual_bp)
             app.segmented_control(key="curve_view").set_value("Bond yields").run()
             self.assertEqual([c.key for c in app.echarts_chart], ["market_yields"])
             self.assertIs(state["basis"], basis)
@@ -2824,7 +2836,7 @@ class PCAWorkflowChecks(unittest.TestCase):
                 dates.select(day).run()
             chart = app.echarts_chart(key="pc_observed_curve")
             self.assertEqual(chart.spec["xAxis"]["type"], "value")
-            self.assertEqual(chart.spec["yAxis"]["name"], "Yield (%)")
+            self.assertEqual(chart.spec["yAxis"]["name"], "Par yield (%)")
             curve = plotted(chart)
             np.testing.assert_allclose(curve.Years, panel["meta"].Maturity)
             np.testing.assert_allclose(curve.Yield, levels.loc[day] / 100)

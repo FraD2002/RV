@@ -266,10 +266,10 @@ def supplied_valuation(row, market):
     if pd.notna(y) and pd.notna(fitted):
         implied = (y - fitted) * 1e4
         if pd.notna(spread) and not np.isclose(spread, implied, atol=.001, rtol=0):
-            raise ValueError("Supplied spread and yields disagree.")
+            raise ValueError("The supplied yield residual disagrees with the yields to maturity.")
         result["spread_bp"] = implied
     elif pd.isna(spread):
-        raise ValueError("Supply a spread in bp, both yields or both prices with complete bond terms.")
+        raise ValueError("Supply a yield residual in bp, both yields to maturity or both prices with complete bond terms.")
     elif pd.notna(y):
         result["fitted_ytm"] = y - spread / 1e4
     elif pd.notna(fitted):

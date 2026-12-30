@@ -1079,21 +1079,24 @@ def effect_order(field):
     return 6
 
 
+YIELD_RESIDUAL = "Yield residual (bp)"
+
+
 def show_valuations(result, currency):
     bonds = result["bonds"]
     if not valuation_history():
         unit = st.segmented_control("Residual units", ["Price per 100", "Basis points"], required=True,
                                     default="Price per 100", key="curve_unit", label_visibility="collapsed",
                                     persist_state="session")
-        field, label = ("residual", f"{currency} per 100") if unit == "Price per 100" else ("residual_bp", "bp")
+        field, label = ("residual", currency) if unit == "Price per 100" else ("residual_bp", "bp")
         sample = bonds.loc[bonds.independent & np.isfinite(bonds[field])]
         if sample.empty:
             st.info("All issues are mechanically repriced or outside the supported range. No independent residuals.")
         else:
-            title = "Price residual" if field == "residual" else "BPV-scaled price residual"
-            figure = diagnostics.issue_scatter(sample, field, f"{title} ({label})")
-            pca_chart(figure, f"Observed less fitted price by maturity in {label}", 365, key="curve_" + field)
-            st.caption(f"Mean absolute residual · {sample[field].abs().mean():.5g} {label} · {len(sample):,} issues")
+            title = f"Price residual ({label})"
+            figure = diagnostics.issue_scatter(sample, field, title)
+            pca_chart(figure, f"{title} by maturity", 365, key="curve_" + field)
+            st.caption(f"Mean absolute price residual · {sample[field].abs().mean():.5g} {label} · {len(sample):,} issues")
     coefficients = result["coefficients"]
     if not coefficients.empty:
         st.subheader("Regression coefficients")
@@ -1103,19 +1106,18 @@ def show_valuations(result, currency):
     with st.expander("Bond valuations", key="curve_valuations", on_change="rerun") as view:
         if not view.open:
             return
-        st.caption("Prices and BPV per 100. A positive price residual or negative observed minus fitted "
-                   "yield spread indicates richness. Convexity can make the two magnitudes differ.")
-        labels = {"issue_id": "Issue ID", "maturity_date": "Maturity", "ytm": "Observed YTM (%)",
-                  "fitted_ytm": "Fitted YTM (%)", "spread_bp": "Issue spread (bp)", "status": "Status",
+        st.caption("Prices and BPV per 100. A positive price residual or a negative yield residual indicates richness.")
+        labels = {"issue_id": "Issue ID", "maturity_date": "Maturity", "ytm": "Yield to maturity (%)",
+                  "fitted_ytm": "Fitted yield to maturity (%)", "spread_bp": YIELD_RESIDUAL, "status": "Status",
                   "coupon_pct": "Coupon (%)", "clean_price": "Clean price", "accrued": "Accrued",
                   "dirty_price": "Observed dirty", "common_price": "Common value", "premium": "Issue effect",
-                  "fitted_price": "Fitted dirty", "bpv": "BPV", "residual": "Price residual",
-                  "residual_bp": "Residual (bp)"}
+                  "fitted_price": "Fitted dirty", "bpv": "BPV", "residual": f"Price residual ({currency})",
+                  "residual_bp": "Price residual (bp)"}
         table = bonds.filter(items=labels).copy()
         table.loc[~bonds.independent & bonds.fitted_price.notna(), "status"] = "Mechanically fitted"
         table[["ytm", "fitted_ytm"]] *= 100
         st.dataframe(table.rename(columns=labels), hide_index=True, placeholder="—",
-                     alt="Issue yields, spreads, valuation status, prices and BPVs")
+                     alt="Bond yields to maturity, price and yield residuals, valuation status and BPVs")
         if not coefficients.empty:
             issue = st.selectbox("Issue contributions", list(bonds.issue_id), key="valuation_issue")
             parts = result["contributions"].loc[bonds.issue_id == issue].iloc[0].rename(index=effect_label)
@@ -1133,12 +1135,12 @@ def valuation_history():
             return False
         effects = result["settings"][2]
         field = st.selectbox("History", ["spread_bp", *effects], key="issue_fit_field",
-                             format_func=lambda k: "Issue spread" if k == "spread_bp" else effect_label(k))
+                             format_func=lambda k: YIELD_RESIDUAL if k == "spread_bp" else effect_label(k))
         if field == "spread_bp":
             ids = sorted({i for r in history.values() if "error" not in r for i in r["bonds"].issue_id})
             issue = st.selectbox("Issue", ids, key="issue_fit_id")
             values = pca.issue_history(history, [issue], max(history))[issue]
-            label, unit = issue, "Issue spread (bp)"
+            label, unit = issue, YIELD_RESIDUAL
         else:
             values = {d: r["coefficients"][field] for d, r in history.items() if "error" not in r}
             label, unit = effect_label(field), curves.effect_unit(field)
@@ -1166,48 +1168,25 @@ def curve_panel(source, rates, years):
                 method_label=method_label(result["settings"][-1], source), kind="Par", retrospective=source["retrospective"])
 
 
-YIELD_LABELS = {"Par": "Par yields", "Continuous zero": "Continuously compounded zero yields",
-                "Annual zero": "Annually compounded zero yields"}
+YIELD_LABELS = {"Par": "Par yields", "Continuous zero": "Continuously compounded zero-coupon yields",
+                "Annual zero": "Annually compounded zero-coupon yields"}
 
 
-def reference_details(ref, day, gap, weekly):
-    with st.expander("Comparison details" if "curve_result" in state else "External curve details",
-                     key="curve_reference_details", on_change="rerun") as view:
-        if not view.open:
-            return
-        if gap is not None:
-            paired = gap.loc[benchmarks.comparison_dates(gap, weekly)]
-            finite = np.isfinite(paired)
-            count = finite.to_numpy().sum()
-            if count:
-                st.caption(f"{finite.any(axis=1).sum():,} matched dates · {count:,} matched date–tenor pairs · "
-                           f"Mean absolute gap {np.abs(paired.to_numpy()[finite.to_numpy()]).mean():.4f} bp")
-            else:
-                st.caption("No finite matched observations.")
-        levels, provider = ref["levels"], ref["provider"]
-        methods = pd.Series({d: benchmarks.method(provider, d) for d in levels.index})
-        timing = " · Retrospective" if ref["retrospective"] else ""
-        st.caption(f"{ref['status']} · {provider} · {ref['kind'] or 'Convention unspecified'} · {ref['currency']}{timing}")
-        for name, group in methods.groupby(methods, sort=False):
-            st.caption(f"{name} · {short_dates(group.index.min(), group.index.max())}")
-        if day in levels.index and ref["availability"] is not None:
-            st.caption(f"Release · {ref['availability'].loc[day]}")
-        if ref["vintage"] is not None and day in levels.index:
-            vintage = ref["vintage"]
-            value = vintage.loc[day] if hasattr(vintage, "loc") else vintage
-            st.caption("Source vintage · " + ", ".join(map(str, pd.unique(np.atleast_1d(value)))))
-        st.caption(f"{ref['source']} · {ref['issuer']} · {ref['compounding']} · " + ", ".join(dict.fromkeys(ref["units"])))
-        coverage = pd.DataFrame({"Maturity": levels.columns.map(tenor), "Available dates": levels.count().to_numpy()})
-        if "direct" in ref:
-            coverage["Source"] = ["Published quote" if t in ref["direct"] else "Derived from parameters"
-                                  for t in levels.columns]
-            if day in levels.index:
-                coverage["From parameters (%)"] = ref["derived"].loc[day].to_numpy() / 100
-                coverage["Derived − quoted (bp)"] = ref["discrepancy"].loc[day].reindex(levels.columns).to_numpy()
-        st.dataframe(coverage, hide_index=True, placeholder="—", alt="External coverage and quote provenance by maturity")
-        if ref["errors"]:
-            st.dataframe(pd.Series(ref["errors"], name="Parameter calculation").to_frame(),
-                         alt="Dates with unavailable parameter calculations and their causes")
+def yield_axis(kind):
+    if kind == "Par":
+        return "Par yield (%)"
+    return "Zero-coupon yield (%)" if kind in ("Continuous zero", "Annual zero") else "Yield (%)"
+
+
+def comparison_caption(gap, weekly):
+    paired = gap.loc[benchmarks.comparison_dates(gap, weekly)].to_numpy()
+    finite = np.isfinite(paired)
+    dates = finite.any(axis=1).sum()
+    if dates:
+        st.caption(f"Mean absolute difference · {np.abs(paired[finite]).mean():.2f} bp · "
+                   f"{dates:,} common date{'s' if dates != 1 else ''}")
+    else:
+        st.warning("No common dates with comparable yields.")
 
 
 def compare_curves(ref, source, years):
@@ -1222,116 +1201,85 @@ def compare_curves(ref, source, years):
 
 def show_yields(source, ref, day, years):
     """Inspect one date at full precision. Only the historical summary is sampled weekly."""
-    local, external, difference = "Fitted yield (%)", "External yield (%)", "Difference (bp)"
     gap = message = None
     if source:
         rates, errors = state.curve_rates
-        points = pd.DataFrame({local: rates.loc[day].to_numpy() * 100}, index=years)
+        points = pd.DataFrame({"Fitted": rates.loc[day].to_numpy() * 100}, index=years)
         kind = "Par"
         if ref:
             try:
                 fitted, other, gap = compare_curves(ref, source, years)
                 if other.loc[day].notna().any():
                     kind = ref["kind"]
-                    points[local] = fitted.loc[day] / 100
-                    points[external] = other.loc[day] / 100
-                    points[difference] = gap.loc[day]
+                    points["Fitted"] = fitted.loc[day] / 100
+                    points["External"] = other.loc[day] / 100
+                    points["Difference (bp)"] = gap.loc[day]
                     errors = gap.attrs["errors"]
                 else:
-                    message = "No matching external observation on this quote date."
+                    message = ref["errors"].get(day, "No matching external observation on this quote date.")
             except ValueError as exc:
                 message = str(exc)
-        if day in errors and "error" not in state.curve_result["history"][day]:
+        if day in errors and day not in state.curve_rates[1]:
             st.warning(errors[day])
     else:
         kind = ref["kind"]
-        points = ref["levels"].loc[day].sort_index().to_frame(external) / 100
-    title = YIELD_LABELS.get(kind, "Yields")
-    st.markdown(f"**{title} (%)** · {day:%d %b %Y}")
-    chart = points.filter(items=[local, external]).rename(columns={local: "Fitted", external: "External"})
-    chart = chart.dropna(axis=1, how="all")
+        points = ref["levels"].loc[day].sort_index().to_frame("External") / 100
+        message = ref["errors"].get(day)
+    label = yield_axis(kind)
+    convention = f" · {ref['compounding']} compounding" if kind in ("Continuous zero", "Annual zero") else ""
+    st.markdown(f"**{label}**{convention} · {day:%d %b %Y}")
+    chart = points.filter(items=["Fitted", "External"]).dropna(axis=1, how="all")
     if not chart.empty:
-        pca_chart(diagnostics.yield_comparison(chart), f"{title} by maturity on {day:%Y-%m-%d}", 365, key="curve_yields")
+        pca_chart(diagnostics.yield_comparison(chart, label), f"{label} by maturity on {day:%Y-%m-%d}", 365,
+                  key="curve_yields")
+    if gap is not None:
+        comparison_caption(gap, ref["weekly"] or source["weekly"])
     if message:
         st.warning(message)
     if points.notna().any().any():
         points.insert(0, "Maturity", points.index.map(tenor))
-        if ref and "direct" in ref and external in points:
+        if ref and "direct" in ref and "External" in points:
             points["External source"] = ["Published quote" if t in ref["direct"] else "Derived" for t in points.index]
-        formats = {local: "{:.4f}", external: "{:.4f}", difference: "{:.2f}"}
-        st.table(points.style.format(formats, na_rep="—"), hide_index=True, border="horizontal",
+        columns = {k: f"{k} {label.lower()}" for k in ("Fitted", "External")}
+        formats = {columns["Fitted"]: "{:.4f}", columns["External"]: "{:.4f}", "Difference (bp)": "{:.2f}"}
+        st.table(points.rename(columns=columns).style.format(formats, na_rep="—"), hide_index=True, border="horizontal",
                  height=360 if len(points) > 8 else "content",
-                 alt="Yields in percent and fitted minus external differences in basis points")
-    if ref:
-        reference_details(ref, day, gap, ref["weekly"] or bool(source and source["weekly"]))
-    return kind != "Par" or (source and external in points and ref["provider"] == benchmarks.GSW
+                 alt=f"{label} by maturity and fitted minus external differences in basis points")
+    return kind != "Par" or (source and "External" in points and ref["provider"] == benchmarks.GSW
                              and state.curve_result["settings"][-1] in curves.BOOK)
 
 
-def fit_details(source, current, method):
-    with st.expander("Fit details", key="curve_details", on_change="rerun") as details:
-        if not details.open:
-            return
-        if current.get("excluded"):
-            st.text("\n".join(current["excluded"]))
-        bonds = current.get("bonds")
-        baskets = [k for k in source["fields"] if k.startswith(curves.BASKETS)]
-        if baskets and method in curves.BOOK and bonds is not None and not bonds.empty:
-            st.dataframe(bonds[["issue_id", *baskets]].rename(columns={"issue_id": "Issue", **{
-                k: effect_label(k) for k in baskets}}), hide_index=True, placeholder="—",
-                alt="Dated basket and cheapest-to-deliver attributes by issue")
-        if "curve_result" not in state:
-            return
-        result = state.curve_result
-        history = result["history"]
-        if us_treasury(source):
-            start = {"Monotone convex": "2021-12-06", "Svensson": "1980-01-01"}.get(method)
-            if start and min(history) < pd.Timestamp(start):
-                st.caption("The selected method is applied to dates before its historical introduction.")
-        if "curve_rates" in state:
-            rates, errors = state.curve_rates
-            successful = sum("error" not in r for r in history.values())
-            st.caption(f"{successful:,} of {len(history):,} dates fitted · {len(rates.dropna()):,} complete output dates")
-            st.dataframe(rates.count().to_frame("Available dates"), alt="Fitted yield coverage by maturity")
-            if errors:
-                st.dataframe(pd.Series(errors, name="Reason").to_frame(), alt="Failed or incomplete output dates")
-        notes = {d: " · ".join(w for w in r.get("warnings", ()) if w != "Approximate Treasury inputs")
-                 for d, r in history.items()}
-        if len(set(notes.values())) > 1:
-            notes = {d: note for d, note in notes.items() if note}
-            st.dataframe(pd.Series(notes, name="Fit notes").to_frame(), alt="Coverage and identification by date")
-        if method in curves.TREASURY:
-            if "anchors" in current:
-                st.dataframe(current["anchors"].drop(columns="substitution"), hide_index=True,
-                             alt="Treasury input sectors, quoted issues and selection reasons")
-            substitutions = [dict(Date=d, Sector=row.sector, Issue=row.issue_id, Maturity=row.maturity_date,
-                                  Reason=row.source) for d, section in history.items() if "anchors" in section
-                             for row in section["anchors"].itertuples() if row.substitution]
-            if substitutions:
-                st.caption("RV uses same-tenor or nearest-maturity substitutes within three calendar months.")
-                st.dataframe(pd.DataFrame(substitutions), hide_index=True, alt="Treasury substitutions by date and sector")
-        if current.get("unpriced"):
-            st.dataframe(bonds.loc[bonds.fitted_price.isna(), ["issue_id", "maturity_date", "status"]], hide_index=True,
-                         alt="Observed issues without a supported price")
-        if "params" in current:
-            if method == "Svensson":
-                labels = ["β₀", "β₁", "β₂", "β₃", "τ₁ (years)", "τ₂ (years)"]
-                sample = current["calibration"]
-                interval = "half-year" if source["market"] == "US Treasury" else "annual"
-                st.caption(f"Estimated from bond prices · {len(sample)} calibration bonds · Decimal betas. "
-                           "Price residuals are divided by modified duration. Contractual cash flows use payment dates. "
-                           f"Par yields use {interval} periods.")
-                st.dataframe(sample[["issue_id", "maturity_date"]], hide_index=True, alt="Svensson calibration set")
-                if current["calibration_excluded"]:
-                    st.text("\n".join(current["calibration_excluded"]))
-            else:
-                knots = result["settings"][1]
-                labels = ([f"−log D({t:g})" for t in knots[1:]] if knots else
-                          ["Decay", *[f"Term {i}" for i in range(2, 8)]])
-            st.dataframe(pd.DataFrame([current["params"][:len(labels)]], columns=labels), hide_index=True,
-                         alt="Local parameter estimates for the selected date")
-            st.caption(f"Objective {current['objective']:.6g} · Rank {current['rank']} · "
-                       f"Scaled condition number {current['condition']:.5g}")
+def fit_warnings(source, day, current, method):
+    """Report the inspected date and flag problems elsewhere in the fitted sample."""
+    notes = [w for w in current.get("warnings", ()) if w != "Approximate Treasury inputs"]
+    if "anchors" in current:
+        anchors = current["anchors"]
+        replacements = anchors.loc[anchors.substitution]
+        if not replacements.empty:
+            first = replacements.iloc[0]
+            notes.append(f"Substituted inputs ({len(replacements)}) · {first.sector} {first.issue_id} · {first.source}")
+    routine = ("Below the minimum remaining maturity.", "Only nominal fixed-rate bullet issues are supported.")
+    excluded = [s for s in current.get("excluded", ()) if not s.endswith(routine)]
+    if excluded:
+        notes.append(f"{len(excluded)} excluded · {excluded[0]}")
+    if "curve_result" in state:
+        history = state.curve_result["history"]
+        start = {"Monotone convex": "2021-12-06", "Svensson": "1980-01-01"}.get(method)
+        if start and us_treasury(source) and min(history) < pd.Timestamp(start):
+            notes.append("Some dates precede the official introduction of this method.")
+        errors = state.get("curve_rates", (None, {}))[1]
+        failed = {d: r["error"] for d, r in history.items() if "error" in r}
+        incomplete = {d: reason for d, reason in errors.items() if d not in failed}
+        for label, problems in (("Fit failed", failed), ("Incomplete yields", incomplete)):
+            if problems:
+                date = day if day in problems else next(iter(problems))
+                notes.append(f"{label} on {len(problems)} of {len(history)} dates · {date:%Y-%m-%d} · {problems[date]}")
+        if not current.get("warnings"):
+            other = next(((d, r["warnings"][0]) for d, r in history.items() if r.get("warnings")), None)
+            if other:
+                notes.append(f"{other[0]:%Y-%m-%d} · {other[1]}")
+    if notes:
+        st.warning(" · ".join(notes))
 
 
 def output_changed():
@@ -1369,8 +1317,8 @@ def curve_controls(source, day, settings, button):
         state.curve_result = dict(history=fitted, settings=settings, source=source["identity"])
         current = fitted[day]
         problem = None
-    if problem or "error" in current:
-        st.warning(problem or current["error"])
+    if problem:
+        st.warning(problem)
     return current
 
 
@@ -1476,9 +1424,7 @@ def show_curves(source):
     elif years or not source and name != "Fed GSW parameters":
         different = show_yields(source, ref, day, years)
     if source:
-        if current.get("warnings"):
-            st.caption(" · ".join(current["warnings"]))
-        fit_details(source, current, method)
+        fit_warnings(source, day, current, method)
     pca_history(source, years, different)
 
 
@@ -3093,7 +3039,7 @@ def show_individual(panel):
         date = sampled_date("Curve date", levels.index[::-1], "pc_curve_date")
         years = panel["meta"].Maturity
         yields = levels.loc[date, years.index] / 100
-        curve = diagnostics.observed_curve(years, yields, years.map(tenor))
+        curve = diagnostics.observed_curve(years, yields, years.map(tenor), yield_axis(panel.get("kind")))
         pca_chart(curve, f"{heading} in percent on {date:%Y-%m-%d}", 245, key="pc_observed_curve")
     name = st.selectbox("Series", list(levels), key="pc_individual", persist_state="session")
     show_history(describe_position(levels[name].copy(), panel))
@@ -3210,12 +3156,15 @@ def supplied_issues(market, day, cutoff):
             frame, _ = source_tables("valuations", files)
             source_preview("valuations", frame)
     if not files:
-        st.caption("Paste ID, issuer, currency, quote date, maturity and spread in bp, or both yields. "
+        st.caption("Paste ID, issuer, currency, quote date, maturity and the yield residual in bp, or both yields to maturity. "
                    "Use YYYY-MM-DD. Prices and coupons are per 100. BPV uses the supplied face unit.")
         fields = ["ID", "Issuer", "Currency", "Quote", "Maturity", "Spread", "Observed yield", "Fitted yield",
                   "Coupon %", "Settlement", "Clean price", "Dirty price", "Fitted price", "BPV", "Face",
                   "Published", "Repo rate %", "Repo tenor", "Repo date", "Repo currency", "Repo source"]
+        scale = "%" if unit == "Percent" else unit.lower()
         frame = bond_grid("bond_issues", (market, day), pd.DataFrame(columns=fields, dtype=str),
+                          column_config={"Spread": YIELD_RESIDUAL, "Observed yield": f"Yield to maturity ({scale})",
+                                         "Fitted yield": f"Fitted yield to maturity ({scale})"},
                           num_rows="dynamic", on_change=clear_issues, alt="Supplied issue valuations and optional terms")
         if frame.empty:
             return
@@ -3324,7 +3273,7 @@ def issue_analysis(history, day, frequency, weekly, groups, directions, labels):
         with comparison:
             current = stats.reindex(table.index)
             display = table[["maturity_date", "spread_bp", "status"]].rename(columns={
-                "maturity_date": "Maturity", "spread_bp": "Issue spread (bp)", "status": "Value"})
+                "maturity_date": "Maturity", "spread_bp": YIELD_RESIDUAL, "status": "Status"})
             if len(lines) > 1 and not display.empty:
                 display["Observations"] = current["count"]
                 display["Z-score"] = current["z"]
@@ -3352,17 +3301,17 @@ def issue_analysis(history, day, frequency, weekly, groups, directions, labels):
     with detail:
         valid = line.dropna()
         if not valid.empty:
-            dated_chart(line.to_frame(), "Issue spread (bp)", "bond_history_line", frequency=clock,
+            dated_chart(line.to_frame(), YIELD_RESIDUAL, "bond_history_line", frequency=clock,
                         mean=row["mean"], selected=valid.index[-1])
             st.caption(f"{valid.index[0]:%Y-%m-%d} to {day:%Y-%m-%d} · {int(row['count'])} observations · "
                        "Dashed line denotes the sample mean. Missing or mechanically fitted values leave gaps.")
         if clock == "Weekly" and day.day_of_week != 4:
             st.caption("Partial final week · Observations through entry only.")
-        details = {"Current (bp)": row.current, "Mean (bp)": row["mean"], "Sample SD (bp)": row.sd, "Z-score": row.z}
+        details = {YIELD_RESIDUAL: row.current, "Mean (bp)": row["mean"], "Sample SD (bp)": row.sd, "Z-score": row.z}
         if np.isfinite(row.mu):
             details.update({"OU mean (bp)": row.mu, f"Half-life ({PERIODS[clock]})": row.half_life,
                             f"Expected change · {horizon} (bp)": row.change})
-        st.dataframe(pd.DataFrame([details]), hide_index=True, placeholder="—", alt="Issue spread history and estimates")
+        st.dataframe(pd.DataFrame([details]), hide_index=True, placeholder="—", alt="Yield residual history and estimates")
         if row.reason:
             st.caption(row.reason)
         st.caption("Repo and benchmark premiums may persist. These estimates do not establish stationarity.")
@@ -3418,7 +3367,7 @@ def select_issues(panel, weights, day, side, market):
         for ident, row in candidates.iterrows():
             coupon = f" · {row.coupon_pct:g}%" if pd.notna(row.coupon_pct) else ""
             status = row.status if row.independent else "Mechanically fitted"
-            options[ident] = f"{ident} · {row.maturity_date:%Y-%m-%d}{coupon} · {row.spread_bp:+.3f} bp · {status}"
+            options[ident] = f"{ident} · {row.maturity_date:%Y-%m-%d}{coupon} · Yield residual {row.spread_bp:+.3f} bp · {status}"
         count = len(options)
         title = f"{labels[leg]} · {count} candidate{'s' if count != 1 else ''}"
         selected = st.selectbox(title, list(options), index=None, format_func=options.get, key=key,
@@ -3428,7 +3377,7 @@ def select_issues(panel, weights, day, side, market):
         if selected:
             chosen[leg] = selected
             if not candidates.at[selected, "independent"]:
-                st.warning(f"{selected} is mechanically fitted. Its residual provides no independent evidence.")
+                st.warning(f"{selected} is mechanically fitted. Its yield residual provides no independent evidence.")
     if groups:
         issue_analysis(history, day, frequency, weekly, groups, directions, labels)
     if not side:
@@ -3658,7 +3607,7 @@ def carry_quotes(positions, rows, end, market, spline):
             provenance.update({k.replace("_", " ").capitalize(): row.get(k) for k in data._REPO})
         details.append({"Issue": ident, "Entry settlement": row["settlement_date"], "Horizon settlement": exit_date,
                         "Days": (exit_date - row["settlement_date"]).days, "Entry dirty": quotes.at[leg, "Entry"],
-                        "Rolled dirty": quotes.at[leg, "Roll"], "Full gap (bp)": info.get("gap_bp"),
+                        "Rolled dirty": quotes.at[leg, "Roll"], "Full yield gap (bp)": info.get("gap_bp"),
                         "Coupons": quotes.at[leg, "Flows"], "Repo (%)": quotes.at[leg, "Rate"] * 100,
                         "Financing": method, "Signed funding": quotes.at[leg, "Funding"], **provenance,
                         "Receivable": info.get("receivable"),
@@ -3742,7 +3691,7 @@ def bond_section(panel, draft):
     st.caption(f"{day:%Y-%m-%d} · {currency} · {tenors} · {state.get('side') or 'No direction'} · "
                f"PCA · {source} · {panel['kind']} · {panel['mode']}{timing}")
     if "zero" in panel["kind"].lower():
-        st.caption("Translating zero-yield exposures to coupon-bond yields is approximate.")
+        st.caption("Translating zero-coupon yield exposures to coupon-bond yields to maturity is approximate.")
     st.subheader("Bond selection")
     selected = select_issues(panel, weights, day, side, market)
     if selected:

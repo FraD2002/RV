@@ -400,11 +400,11 @@ def timeline(values, label, right=None, *, selected=None):
     return figure
 
 
-def observed_curve(years, yields, tenors):
+def observed_curve(years, yields, tenors, ylabel):
     """Use actual maturities for horizontal distance and mark only observed yields."""
     points = pd.DataFrame({"Years": years, "Yield": yields, "Tenor": tenors}).sort_values("Years")
     axis = dict(type="value", scale=True, name="Maturity (years)", nameLocation="middle", nameGap=32)
-    figure = _axes(axis, "Yield (%)", scale=True)
+    figure = _axes(axis, ylabel, scale=True)
     figure["grid"].update(left=76, right=30, top=30)
     line = dict(type="line", encode=dict(x=0, y=1), smooth=False, showSymbol=True, symbol="circle",
                 symbolSize=7, itemStyle=dict(color=PALETTE[0]), lineStyle=dict(width=1.8),
@@ -415,11 +415,11 @@ def observed_curve(years, yields, tenors):
     return figure
 
 
-def yield_comparison(values):
+def yield_comparison(values, ylabel):
     """Keep maturity spacing and missing nodes in the two quoted yield series."""
     points = values.sort_index().rename_axis("Years").reset_index()
     axis = dict(type="value", scale=True, name="Maturity (years)", nameLocation="middle", nameGap=32)
-    figure = _axes(axis, "Yield (%)", scale=True)
+    figure = _axes(axis, ylabel, scale=True)
     figure["grid"].update(left=76, right=30, top=46 if len(values.columns) > 1 else 20)
     lines = []
     for name in values:
