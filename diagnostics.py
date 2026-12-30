@@ -434,7 +434,7 @@ def profile(values, axis, label, bars=True):
     else:
         for line, style, marker in zip(figure["series"], ("solid", "dashed"), ("circle", "emptyDiamond")):
             line.update(showSymbol=True, symbol=marker, symbolSize=8, lineStyle=dict(type=style, width=2))
-        _limits(figure, values.to_numpy())
+        _limits(figure, values.stack().dropna().to_numpy())
     return figure
 
 

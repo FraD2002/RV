@@ -8,11 +8,11 @@ import re
 import numpy as np
 import pandas as pd
 from pandas.tseries import holiday
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline, PchipInterpolator, PPoly
 from scipy.linalg import qr
 from scipy.optimize import brentq, least_squares, linprog, minimize, minimize_scalar
 
-from data import BASKET_PREFIXES as BASKETS
+from data import BASKET_PREFIXES as BASKETS, _MARKETS, bill_mask
 
 
 # Bond conventions
@@ -123,7 +123,7 @@ def issue_types(market):
 
 
 def unfamiliar_type(label):
-    if re.search(r"\b(tips|frns?|bills?|strips?|floating|inflation|callable|amorti[sz]ing)\b", label, re.I):
+    if re.search(r"\b(tips|frns?|bills?|composite|strips?|floating|inflation|callable|amorti[sz]ing)\b", label, re.I):
         return False
     return all(re.sub("[^a-z]", "", label.lower()) not in issue_types(m) for m in FREQUENCY)
 
@@ -134,7 +134,10 @@ def _convention(row, market):
     if pd.notna(row.get("frequency")) and row["frequency"] != FREQUENCY[market]:
         raise ValueError(f"Use {FREQUENCY[market]} payment(s) per year.")
     if pd.notna(row.get("issue_date")) and row["issue_date"] > row["quote_date"]:
-        raise ValueError("Original issue date follows the quote date.")
+        if not (market == "US Treasury" and pd.notna(row.get("auction_date"))
+                and row["auction_date"] <= row["quote_date"] and pd.notna(row.get("settlement_date"))
+                and row["issue_date"] <= row["settlement_date"]):
+            raise ValueError("Original issue date follows the quote date without valid when-issued terms.")
     flags = ("inflation_linked", "floating_rate", "callable", "stripped", "amortising")
     if any(pd.notna(row.get(key)) and row[key] == 1 for key in flags):
         raise ValueError("Only nominal fixed-rate bullet issues are supported.")
@@ -284,7 +287,13 @@ def supplied_valuation(row, market):
     return result
 
 
-def prepare(rows, market, min_years=1.):
+def _aligned(bonds, when_issued):
+    if when_issued and "issue_date" in bonds:
+        bonds = bonds.loc[~bonds.issue_date.gt(bonds.quote_date)]
+    return "settlement_date" not in bonds or bonds.settlement_date.nunique() <= 1
+
+
+def prepare(rows, market, min_years=1., *, when_issued=False):
     """Prepare a single cross-section, retaining every reason for exclusion."""
     if market not in FREQUENCY:
         raise ValueError("Choose US Treasury or German federal bond conventions.")
@@ -295,14 +304,16 @@ def prepare(rows, market, min_years=1.):
         except ValueError as exc:
             exclusions.append(f"{row['issue_id']} · {exc}")
     bonds = pd.DataFrame(included)
-    if not bonds.empty and bonds.settlement_date.nunique() != 1:
+    if not _aligned(bonds, when_issued):
         raise ValueError("Align all eligible issues to one settlement date before fitting.")
     return bonds, exclusions
 
 
 # Calibration
 KNOTS = (0, .5, 1, 1.5, 2, 5, 7, 10, 12, 15, 20, 30, 35)
-METHODS = ("Cubic spline", "Exponential spline")
+BOOK = ("Cubic spline", "Exponential spline")
+TREASURY = ("Hermite", "Monotone convex")
+METHODS = (*BOOK, *TREASURY, "Svensson")
 LOSSES = ("Squared price errors", "Absolute price errors", "Weighted squared price errors",
           "BPV-weighted squared price errors")
 EFFECTS = ("amount_outstanding_bn", "issue_date", "repo_specialness_bp", "bid_ask_price",
@@ -357,13 +368,25 @@ class ExponentialSpline:
 
 
 def discount(spline, times):
-    """The cubic spline interpolates −log D. The exponential spline returns D directly."""
+    """Only a discount curve can value cash flows. Hermite interpolates benchmark yields."""
+    if isinstance(spline, Hermite):
+        raise ValueError("A CMT yield estimate does not supply discounts or bond prices.")
     with np.errstate(over="ignore"):
-        factors = (spline(times) if isinstance(spline, ExponentialSpline)
-                   else np.exp(-spline(times, extrapolate=False)))
+        factors = np.exp(-spline(times, extrapolate=False)) if isinstance(spline, CubicSpline) else spline(times)
     if not np.isfinite(factors).all() or np.any(factors <= 0):
         raise ValueError("Check discount factors and keep payments inside the knot range.")
     return factors
+
+
+def payment_times(bond, spline):
+    return bond.periods / bond.frequency if spline is not None and isinstance(spline, MonotoneConvex) else bond.times
+
+
+def payment_arrays(bonds, spline=None):
+    times = np.concatenate([payment_times(b, spline) for b in bonds.bond])
+    flows = np.concatenate([b.flows for b in bonds.bond])
+    offsets = np.cumsum([0] + [len(b.flows) for b in bonds.bond])[:-1]
+    return times, flows, offsets
 
 
 def _holding_period(row, market, settlement):
@@ -394,7 +417,7 @@ def roll(row, market, spline, settlement):
     _, dirty, _ = _entry_price(row, interest)
     if pd.isna(dirty) or not np.isfinite(dirty) or dirty <= 0:
         raise ValueError("Supply an entry dirty price.")
-    common = entry.flows @ discount(spline, entry.times)
+    common = entry.flows @ discount(spline, payment_times(entry, spline))
     if pd.notna(row.get("common_price")):
         if not np.isclose(row["common_price"], common, rtol=1e-11, atol=1e-11):
             raise ValueError("Entry common price differs from the fitted curve.")
@@ -407,7 +430,7 @@ def roll(row, market, spline, settlement):
     gap = y - entry.yield_from_price(common)
     terms = dict(row, settlement_date=settlement, ex_coupon_date=pd.NaT)
     aged, _ = _schedule(terms, market, min_years=0)
-    curve_ytm = aged.yield_from_price(aged.flows @ discount(spline, aged.times))
+    curve_ytm = aged.yield_from_price(aged.flows @ discount(spline, payment_times(aged, spline)))
     price = aged.price(curve_ytm + gap)
     if not np.isfinite(price) or price <= 0:
         raise ValueError("Check the rolled yield and remaining cash flows.")
@@ -418,8 +441,264 @@ def roll(row, market, spline, settlement):
     return dict(flows, roll_price=price, curve_ytm=curve_ytm, gap_bp=gap * 1e4)
 
 
+# Dated US Treasury benchmark inputs
+def _treasury_sectors(day):
+    """Auction tenors in force and historical sectors requiring supplied composites."""
+    date = day.date().isoformat()
+    weeks = [13, 26]
+    for w, launch in ((4, "2001-07-31"), (8, "2018-10-16"), (17, "2022-10-19"), (6, "2025-02-18")):
+        if date >= launch:
+            weeks.append(w)
+    if date <= "2001-08-24" or date >= "2008-06-03":
+        weeks.append(52)
+    years, composites = [2, 5, 10], []
+    if date < "1998-06-01" or "2003-05-06" <= date < "2007-12-03" or date >= "2008-11-10":
+        years.append(3)
+    elif "2007-12-03" <= date < "2008-11-10":
+        composites.append(3)
+    if date < "1993-05-01" or date >= "2009-02-26":
+        years.append(7)
+    if date < "1987-01-01" or date >= "2020-05-20":
+        years.append(20)
+    elif date >= "1993-10-01":
+        composites.append(20)
+    if date < "2002-02-18" or date >= "2006-02-09":
+        years.append(30)
+    return weeks, years, composites
+
+
+def _bill_quote(row):
+    """Actual days to payment. Treasury auction rules, Appendix B, section D."""
+    start = row["settlement_date"]
+    payment = _payments([row["maturity_date"]], "US Treasury")[0]
+    days = int((payment - np.datetime64(start, "D")) / np.timedelta64(1, "D"))
+    year = (start + pd.DateOffset(years=1) - start).days
+    t = days / year
+    if not 0 < days <= year + 2:
+        raise ValueError("Check bill payment and settlement dates.")
+    bank, bey = row.get("bill_discount"), row.get("bill_bey")
+    price = row.get("dirty_price")
+    if pd.isna(price):
+        price = row.get("clean_price")
+    # Coupon-equivalent yield y satisfies 1/D = 1 + t*y + max(t/2 - 1/4, 0)*y².
+    a = max(t / 2 - .25, 0.)
+    if pd.notna(bank):
+        factor = 1 - bank * days / 360
+    elif pd.notna(price):
+        factor = price / 100
+    elif pd.notna(bey) and 1 + t * bey + a * bey**2 > 0:
+        factor = 1 / (1 + t * bey + a * bey**2)
+    else:
+        raise ValueError("Supply the bill price, bank-discount rate or bond-equivalent yield.")
+    if not np.isfinite(factor) or factor <= 0 or pd.notna(price) and abs(price - 100 * factor) > .001:
+        raise ValueError("Check bill price and bank-discount convention.")
+    excess = 1 / factor - 1
+    y = 2 * excess / (t + np.sqrt(t*t + 4*a*excess))
+    if pd.notna(bey) and abs(y - bey) > .000011:
+        raise ValueError("Bill discount and bond-equivalent rates disagree.")
+    return t, y, 100 * factor
+
+
+def treasury_anchors(bonds, bills, method):
+    """Select one dated quote per sector, independently of the requested outputs."""
+    inputs = [table for table in (bonds, bills) if table is not None and not table.empty]
+    dates = {d for table in inputs for d in table.quote_date.unique()}
+    if len(dates) != 1:
+        raise ValueError("Supply Treasury quotes for one date.")
+    day = pd.Timestamp(dates.pop())
+    weeks, years, composites = _treasury_sectors(day)
+    # A when-issued quote can settle on the new issue date after regular-way settlement.
+    settlement = None
+    for table in inputs:
+        issued = table.get("issue_date", pd.Series(pd.NaT, index=table.index))
+        regular = table.loc[~issued.gt(day), "settlement_date"].dropna()
+        if not regular.empty:
+            settlement = regular.iloc[0]
+            break
+    targets = {}
+    warnings, selected = [], {}
+    for table in inputs:
+        for row in table.to_dict("records"):
+            issue, maturity = row["issue_id"], row["maturity_date"]
+            start, issued = row["settlement_date"], row.get("issue_date")
+            auction = row.get("auction_date")
+            if pd.notna(auction) and auction > day:
+                continue
+            wi = pd.notna(issued) and issued > day
+            if (pd.isna(maturity) or pd.isna(start) or not day <= start < maturity
+                    or (not wi and start != settlement) or (wi and (pd.isna(auction) or issued > start))):
+                warnings.append(f"{issue} · Check auction, maturity and settlement dates.")
+                continue
+            tenor = row.get("original_tenor")
+            composite = row.get("instrument_type") == "Composite"
+            flagged = row.get("benchmark") == 1 or row.get("on_the_run") == 1
+            prior = row.get("first_off_the_run") == 1
+            if composite:
+                if tenor not in composites or method != "Hermite" or pd.isna(row.get("bill_bey")):
+                    continue
+                sector, distance = f"{tenor:g}Y", 0
+                t, y, price = (maturity - start).days / 365, row["bill_bey"], np.nan
+            elif table is bills:
+                try:
+                    t, y, price = _bill_quote(row)
+                except ValueError as exc:
+                    warnings.append(f"{issue} · {exc}")
+                    continue
+                term = tenor * 52 if pd.notna(tenor) else (maturity - start).days / 7
+                w = min((4, 6, 8, 13, 17, 26, 52), key=lambda k: abs(k - term))
+                if w not in weeks or abs(w - term) > 1:
+                    continue
+                sector, distance = f"{w}W", abs((maturity - start).days - w * 7)
+            else:
+                bond = row["bond"]
+                t, y, price = bond.periods[-1] / bond.frequency, row["ytm"], row["dirty_price"]
+                k = tenor if pd.notna(tenor) else min(years, key=lambda n: abs(n - t))
+                if k not in years:
+                    continue
+                if (start, k) not in targets:
+                    target = _roll(start, int(12 * k))
+                    targets[start, k] = _roll(target, -3), target, _roll(target, 3)
+                lower, target, upper = targets[start, k]
+                if not lower <= maturity <= upper and not (pd.notna(tenor) and (flagged or prior)):
+                    continue
+                sector, distance = f"{k:g}Y", abs((maturity - target).days)
+            if composite or flagged:
+                rank, source = 0, "Supplied composite" if composite else "Dated benchmark"
+            elif (pd.notna(auction) and pd.notna(tenor)) or prior:
+                rank, source = 1, "First off the run" if prior else "Latest quoted auction"
+            elif pd.notna(tenor):
+                rank, source = 2, "Quoted issue of same tenor"
+            else:
+                rank, source = 3, "Nearest maturity"
+            date = auction if pd.notna(auction) else row.get("issue_date")
+            recency = -date.toordinal() if rank < 3 and pd.notna(date) else 0
+            key = rank, recency, distance, issue
+            if sector not in selected or key < selected[sector][0]:
+                selected[sector] = key, dict(sector=sector, issue_id=issue, maturity_date=maturity, time=t,
+                                             yield_decimal=y, price=price, source=source, substitution=rank != 0,
+                                             settlement_date=start, when_issued=wi)
+    if len(selected) < 2:
+        raise ValueError("Supply at least two distinct dated Treasury benchmark maturities with quotes.")
+    anchors = pd.DataFrame([row for _, row in selected.values()]).sort_values("time").reset_index(drop=True)
+    if not anchors.time.is_unique or not anchors.issue_id.is_unique or not anchors.maturity_date.is_unique:
+        raise ValueError("Use distinct Treasury anchor IDs and maturities.")
+    missing = [k for k in [*(f"{w}W" for w in weeks), *(f"{y}Y" for y in years),
+                            *(f"{y}Y composite" for y in composites)] if k.split()[0] not in selected]
+    if anchors.substitution.any() or missing:
+        warnings.insert(0, "Approximate anchors · RV uses quoted substitutes and a three-month coupon-sector window.")
+    if missing:
+        warnings.append("Unavailable inputs · " + ", ".join(missing))
+    if anchors.when_issued.any():
+        warnings.append("When-issued anchors use remaining times from their own settlement dates.")
+    if method == "Monotone convex" and anchors.time.iloc[0] > 1:
+        warnings.append("No bill quotes · The first forward interval from D(0) = 1 is model-dependent.")
+    return anchors, warnings
+
+
+class Hermite:
+    """Shape-preserving interpolation of Treasury coupon-equivalent yields only."""
+    def __init__(self, times, yields):
+        self.x = np.asarray(times, float)
+        self.start, self.horizon = self.x[0], self.x[-1]
+        self._yield = PchipInterpolator(self.x, yields, extrapolate=False)
+
+    def __call__(self, times):
+        y = self._yield(times)
+        if not np.isfinite(y).all():
+            raise ValueError("Keep CMT estimates within the quoted maturities.")
+        return y
+
+
+class MonotoneConvex:
+    """Hagan–West forward interpolation, equations 38–56, without a positivity floor."""
+    def __init__(self, times, log_discounts):
+        self.x = x = np.r_[0., times]
+        self.start, self.horizon = x[1], x[-1]
+        dt = np.diff(x)
+        if len(dt) < 2 or (dt <= 0).any():
+            raise ValueError("Use increasing, positive Treasury anchor times.")
+        avg = np.diff(np.r_[0., log_discounts]) / dt
+        f = np.empty_like(x)
+        f[1:-1] = (dt[1:] * avg[:-1] + dt[:-1] * avg[1:]) / (dt[1:] + dt[:-1])
+        f[0], f[-1] = 1.5 * avg[0] - .5 * f[1], 1.5 * avg[-1] - .5 * f[-2]
+
+        # Each quadratic correction to the discrete forward has zero integral.
+        knots, coeff = [0.], []
+        for i, (h, rate) in enumerate(zip(dt, avg)):
+            a, b = f[i] - rate, f[i+1] - rate
+            if a * b > 0:
+                eta, mid = b / (a + b), -a * b / (a + b)
+            elif abs(b) > 2 * abs(a):
+                eta, mid = (b + 2 * a) / (b - a), a
+            elif abs(a) > 2 * abs(b):
+                eta, mid = 3 * b / (b - a), b
+            else:
+                eta = 0.
+            split = x[i] + eta * h
+            if 0 < eta < 1 and x[i] < split < x[i+1]:
+                left, right = split - x[i], x[i+1] - split
+                coeff.append(((a - mid) / left**2, -2 * (a - mid) / left, f[i]))
+                coeff.append(((b - mid) / right**2, 0., rate + mid))
+                knots.append(split)
+            else:
+                # The single quadratic also covers a flat or degenerate interval.
+                coeff.append((3 * (a + b) / h**2, -(4 * a + 2 * b) / h, f[i]))
+            knots.append(x[i+1])
+        self.forward = PPoly(np.array(coeff).T, knots, extrapolate=False)
+        self._integral = self.forward.antiderivative()
+
+    def __call__(self, times):
+        factors = np.exp(-self._integral(times))
+        if not np.isfinite(factors).all() or (factors <= 0).any():
+            raise ValueError("Check discounts and keep payments within Treasury anchor coverage.")
+        return factors
+
+
+def _bootstrap(anchors, bonds):
+    """Bills pin discount nodes. Solve coupled coupon prices to reprice every anchor."""
+    bills = anchors.sector.str.endswith("W")
+    n = bills.sum()
+    if not bills.iloc[:n].all():
+        raise ValueError("Check auction tenors. Bill anchors must mature before coupon anchors.")
+    times, prices = anchors.time.to_numpy(), anchors.price.to_numpy()
+    fixed = -np.log(prices[:n] / 100)
+    if n == len(times):
+        return MonotoneConvex(times, fixed)
+    notes = bonds.set_index("issue_id").loc[anchors.issue_id.iloc[n:]]
+    initial = 2 * times[n:] * np.log1p(anchors.yield_decimal.to_numpy()[n:] / 2)
+    payments, flows, offsets = payment_arrays(notes, MonotoneConvex(times, np.r_[fixed, initial]))
+
+    def residual(values):
+        curve = MonotoneConvex(times, np.r_[fixed, values])
+        return np.add.reduceat(flows * curve(payments), offsets) - prices[n:]
+
+    result = least_squares(residual, initial, method="lm", x_scale="jac", xtol=1e-12)
+    if not result.success or np.linalg.matrix_rank(result.jac) < len(initial):
+        raise ValueError("The Treasury bootstrap is unstable. Check available dates, terms and prices.")
+    curve = MonotoneConvex(times, np.r_[fixed, result.x])
+    errors = np.r_[100 * curve(times[:n]) - prices[:n], residual(result.x)]
+    if not np.isfinite(errors).all() or np.max(np.abs(errors)) > 1e-7:
+        raise ValueError("The bootstrap could not reprice every Treasury anchor.")
+    return curve
+
+
+def treasury_fit(bonds, bills, method):
+    """Estimate a dated curve using only the supplied nominal Treasury observations."""
+    anchors, warnings = treasury_anchors(bonds, bills, method)
+    if method == "Hermite":
+        spline = Hermite(anchors.time, anchors.yield_decimal)
+    elif method == "Monotone convex":
+        spline = _bootstrap(anchors, bonds)
+    else:
+        raise ValueError("Choose Hermite or monotone convex.")
+    return dict(spline=spline, anchors=anchors, warnings=warnings,
+                approximate=any(w.startswith("Approximate anchors") for w in warnings))
+
+
 def zero_rate(spline, years, compounding="continuous"):
     """Decimal spot yield for maturity in years."""
+    if isinstance(spline, MonotoneConvex) and np.any(np.asarray(years) < spline.start):
+        raise ValueError("Zero yields below the first Treasury anchor are unsupported.")
     if compounding not in ("annual", "continuous") or np.any(np.asarray(years) <= 0):
         raise ValueError("Choose positive tenors and annual or continuous compounding.")
     rate = -np.log(discount(spline, years)) / years
@@ -635,8 +914,17 @@ def _exponential(times, flows, offsets, prices, controls, weights, absolute):
     return spline, np.r_[alpha, solution], np.column_stack((derivative * weights, matrix))
 
 
-def fit(bonds, knots=KNOTS, effects=(), loss=LOSSES[0], method=METHODS[0]):
-    """Jointly estimate one discount curve and the selected issue effects on dirty prices."""
+def fit(bonds, knots=KNOTS, effects=(), loss=LOSSES[0], method=METHODS[0], *, market=None, bills=None):
+    """Fit one date. Only the book splines have a price-loss choice and joint issue effects."""
+    if bonds.empty:
+        raise ValueError("No eligible coupon bonds.")
+    if (bonds.issue_id.duplicated().any() or not _aligned(bonds, method in TREASURY)
+            or any(bonds[field].nunique(dropna=False) != 1
+                   for field in ("quote_date", "market", "issuer", "currency") if field in bonds)):
+        raise ValueError("Use one quote per issue from one market and issuer on a common quote and settlement date.")
+    if method not in BOOK:
+        market = market or (bonds.market.iloc[0] if "market" in bonds else "US Treasury")
+        return _institutional(bonds, bills, market, method)
     if method == METHODS[0]:
         knots = knot_grid(knots)
         names = [f"{t:g}Y" for t in knots[1:]]
@@ -649,9 +937,6 @@ def fit(bonds, knots=KNOTS, effects=(), loss=LOSSES[0], method=METHODS[0]):
     if len(bonds) <= len(names):
         raise ValueError(f"{len(bonds)} bonds available for {len(names)} parameters. "
                          "Reduce the number of parameters or include more eligible bonds.")
-    if (bonds.issue_id.duplicated().any() or any(bonds[field].nunique(dropna=False) != 1
-            for field in ("quote_date", "settlement_date", "market", "issuer", "currency") if field in bonds)):
-        raise ValueError("Use one quote per issue from one market and issuer on a common quote and settlement date.")
     if loss not in LOSSES:
         raise ValueError("Choose a supported price loss.")
     if (not np.isfinite(bonds[["dirty_price", "bpv", "ytm"]]).all().all()
@@ -666,9 +951,7 @@ def fit(bonds, knots=KNOTS, effects=(), loss=LOSSES[0], method=METHODS[0]):
         variance = bonds.bpv.to_numpy() ** 2
     # A common variance scale must not change solver stopping tolerances.
     weights = np.sqrt(variance.min()) / np.sqrt(variance)
-    times = np.concatenate([b.times for b in bonds.bond])
-    flows = np.concatenate([b.flows for b in bonds.bond])
-    offsets = np.cumsum([0] + [len(b.flows) for b in bonds.bond])[:-1]
+    times, flows, offsets = payment_arrays(bonds)
     if not np.isfinite(times).all() or times.min() <= 0 or not np.isfinite(flows).all():
         raise ValueError("Check future cash flows and payment dates.")
     args = times, flows, offsets, prices, controls, weights, loss == LOSSES[1]
@@ -688,46 +971,198 @@ def fit(bonds, knots=KNOTS, effects=(), loss=LOSSES[0], method=METHODS[0]):
     common = np.add.reduceat(flows * discount(spline, times), offsets)
     contributions = pd.DataFrame(controls * params[k:], index=bonds.index, columns=effects)
     premium = contributions.sum(axis=1).to_numpy()
-    fitted = common + premium
-    residual = prices - fitted
+    detail = _valuations(bonds, common, premium, independent)
+    residual = detail.residual.to_numpy()
     objective = np.abs(residual).sum() if loss == LOSSES[1] else np.sum(residual**2 / variance)
-    if not np.isfinite(objective) or np.any(fitted <= 0):
-        raise ValueError("The fitted prices or loss are invalid. Review the issue terms and curve specification.")
-    yields = np.array([b.yield_from_price(price) for b, price in zip(bonds.bond, fitted)])
-    if not np.isfinite(yields).all():
-        raise ValueError("Check the fitted issue yields.")
-    status = np.where(np.isclose(prices, fitted, rtol=1e-12, atol=1e-12), "At fitted value",
-                      np.where(residual > 0, "Rich", "Cheap"))
-    detail = bonds.assign(common_price=common, premium=premium, fitted_price=fitted, residual=residual,
-                          residual_bp=residual / bonds.bpv, fitted_ytm=yields, spread_bp=(bonds.ytm - yields) * 1e4,
-                          status=status, independent=independent)
+    if not np.isfinite(objective):
+        raise ValueError("The price loss is invalid.")
     return dict(bonds=detail, coefficients=pd.Series(params[k:], index=effects), spline=spline,
                 contributions=contributions, method=method, objective=objective, condition=condition,
                 rank=rank, warnings=warnings, params=params)
 
 
-def cross_section(rows, market, min_years):
+def _valuations(bonds, common, premium, independent):
+    prices = bonds.dirty_price.to_numpy()
+    fitted = common + premium
+    if not np.isfinite(fitted).all() or np.any(fitted <= 0):
+        raise ValueError("The fitted prices are invalid. Review the issue terms and curve specification.")
+    residual = prices - fitted
+    yields = np.array([b.yield_from_price(price) for b, price in zip(bonds.bond, fitted)])
+    if not np.isfinite(yields).all():
+        raise ValueError("Check the fitted issue yields.")
+    status = np.where(np.isclose(prices, fitted, rtol=1e-12, atol=1e-12), "At fitted value",
+                      np.where(residual > 0, "Rich", "Cheap"))
+    return bonds.assign(common_price=common, premium=premium, fitted_price=fitted, residual=residual,
+                          residual_bp=residual / bonds.bpv, fitted_ytm=yields, spread_bp=(bonds.ytm - yields) * 1e4,
+                          status=status, independent=independent)
+
+
+def _institutional(bonds, bills, market, method):
+    if method == "Svensson":
+        result = svensson_fit(bonds, market)
+        independent = True
+    elif method in TREASURY and market == "US Treasury":
+        if "issuer" in bonds and not bonds.issuer.str.lower().isin(_MARKETS[market][1]).all():
+            raise ValueError("Treasury benchmark methods require nominal US Treasury issues.")
+        result = treasury_fit(bonds, bills if bills is not None else pd.DataFrame(), method)
+        if method == "Hermite":
+            return dict(result, method=method, bonds=bonds)
+        # A coupon outside the last supported discount node cannot be valued.
+        covered = bonds.bond.map(lambda b: b.periods[-1] / b.frequency <= result["spline"].horizon)
+        result["unpriced"] = bonds.loc[~covered, "issue_id"].tolist()
+        bonds = bonds.loc[covered]
+        if bonds.empty:
+            raise ValueError("No coupon bonds fall within the supported Treasury discount range.")
+        independent = ~bonds.issue_id.isin(result["anchors"].issue_id)
+    else:
+        raise ValueError("Choose a supported method for this market.")
+    spline = result["spline"]
+    times, flows, offsets = payment_arrays(bonds, spline)
+    prices = np.add.reduceat(flows * discount(spline, times), offsets)
+    detail = _valuations(bonds, prices, 0., independent)
+    return dict(result, method=method, bonds=detail, coefficients=pd.Series(dtype=float))
+
+
+def _gsw_loadings(t, tau):
+    x = t / tau
+    e = np.exp(-x)
+    level = np.divide(-np.expm1(-x), x, out=np.ones_like(x), where=x != 0)
+    return level, level - e, x * e
+
+
+def gsw_zero(years, beta, tau):
+    """Continuous zero yield in decimals, with time in years and decimal betas."""
+    t = np.asarray(years, dtype=float)
+    a, b, c, d = np.asarray(beta, dtype=float)
+    r, s = np.asarray(tau, dtype=float)
+    if np.any(t < 0) or np.any(r <= 0) or np.any(s <= 0) or not all(np.isfinite(v).all() for v in (t, beta, tau)):
+        raise ValueError("Check GSW parameters and positive decay times.")
+    level, first, _ = _gsw_loadings(t, r)
+    return a + b * level + c * first + d * _gsw_loadings(t, s)[1]
+
+
+@dataclass
+class Svensson:
+    beta: np.ndarray
+    tau: np.ndarray
+
+    def __call__(self, times):
+        return np.exp(-np.asarray(times) * gsw_zero(times, self.beta, self.tau))
+
+
+def _svensson_sample(bonds, market):
+    """Use dated flags first. Infer the two newest original issues only with complete issuance data."""
+    if market != "US Treasury":
+        return bonds, [], []
+    eligible = bonds.maturity_date.ge(_roll(bonds.settlement_date.iloc[0], 3)) & bonds.coupon_pct.gt(0)
+    excluded = [f"{i} · Below three months or no coupon" for i in bonds.issue_id[~eligible]]
+    rows = bonds.loc[eligible]
+    flags = rows.reindex(columns=["on_the_run", "first_off_the_run"])
+    if ({"issue_date", "original_tenor"} <= set(rows) and rows.issue_date.le(rows.quote_date).all()
+            and rows.original_tenor.gt(0).all()):
+        by_tenor = rows.groupby("original_tenor").issue_date
+        rank = by_tenor.rank(ascending=False)
+        implied = pd.DataFrame(dict(on_the_run=rank.eq(1), first_off_the_run=rank.eq(2)))
+        conflict = ((flags.notna() & flags.ne(implied)).any(axis=1)
+                    | rows.duplicated(["original_tenor", "issue_date"], keep=False))
+        complete = by_tenor.transform("size").ge(2) & ~conflict.groupby(rows.original_tenor).transform("any")
+        flags = flags.fillna(implied.where(complete).astype(float))
+    recent = flags.eq(1).any(axis=1)
+    known = flags.notna().all(axis=1) | recent
+    warnings = []
+    if not known.all():
+        warnings.append(f"Issue status unavailable · fit uses eligible bonds · {known.sum()}/{len(rows)} classified")
+    excluded += [f"{i} · On-the-run or first off-the-run" for i in rows.issue_id[recent]]
+    return rows.loc[~recent], excluded, warnings
+
+
+def svensson_fit(bonds, market):
+    """Fit six parameters to dirty price residuals divided by observed modified duration."""
+    sample, excluded, warnings = _svensson_sample(bonds, market)
+    if len(sample) <= 6 or sample.maturity_date.nunique() < 6:
+        raise ValueError("Svensson needs more than six eligible prices and at least six distinct maturities.")
+    prices, bpv, y = sample[["dirty_price", "bpv", "ytm"]].to_numpy(float).T
+    if not np.isfinite([prices, bpv, y]).all() or (prices <= 0).any() or (bpv <= 0).any():
+        raise ValueError("Check dirty prices, yields and positive BPVs for Svensson estimation.")
+    duration = 1e4 * bpv / prices
+    # Many issues share payment dates. Evaluate each discount factor only once.
+    dates, amounts, offsets = payment_arrays(sample)
+    ends = np.r_[offsets, len(dates)]
+    terms = dates[ends[1:] - 1]
+    times, index = np.unique(dates, return_inverse=True)
+    flows = np.zeros((len(sample), len(times)))
+    np.add.at(flows, (np.repeat(np.arange(len(sample)), np.diff(ends)), index), amounts)
+
+    def evaluate(p, jac=False):
+        a, b, c, d = p[:4]
+        r, s = np.exp(p[4:])
+        level, first, u = _gsw_loadings(times, r)
+        _, second, v = _gsw_loadings(times, s)
+        factors = np.exp(-times * (a + b * level + c * first + d * second))
+        if not jac:
+            return (flows @ factors - prices) / duration
+        # Derivatives of L and C with respect to log(tau) are C and C - x exp(-x).
+        gradient = np.column_stack((np.ones_like(times), level, first, second,
+                                    b * first + c * (first - u), d * (second - v)))
+        return flows @ ((-times * factors)[:, None] * gradient) / duration[:, None]
+
+    best = None
+    for tau in ((1, 4), (4, 1), (3, 12), (.4, 2), (.25, 10), (5, 18)):
+        level, first, _ = _gsw_loadings(terms, tau[0])
+        basis = np.column_stack((np.ones_like(terms), level, first, _gsw_loadings(terms, tau[1])[1]))
+        start = np.r_[np.linalg.lstsq(basis, y, rcond=None)[0], np.log(tau)]
+        try:
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                fit = least_squares(evaluate, start, jac=lambda p: evaluate(p, True),
+                                    x_scale="jac", method="lm", max_nfev=160)
+                if not fit.success or best is not None and fit.cost >= best["objective"] / 2:
+                    continue
+                spline = Svensson(fit.x[:4], np.exp(fit.x[4:]))
+                factors = spline(np.r_[0., times])
+                if factors[0] != 1 or not np.isfinite(factors).all() or (factors <= 0).any():
+                    continue
+                # Express sensitivity to a 1% yield factor and a unit change in log decay on a common scale.
+                jac = fit.jac * np.array([.01, .01, .01, .01, 1., 1.])
+                condition = np.linalg.cond(jac)
+                if not np.isfinite(condition) or condition > 1 / np.sqrt(np.finfo(float).eps):
+                    continue
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            continue
+        best = dict(spline=spline, params=np.r_[spline.beta, spline.tau], warnings=warnings,
+                    basis="Incomplete issue status" if warnings else market,
+                    calibration=sample, calibration_excluded=excluded, rank=6, condition=condition,
+                    objective=2 * fit.cost)
+    if best is None:
+        raise ValueError("No identified Svensson fit. Check maturity coverage and separation of the decay terms.")
+    if best["condition"] > np.finfo(float).eps ** (-1 / 4):
+        warnings.append(f"Weakly identified Svensson parameters · Scaled Jacobian condition {best['condition']:.3g}.")
+    return best
+
+
+def cross_section(rows, market, min_years, *, when_issued=False):
     """Keep observable yields available when calibration fails or has not been run."""
     if isinstance(rows, str):
         return dict(error=rows)
     try:
-        bonds, excluded = prepare(rows, market, min_years)
+        bills = bill_mask(rows)
+        bonds, excluded = prepare(rows.loc[~bills], market, min_years, when_issued=when_issued)
     except ValueError as exc:
         return dict(error=str(exc))
-    result = dict(bonds=bonds, excluded=excluded)
+    result = dict(bonds=bonds, bills=rows.loc[bills], excluded=excluded)
     if bonds.empty:
         result["error"] = "No eligible issues. Review terms and maturity coverage."
     return result
 
 
-def fit_history(sections, market, min_years, knots, effects, loss, method=METHODS[0], progress=None):
+def fit_history(sections, market, min_years=1., knots=KNOTS, effects=(), loss=LOSSES[0],
+                method=METHODS[0], progress=None):
     """Fit each quote date independently, with the same specification even after a failure."""
     results = {}
     for i, (day, rows) in enumerate(sections.items(), 1):
-        result = cross_section(rows, market, min_years)
+        result = cross_section(rows, market, min_years if method in BOOK else 0, when_issued=method in TREASURY)
         if "error" not in result:
             try:
-                result.update(fit(result["bonds"], knots, effects, loss, method))
+                result.update(fit(result["bonds"], knots, effects, loss, method, market=market, bills=result["bills"]))
             except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
                 result["error"] = str(exc)
         results[day] = result
@@ -736,7 +1171,7 @@ def fit_history(sections, market, min_years, knots, effects, loss, method=METHOD
     return results
 
 
-def par_history(results, years, market, kind="Par"):
+def par_history(results, years, market, kind="Par", *, coupon_equivalent=False):
     """Revalue par or zero yields inside the observed maturity range without recalibrating."""
     if kind not in ("Par", "Annual zero", "Continuous zero"):
         raise ValueError("Choose par yields or annual or continuous zero yields.")
@@ -747,19 +1182,37 @@ def par_history(results, years, market, kind="Par"):
         if "error" in result:
             errors[day] = result["error"]
             continue
-        bonds = result["bonds"]
+        model = result["spline"]
+        bonds = result.get("calibration", result["bonds"])
         settlement = bonds.settlement_date.iloc[0]
         first, last = bonds.maturity_date.min(), bonds.maturity_date.max()
         missing = []
         for t, label in zip(years, rates):
-            if not first <= _roll(settlement, int(12 * t)) <= last:
+            if isinstance(model, (Hermite, MonotoneConvex)):
+                supported = model.start <= t <= model.horizon
+            else:
+                supported = first <= _roll(settlement, round(12 * t)) <= last
+            if not supported:
                 missing.append(label)
                 continue
             try:
-                rates.at[day, label] = (par_rate(result["spline"], *benchmark(settlement, t, market))
-                                        if kind == "Par" else zero_rate(result["spline"], t, kind.split()[0].lower()))
+                if isinstance(model, Hermite):
+                    if kind != "Par":
+                        raise ValueError("Hermite supplies CMT yields only.")
+                    value = model(t)
+                elif kind != "Par":
+                    value = zero_rate(model, t, kind.split()[0].lower())
+                elif coupon_equivalent or isinstance(model, (Svensson, MonotoneConvex)):
+                    frequency = FREQUENCY[market]
+                    if t * frequency != int(t * frequency):
+                        raise ValueError("Choose a whole number of coupon periods.")
+                    times = np.arange(1, int(t * frequency) + 1) / frequency
+                    value = par_rate(model, times, np.full_like(times, 1 / frequency))
+                else:
+                    value = par_rate(model, *benchmark(settlement, t, market))
+                rates.at[day, label] = value
             except ValueError as exc:
                 errors[day] = f"{label} · {exc}"
         if missing:
-            errors[day] = f"Outside issue maturities ({first:%Y-%m-%d} to {last:%Y-%m-%d}) · " + ", ".join(missing)
+            errors[day] = "Outside supported maturities · " + ", ".join(missing)
     return rates, errors

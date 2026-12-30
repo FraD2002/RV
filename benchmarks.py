@@ -7,6 +7,7 @@ import pandas as pd
 
 import curves
 import data
+from curves import gsw_zero
 
 
 KINDS = ("Par", "Continuous zero", "Annual zero")
@@ -21,30 +22,6 @@ def method(provider, day):
     if provider == GSW:
         return "Nelson–Siegel" if day.year < 1980 else "Svensson"
     return "Supplied observations"
-
-
-def reconstruction(provider, day):
-    """No verified institutional input feed or documented exact Treasury solver is installed."""
-    day = pd.Timestamp(day)
-    label = f"{method(provider, day)} · {day:%d %b %Y}"
-    if provider == CMT:
-        details = [f"{label} · Treasury does not disclose its exact calculation.",
-                   "Missing inputs · Dated auction and reopening records, bill terms, cash flows and settlement.",
-                   "Missing verified New York Fed bids around 3:30 pm New York time, including when-issued status. "
-                   "Bills need bank-discount rates and actual days. Notes and bonds need prices per 100."]
-        for since, term in (("2018-10-16", 8), ("2022-10-19", 17), ("2025-02-18", 6)):
-            if day >= pd.Timestamp(since):
-                details.append(f"Verify the {term}-week bill in the dated basket (introduced {since}).")
-        if pd.Timestamp("1993-10-01") <= day < pd.Timestamp("2020-05-20"):
-            details.append("The historical 20Y composite of off-the-run issues is required.")
-        if pd.Timestamp("2007-12-03") <= day < pd.Timestamp("2008-11-10"):
-            details.append("The historical 3Y composite is required in place of a new 3Y note.")
-        return "Method unavailable", details
-    if provider == GSW:
-        return "Missing inputs", [f"{label} · Original Fed coupon quotes per 100 and contractual terms are unverified.",
-                                  "Dated issuance and reopening records must establish on-the-run and first-off exclusions.",
-                                  "Method unavailable · Verify duration, weighting and 20Y rules for this vintage."]
-    return "Method unavailable", ["No verified independent procedure for this reference."]
 
 
 def describe(meta, currency, *, issuer=None, kind=None):
@@ -166,8 +143,9 @@ def _record(info, levels, release, vintage, status, asof, version, **diagnostics
     compounding = info["kind"].removesuffix(" zero")
     if info["kind"] == "Par":
         compounding = "Semiannual" if info["issuer"] == "US Treasury" else "Annual"
+    retro = release is None or release.isna().any() or (release.dt.normalize() > release.index).any()
     return dict(info, levels=levels, availability=release, vintage=vintage, status=status, compounding=compounding,
-                retrospective=release is None, identity=identity, **diagnostics)
+                retrospective=retro, identity=identity, **diagnostics)
 
 
 def reference(levels, meta, currency, *, issuer=None, kind=None, availability=None, vintage=None,
@@ -208,22 +186,6 @@ def reference(levels, meta, currency, *, issuer=None, kind=None, availability=No
                    errors={}, releases=releases, units=tuple(meta.Unit))
 
 
-def gsw_zero(years, beta, tau):
-    """Continuous zero yield in decimals, with time in years and decimal betas."""
-    t = np.asarray(years, dtype=float)
-    a, b, c, d = np.asarray(beta, dtype=float)
-    r, s = np.asarray(tau, dtype=float)
-    if np.any(t < 0) or np.any(r <= 0) or np.any(s <= 0) or not all(np.isfinite(v).all() for v in (t, beta, tau)):
-        raise ValueError("Check GSW parameters and positive decay times.")
-
-    def load(x):
-        return np.divide(-np.expm1(-x), x, out=np.ones_like(x), where=x != 0)
-
-    x, y = t / r, t / s
-    first = load(x)
-    return a + b * first + c * (first - np.exp(-x)) + d * (load(y) - np.exp(-y))
-
-
 def parameters(frame, years, kind="Par", *, start=None, asof=None, beta_unit="%", date=None,
                publication=None, source="", date_format=None, decimal=None):
     """Evaluate the Fed's reported parameters, keeping any supplied points and their discrepancies."""
@@ -237,13 +199,13 @@ def parameters(frame, years, kind="Par", *, start=None, asof=None, beta_unit="%"
     names = {data._field(c).upper(): c for c in frame}
     date = date or names.get("DATE")
     publication = publication or data.series_fields(frame)["publication"]
-    if date not in frame or not set(PARAMS).issubset(names):
-        raise ValueError("Supply the observation date, BETA0 through BETA3, TAU1 and TAU2.")
+    if date not in frame or not {"BETA0", "BETA1", "BETA2", "TAU1"}.issubset(names):
+        raise ValueError("Supply the observation date, beta coefficients and decay times.")
     dates = data._dates(frame[date].astype(str), date_format, _cutoff(asof) if asof is not None else None)
     prefix = "SVENPY" if kind == "Par" else "SVENY"
     quoted = {float(m[1]): c for name, c in names.items()
               if (m := re.fullmatch(prefix + r"(\d+)Y?", name)) and float(m[1]) in years}
-    cols = {key: names[key] for key in PARAMS} | quoted
+    cols = {key: names[key] for key in PARAMS if key in names} | quoted
     raw = frame[list(cols.values())].set_axis(list(cols), axis=1).set_axis(dates)
     publication_times = frame[publication] if publication else None
     vintage_col = names.get("VINTAGE") or names.get("SOURCEVINTAGE")
@@ -259,9 +221,11 @@ def parameters(frame, years, kind="Par", *, start=None, asof=None, beta_unit="%"
     values = rows.apply(lambda s: data._numbers(s.astype(str), decimal or "."))
     errors = {}
     derived = pd.DataFrame(np.nan, index=rows.index, columns=years)
+    # The historical Nelson–Siegel convention has no second curvature term.
+    values = values.reindex(columns=[*PARAMS, *quoted])
+    values.loc[rows.index.year < 1980, ["BETA3", "TAU2"]] = [0., 1.]
     invalid = ~np.isfinite(values[list(PARAMS)]).all(axis=1) | (values[["TAU1", "TAU2"]] <= 0).any(axis=1)
     errors.update(dict.fromkeys(rows.index[invalid], "Missing or invalid GSW coefficients or decay times."))
-    errors.update(dict.fromkeys(rows.index[rows.index.year < 1980], "Pre-1980 Nelson–Siegel parameters are unsupported."))
     valid = values.loc[~values.index.isin(errors)]
     if not valid.empty:
         beta = valid[list(PARAMS[:4])].to_numpy().T[:, :, None] * (data.FACTORS[beta_unit] / 10000)
@@ -312,7 +276,10 @@ def compare(reference, fit_history, market, years, *, weekly=False, asof=None, i
     history = {d: r for d, r in fit_history.items() if d <= cutoff}
     if not history or not rates.index.intersection(history).size:
         raise ValueError("No common observation dates through the cutoff.")
-    book, errors = curves.par_history(history, nodes, market, kind=reference["kind"])
+    if reference["kind"] != "Par" and any(r.get("method") == "Hermite" for r in history.values()):
+        raise ValueError("The CMT yield estimate can only be compared with a par curve.")
+    book, errors = curves.par_history(history, nodes, market, kind=reference["kind"],
+                                     coupon_equivalent=reference["provider"] == GSW)
     book = book.set_axis(nodes, axis=1).sort_index() * 10000
     supplied = rates.reindex(index=book.index, columns=nodes)
     gap = book - supplied

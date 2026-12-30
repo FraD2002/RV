@@ -57,13 +57,19 @@ def issue_history(history, ids, entry, weekly=False):
         result = history.get(day)
         if not result or "error" in result:
             continue
-        key = result.get("method"), tuple(result.get("coefficients", {}).keys())
+        bonds, anchors = result.get("bonds"), result.get("anchors")
+        # A change in the anchor basis matters. Ordinary benchmark ID turnover does not.
+        basket = tuple(zip(anchors.sector, anchors.source)) if anchors is not None else ()
+        basis = tuple(bonds.basis.unique()) if bonds is not None and "basis" in bonds else result.get("basis")
+        key = (result.get("method"), tuple(result.get("coefficients", {}).keys()), basis,
+               result.get("approximate"), basket)
         if specification is None:
             specification = key
-        if key != specification:
+        if (key != specification or result.get("method") == "Hermite" or bonds is None
+                or not {"spread_bp", "independent"} <= set(bonds)):
             continue
-        rows = _by_issue(result["bonds"])
-        spreads = rows.spread_bp.where(rows.independent)
+        rows = _by_issue(bonds)
+        spreads = rows.spread_bp.where(rows.independent.eq(True))
         lines.loc[day] = spreads.reindex(ids)
     if weekly and len(dates):
         weeks = pd.period_range(dates[0], dates[-1], freq="W-FRI")
