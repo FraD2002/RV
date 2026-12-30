@@ -258,7 +258,17 @@ def parameters(frame, years, kind="Par", *, start=None, asof=None, beta_unit="%"
                    direct=direct, errors=errors, units=(beta_unit, "Years"))
 
 
-def compare(reference, fit_history, market, years, *, weekly=False, asof=None, issuer=None):
+def comparison_dates(gap, weekly):
+    """Keep the last actual match in each week and a gap in weeks without a match."""
+    if not weekly:
+        return gap.index
+    weeks = gap.index.to_period("W-FRI")
+    paired = np.isfinite(gap).any(axis=1)
+    days = gap.index[paired | ~paired.groupby(weeks).transform("any")]
+    return days[~days.to_period("W-FRI").duplicated(keep="last")]
+
+
+def compare(reference, fit_history, market, years, *, weekly=False, asof=None, issuer=None, par=None):
     """Compare only compatible nodes observed on the same day. Leave missing fits visible."""
     currency, aliases = data._MARKETS.get(market, (None, ()))
     if (not reference["nominal"] or reference["issuer"] != market or reference["currency"] != currency
@@ -267,8 +277,8 @@ def compare(reference, fit_history, market, years, *, weekly=False, asof=None, i
     if reference["kind"] not in KINDS:
         raise ValueError("Specify the reference yield convention to compare.")
     rates = reference["levels"]
-    nodes = sorted(set(years).intersection(rates.columns))
-    if not nodes:
+    nodes = sorted(years)
+    if not set(nodes).intersection(rates.columns):
         raise ValueError("No common maturities.")
     cutoff = _cutoff(asof) if asof is not None else pd.Timestamp.max
     if reference["availability"] is not None:
@@ -276,20 +286,15 @@ def compare(reference, fit_history, market, years, *, weekly=False, asof=None, i
     history = {d: r for d, r in fit_history.items() if d <= cutoff}
     if not history or not rates.index.intersection(history).size:
         raise ValueError("No common observation dates through the cutoff.")
-    if reference["kind"] != "Par" and any(r.get("method") == "Hermite" for r in history.values()):
-        raise ValueError("The CMT yield estimate can only be compared with a par curve.")
-    book, errors = curves.par_history(history, nodes, market, kind=reference["kind"],
-                                     coupon_equivalent=reference["provider"] == GSW)
+    if par is not None and reference["kind"] == "Par" and reference["provider"] != GSW:
+        book, errors = par
+        book = book.loc[list(history), [f"{t:g}Y" for t in nodes]]
+    else:
+        book, errors = curves.par_history(history, nodes, market, kind=reference["kind"],
+                                         coupon_equivalent=reference["provider"] == GSW)
     book = book.set_axis(nodes, axis=1).sort_index() * 10000
     supplied = rates.reindex(index=book.index, columns=nodes)
     gap = book - supplied
-    if weekly:
-        # Keep the last common quote, or mark the week missing if no date matched.
-        weeks = gap.index.to_period("W-FRI")
-        paired = gap.notna().any(axis=1)
-        eligible = paired | ~paired.groupby(weeks).transform("any")
-        days = gap.index[eligible]
-        days = days[~days.to_period("W-FRI").duplicated(keep="last")]
-        book, supplied, gap = book.loc[days], supplied.loc[days], gap.loc[days]
+    days = comparison_dates(gap, weekly)
     gap.attrs["errors"] = errors
-    return book, supplied, gap
+    return book.loc[days], supplied.loc[days], gap.loc[days]

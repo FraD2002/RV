@@ -452,6 +452,16 @@ class CurveWorkflowChecks(unittest.TestCase):
         self.assertIn("Outside", missing[days[0]])
         pd.testing.assert_frame_equal(wide[["2Y", "5Y"]], rates)
 
+        app = self.open_bonds(quotes)
+        click(app, "next_curves")
+        self.assertEqual(app.selectbox(key="curve_date").value, days[-2])
+        app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
+        app.selectbox(key="curve_date").select(days[-1]).run()
+        self.assertFalse(blocked(app, "curve_run"))
+        click(app, "curve_run")
+        self.assertIn("error", app.session_state["curve_result"]["history"][days[-1]])
+        self.assertEqual(len(app.session_state["curve_rates"][0].dropna()), 3)
+
     @staticmethod
     def edit(app, suffix, rows):
         editor = next(w for w in app.data_editor if w.key.endswith(suffix))
@@ -555,9 +565,11 @@ class CurveWorkflowChecks(unittest.TestCase):
     def test_coverage_without_refitting(self):
         app = self.open_bonds(self.quotes(pd.bdate_range("2024-03-04", periods=12)))
         click(app, "next_curves")
-        app.multiselect(key="curve_years").set_value([2, 5, 35]).run()
         app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
         click(app, "curve_run")
+        app.multiselect(key="curve_years").set_value([2, 5, 35]).run()
+        app.session_state["curve_details"] = True
+        app.run()
         table = next(t.value for t in app.dataframe if "Available dates" in t.value)
         self.assertEqual(table["Available dates"].tolist(), [12, 12, 0])
         self.assertTrue(blocked(app, "curve_use"))
@@ -578,14 +590,16 @@ class CurveWorkflowChecks(unittest.TestCase):
         rows = state["curve_source"]["history"][pd.Timestamp("2024-03-04")]
         self.assertEqual((rows.coupon_pct.iloc[1], rows.dirty_price.iloc[1]), (3.125, 101.345))
         click(app, "next_curves")
+        self.assertNotIn("curve_date", [w.key for w in app.selectbox])
+        self.assertEqual([c.key for c in app.echarts_chart], ["market_yields"])
+        point = app.echarts_chart[0].spec["series"][0]["data"][0]
+        self.assertIn("001 · 2.25% · 2025-07-15", point["name"])
         self.assertTrue(blocked(app, "curve_run"))
         self.assertIn("8 bonds available for 12 parameters", app.warning[0].value)
         self.assertTrue(blocked(app, "curve_use", "structure"))
         app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
         click(app, "curve_run")
-        self.assertEqual(len(app.echarts_chart), 4)
-        point = app.echarts_chart(key="market_yields").spec["series"][0]["data"][0]
-        self.assertIn("001 · 2.25% · 2025-07-15", point["name"])
+        self.assertEqual([c.key for c in app.echarts_chart], ["curve_yields"])
         self.assertEqual(state["curve_rates"][0].shape, (1, 4))
         self.assertTrue(blocked(app, "curve_use", "structure"))
         app.run()
@@ -618,8 +632,8 @@ class CurveWorkflowChecks(unittest.TestCase):
         app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
         click(app, "curve_run")
         gap = state["curve_compare"][1][2]
-        self.assertEqual(gap.shape, (1, 2))
-        np.testing.assert_allclose(gap.iloc[0], state["curve_rates"][0].iloc[0, :2].to_numpy() * 1e4 - basis["levels"].iloc[-1])
+        self.assertTrue(gap.iloc[:, 2:].isna().all().all())
+        np.testing.assert_allclose(gap.iloc[0, :2], state["curve_rates"][0].iloc[0, :2].to_numpy() * 1e4 - basis["levels"].iloc[-1])
         app.selectbox(key="curve_method").select(curves.METHODS[1]).run()
         self.assertFalse(any(w.key == "curve_knots" for w in app.text_input))
         self.assertNotIn("curve_result", state)
@@ -702,9 +716,9 @@ class CurveWorkflowChecks(unittest.TestCase):
         i = np.arange(len(dates))
         self.files["rates.csv"] = pd.DataFrame(dict(Date=dates, DGS2=4 + np.sin(i), DGS5=3 + np.cos(i))).to_csv(
             index=False).encode()
-        self.files["values.csv"] = (b"ID,Issuer,Currency,Quote,Maturity,Spread,BPV,Face,Dirty price,Repo rate %\n"
-                                    b"A,US,USD,2024-03-29,2026-03-29,2,.02,100,100,0\n"
-                                    b"B,US,USD,2024-03-29,2029-03-29,-3,.5,1000,101,-.25")
+        self.files["values.csv"] = (b"ID,Issuer,Currency,Quote,Maturity,Spread,BPV,Face,Dirty price,Repo rate %,Repo tenor\n"
+                                    b"A,US,USD,2024-03-29,2026-03-29,2,.02,100,100,0,1W\n"
+                                    b"B,US,USD,2024-03-29,2029-03-29,-3,.5,1000,101,-.25,ON")
         app = fresh()
         app.multiselect(key="pca_files").set_value(["rates.csv"]).run()
         use_curve(app)
@@ -719,7 +733,19 @@ class CurveWorkflowChecks(unittest.TestCase):
         app.number_input(key="bond_scale_Money per synthetic bp").set_value(10.).run()
         app.selectbox(key="bond_horizon").select("Manual date").run()
         app.date_input(key="bond_date").set_value(date(2024, 4, 5)).run()
-        self.assertEqual(app.number_input(key="bond_rate_B").value, -.25)
+        def details():
+            return next(t.value for t in app.dataframe if "Entry dirty" in t.value).set_index("Issue")
+
+        self.assertIsNone(app.number_input(key="bond_rate_B").value)
+        self.assertEqual(details().at["A", "Repo (%)"], 0.)
+        self.assertTrue(pd.isna(details().at["B", "Repo (%)"]))
+        app.toggle(key="bond_cash_flat_B").set_value(True).run()
+        self.assertEqual(details().at["B", "Repo (%)"], -.25)
+        app.number_input(key="bond_repo").set_value(2.46).run()
+        np.testing.assert_allclose(details()["Repo (%)"], 2.46)
+        app.number_input(key="bond_rate_A").set_value(0.).run()
+        np.testing.assert_allclose(details()["Repo (%)"], [0., 2.46])
+        self.assertTrue(any("Effective repo (%)" in t.value for t in app.dataframe))
         app.selectbox(key="bond_funding_B").select("Signed funding").run()
         for issue in ("A", "B"):
             app.number_input(key=f"bond_cash_value_{issue}_Roll").set_value(101.)
@@ -737,6 +763,42 @@ class CurveWorkflowChecks(unittest.TestCase):
         self.assertFalse(any(w.key == "valuations_files" for w in app.multiselect))
         self.assertTrue(any("nominal" in w.value for w in app.info))
 
+    def test_mixed_valuation_units(self):
+        day = pd.Timestamp("2024-01-03")
+        header = "ID,Issuer,Currency,Quote,Maturity,Observed yield,Fitted yield,Coupon %,Repo rate %,Repo tenor,Published"
+        book = Workbook()
+        book.active.append(header.split(","))
+        book.active.append(["A", "UST", "USD", "2024-01-03", "2030-01-31", .025, .0251, .03, .04, "ON", "2024-01-03"])
+        for col in "FGHI":
+            book.active[col + "2"].number_format = "0.00%"
+        stream = BytesIO()
+        book.save(stream)
+        csv = (header + "\nA,US,USD,2024-01-03,2030-01-31,2.5,2.51,3,4,ON,2024-01-03\n"
+               "B,US,USD,2024-01-03,2031-01-31,2.5,2.51,3,4,ON,2024-01-03\n"
+               "A,US,USD,2024-01-03,2030-01-31,2.6,2.51,3,4,ON,2024-01-04")
+        tables = {"e": data.read_table(stream.getvalue(), "e.xlsx"), "c": data.read_table(csv.encode(), "c.csv")}
+        rows = data.issue_valuations(tables, "US Treasury", day, day)
+        self.assertEqual(rows.issue_id.tolist(), ["A", "B"])
+        np.testing.assert_allclose(rows.ytm, .025)
+        np.testing.assert_allclose(rows.spread_bp, -1.)
+        np.testing.assert_allclose(rows.coupon_pct, 3.)
+        np.testing.assert_allclose(rows.repo_rate_pct, 4.)
+        self.assertTrue(rows.repo_date.eq(day).all() and rows.repo_currency.eq("USD").all())
+        self.assertEqual(rows.repo_source.tolist(), ["e", "c"])
+        revised = data.issue_valuations(tables, "US Treasury", day, day + pd.Timedelta(days=1))
+        self.assertAlmostEqual(revised.ytm.iloc[0], .026)
+        tables["e"]["Maturity"] = "2030-02-01"
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            data.issue_valuations(tables, "US Treasury", day, day)
+
+    def test_repo_tenor(self):
+        start = pd.Timestamp("2024-01-05")
+        self.assertTrue(pca.repo_matches("O/N", start, pd.Timestamp("2024-01-08"), "US Treasury"))
+        end = start + pd.DateOffset(weeks=13)
+        for tenor in ("13 weeks", "13W", "91D"):
+            self.assertTrue(pca.repo_matches(tenor, start, end, "US Treasury"))
+        for tenor in ("ON", "1M", None, "unknown"):
+            self.assertFalse(pca.repo_matches(tenor, start, end, "US Treasury"))
     def test_parameter_history_without_bonds(self):
         self.files["p.csv"] = (b"Date,Beta0,Beta1,Beta2,Beta3,Tau1,Tau2\n"
                                b"2024-01-05,3,2,1,-1,1,2\n2024-01-12,4,0,1,0,1,2\n"
@@ -766,7 +828,9 @@ class CurveWorkflowChecks(unittest.TestCase):
         prices = SvenssonChecks().prices()
         app = self.open_bonds(pd.concat([prices.assign(quote_date=d, settlement_date=d) for d in dates]))
         click(app, "next_curves")
-        self.assertEqual(len(app.selectbox(key="curve_method").options), 5)
+        self.assertEqual(app.selectbox(key="curve_method").options, [
+            "Cubic spline", "Exponential spline", "Monotone convex (US Treasury, from 6 Dec 2021)",
+            "Svensson (Federal Reserve GSW, from 1980)"])
         app.selectbox(key="curve_method").select("Svensson").run()
         click(app, "curve_run")
         state = app.session_state
@@ -786,45 +850,72 @@ class CurveWorkflowChecks(unittest.TestCase):
                 pd.testing.assert_series_equal(last["bonds"].fitted_price, prices)
                 if files == ["rates.csv"]:
                     app.selectbox(key="curve_date").select(dates[1]).run()
-                    table = next(t.value for t in app.dataframe if "Difference (bp)" in t.value)
+                    table = app.table[0].value
                     self.assertAlmostEqual(table.iloc[0]["Difference (bp)"], rates.iloc[1, 0] * 1e4 - 400)
                     app.selectbox(key="curve_date").select(dates[0]).run()
                     self.assertTrue(any("No matching external" in w.value for w in app.warning))
                     app.selectbox(key="curve_date").select(dates[-1]).run()
                 if files == ["fed.csv"]:
-                    table = next(t.value for t in app.dataframe if "External source" in t.value)
+                    table = app.table[0].value
                     self.assertEqual(table["External source"].tolist(), ["Published quote", "Derived", "Derived"])
                     self.assertEqual(table.iloc[0]["External yield (%)"], 5.25)
 
-    def test_hermite_with_separate_entry_fit(self):
-        dates = pd.date_range("2024-06-07", periods=6, freq="W-FRI")
-        quotes = self.quotes(dates)
-        quotes.loc[quotes.issue_id == "006", "maturity_date"] = "2034-07-15"
-        app = self.open_bonds(quotes)
+    def test_select_curve_history_and_inspect_residuals(self):
+        dates = pd.bdate_range("2024-03-04", periods=15)
+        self.files["zero.csv"] = pd.DataFrame(dict(Date=dates, SVENY02=3 + np.sin(np.arange(15)),
+                                                   SVENY05=4 + np.cos(np.arange(15)))).to_csv(index=False).encode()
+        app = self.open_bonds(self.quotes(dates))
+        app.multiselect(key="pca_files").set_value(["zero.csv"]).run()
         click(app, "next_curves")
-        app.selectbox(key="curve_method").select("Hermite").run()
-        app.multiselect(key="curve_years").set_value([5, 7]).run()
-        click(app, "curve_run")
         state = app.session_state
-        fitted = state["curve_result"]
-        self.assertNotIn("spread_bp", fitted["history"][dates[-1]]["bonds"])
-        click(app, "curve_use")
-        confirm_portfolio(app, {"5Y": 1., "7Y": -1.})
-        confirmed = state["confirmed"]
-        click(app, "bonds")
-        self.assertNotIn("Hermite", " ".join(app.selectbox(key="entry_method").options))
-        app.text_input(key="entry_knots").set_value("0, 2, 5, 7, 12").run()
-        click(app, "entry_fit")
-        self.assertEqual(list(state["entry_result"]["history"]), [dates[-1]])
-        self.assertIn("bond_fit_5Y", [w.key for w in app.selectbox])
-        app.selectbox(key="entry_method").select("Monotone convex").run()
-        self.assertNotIn("entry_result", state)
-        self.assertNotIn("bond_fit_5Y", state)
-        click(app, "entry_fit")
-        self.assertIs(state["curve_result"], fitted)
-        self.assertIs(state["confirmed"], confirmed)
-        self.assertEqual(state["panel"]["method"], "Hermite")
-        self.assertIn("bond_fit_5Y", [w.key for w in app.selectbox])
+        self.assertEqual([c.key for c in app.echarts_chart], ["market_yields"])
+        app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
+        click(app, "curve_run")
+        self.assertIsNone(app.selectbox(key="curve_pca_source").value)
+        self.assertTrue(blocked(app, "curve_use"))
+        last = state["curve_result"]["history"][dates[-1]]
+        par = state["curve_rates"][0]
+        table = app.table[0].value
+        self.assertTrue(table["External yield (%)"].iloc[2:].isna().all())
+        zero = curves.zero_rate(last["spline"], np.array([2., 5., 7., 10.]))
+        np.testing.assert_allclose(table["Fitted yield (%)"], zero * 100)
+        graph = app.echarts_chart(key="curve_yields")
+        self.assertEqual(graph.spec["xAxis"]["type"], "value")
+        np.testing.assert_array_equal(plotted(graph).Years, [2, 5, 7, 10])
+        with patch.object(curves, "fit", side_effect=AssertionError("unexpected recalibration")):
+            state["curve_reference_details"] = True
+            app.run()
+            self.assertTrue(any("3 matched dates · 6 matched" in c.value for c in app.caption))
+            app.selectbox(key="curve_pca_source").select("Bond curve").run()
+            click(app, "curve_use")
+            basis = state["basis"]
+            np.testing.assert_allclose(basis["levels"], par.iloc[4::5] * 1e4)
+            click(app, "curves")
+            self.assertEqual(app.selectbox(key="curve_pca_source").value, "Bond curve")
+            app.segmented_control(key="curve_view").set_value("Residuals").run()
+            self.assertEqual([c.key for c in app.echarts_chart], ["curve_residual"])
+            app.segmented_control(key="curve_unit").set_value("Basis points").run()
+            self.assertEqual([c.key for c in app.echarts_chart], ["curve_residual_bp"])
+            points = app.echarts_chart[0].spec["series"][0]["data"]
+            np.testing.assert_allclose([p["value"][1] for p in points], last["bonds"].residual / last["bonds"].bpv)
+            state["issue_fit_history"] = True
+            state["curve_valuations"] = True
+            app.run()
+            self.assertEqual([c.key for c in app.echarts_chart], ["issue_fit_line"])
+            table = next(t.value for t in app.dataframe if "Issue spread (bp)" in t.value)
+            np.testing.assert_array_equal(table["Issue spread (bp)"], last["bonds"].spread_bp)
+            app.segmented_control(key="curve_view").set_value("Bond yields").run()
+            self.assertEqual([c.key for c in app.echarts_chart], ["market_yields"])
+            self.assertIs(state["basis"], basis)
+        click(app, "curve_run")
+        self.assertNotIn("basis", state)
+        self.assertEqual(app.segmented_control(key="curve_view").value, "Fitted curve")
+        # A session left open across an upgrade must discard a retired estimator.
+        state["curve_result"]["settings"] = (0, (), (), None, "Retired method")
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertNotIn("curve_result", state)
+        self.assertEqual([c.key for c in app.echarts_chart], ["market_yields"])
 
     def test_changed_fit_requires_confirmation(self):
         app = self.open_bonds(self.quotes(pd.bdate_range("2024-03-04", periods=18)))
@@ -4263,6 +4354,10 @@ class BookCurveChecks(unittest.TestCase):
             if method == "Cubic spline":
                 np.testing.assert_allclose(100 * rates.iloc[0], [2.505898, 2.523741, 2.598411, 2.712321],
                                            rtol=0, atol=5e-7)
+                issue = fits[rates.index[0]]["bonds"].set_index("issue_id").loc["9128285P1"]
+                self.assertGreater(issue.residual, 0)
+                self.assertAlmostEqual(issue.spread_bp, -2.7203, places=4)
+                self.assertEqual(issue.status, "Rich")
 
     def basket_sample(self, method):
         day = pd.Timestamp("2020-01-03")
@@ -4831,19 +4926,48 @@ class TreasuryAnchorChecks(unittest.TestCase):
         old = bonds.iloc[[0]].assign(issue_id="A", auction_date=pd.Timestamp("2021-11-01"), benchmark=1)
         future = old.assign(issue_id="WI", auction_date=pd.Timestamp("2021-12-06"))
         rows = pd.concat([bonds, old, future], ignore_index=True)
-        anchors, _ = curves.treasury_anchors(rows, None, "Hermite")
+        anchors, _ = curves.treasury_anchors(rows, None)
         self.assertEqual(anchors.issue_id.iloc[0], "A")
         rows["benchmark"] = np.nan
         rows.loc[0, "reopening"] = 1
-        anchors, _ = curves.treasury_anchors(rows, None, "Hermite")
+        anchors, _ = curves.treasury_anchors(rows, None)
         self.assertEqual(anchors.issue_id.iloc[0], "N2")
         self.assertTrue(anchors.maturity_date.is_unique)
         # Without auction data, distinct issues with identical maturities tie by ID.
         proxies = rows.drop(columns=["original_tenor", "auction_date"])
-        fit = curves.treasury_fit(proxies, None, "Hermite")
+        fit = curves.treasury_fit(proxies, None)
         self.assertEqual(fit["anchors"].issue_id.iloc[0], "A")
         self.assertTrue(fit["approximate"])
-        self.assertIn("Approximate anchors", fit["warnings"][0])
+        self.assertIn("Approximate Treasury inputs", fit["warnings"][0])
+        self.assertTrue(fit["anchors"].substitution.all())
+
+    def test_substitute_order_and_window(self):
+        bonds = self.notes()
+        dated = bonds.iloc[[0]].assign(issue_id="Z", original_tenor=2., benchmark=0)
+        unknown = bonds.assign(benchmark=1)
+        anchors, _ = curves.treasury_anchors(pd.concat([dated, unknown]), None)
+        self.assertEqual(anchors.issue_id.iloc[0], "Z")
+        self.assertTrue(anchors.substitution.all())
+        # A first-off-the-run outside the three-month window cannot displace the proxy.
+        dated["maturity_date"] += pd.DateOffset(months=4)
+        dated["first_off_the_run"] = 1
+        anchors, _ = curves.treasury_anchors(pd.concat([dated, unknown]), None)
+        self.assertEqual(anchors.issue_id.iloc[0], "N2")
+
+    def test_reopened_bill(self):
+        notes = self.notes("2024-01-03")
+        bills = TreasuryInputChecks.mapped(
+            "Date,ID,Settlement,Maturity,Original security term,Security term,Reopening,Auction date,Bill discount %\n"
+            "2024-01-03,B,2024-01-04,2024-04-04,26-Week,13-Week,Yes,2024-01-02,5.25%")
+        rows = data.prepare_bonds(bills, "US Treasury")
+        quotes = next(iter(BondSourceChecks.history(rows)["history"].values()))
+        self.assertEqual(quotes.original_tenor.iloc[0], .5)
+        self.assertEqual(quotes.offered_tenor.iloc[0], .25)
+        anchors, _ = curves.treasury_anchors(notes, quotes)
+        self.assertEqual(anchors.loc[anchors.issue_id == "B", "sector"].tolist(), ["13W"])
+        anchors, warnings = curves.treasury_anchors(notes, quotes.assign(offered_tenor=.5))
+        self.assertNotIn("B", anchors.issue_id.tolist())
+        self.assertIn("offered term", " ".join(warnings))
 
     def test_historical_basket(self):
         for day, term in [("2018-10-16", 8), ("2022-10-19", 17), ("2025-02-18", 6)]:
@@ -4851,14 +4975,9 @@ class TreasuryAnchorChecks(unittest.TestCase):
             self.assertNotIn(term, curves._treasury_sectors(d - pd.Timedelta(days=1))[0])
             self.assertIn(term, curves._treasury_sectors(d)[0])
         bonds = self.notes("2020-05-19")
-        old = curves.treasury_fit(bonds, None, "Hermite")
+        old = curves.treasury_fit(bonds, None)
         self.assertNotIn("N20", old["anchors"].issue_id.tolist())
-        self.assertIn("20Y composite", " ".join(old["warnings"]))
-        composite = bonds.loc[bonds.issue_id == "N20"].assign(issue_id="C", instrument_type="Composite",
-                                                               bill_bey=.023, original_tenor=20.)
-        old = curves.treasury_fit(bonds, composite, "Hermite")
-        self.assertIn("C", old["anchors"].issue_id.tolist())
-        current = curves.treasury_fit(self.notes("2020-05-20"), None, "Hermite")
+        current = curves.treasury_fit(self.notes("2020-05-20"), None)
         self.assertIn("N20", current["anchors"].issue_id.tolist())
 
     def test_bill_and_coupon_quotes(self):
@@ -4867,20 +4986,15 @@ class TreasuryAnchorChecks(unittest.TestCase):
         bills = pd.DataFrame(dict(quote_date=bonds.quote_date.iloc[0], settlement_date=start, bill_discount=.02,
                                  instrument_type="Bill", issue_id=["B13", "B52"], original_tenor=[.25, 1.],
                                  maturity_date=[start + pd.Timedelta(days=n) for n in (91, 364)]))
-        fit = curves.treasury_fit(bonds, bills, "Monotone convex")
+        fit = curves.treasury_fit(bonds, bills)
         factors = 1 - .02 * np.array([91, 364]) / 360
         np.testing.assert_allclose(fit["spline"](np.array([91, 364])/365), factors, atol=1e-14)
         y = fit["anchors"].yield_decimal.iloc[:2].to_numpy()
         self.assertAlmostEqual(y[0], (1 / factors[0] - 1) * 365 / 91)
         self.assertAlmostEqual((1 + y[1]/2) * (1 + y[1]*(364/365 - .5)), 1 / factors[1])
         equivalent = bills.assign(bill_bey=y).drop(columns="bill_discount")
-        quote = curves.treasury_fit(bonds, equivalent, "Hermite")
+        quote = curves.treasury_fit(bonds, equivalent)
         np.testing.assert_allclose(quote["anchors"].price.iloc[:2], 100 * factors)
-        np.testing.assert_allclose(quote["spline"](quote["anchors"].time), quote["anchors"].yield_decimal)
-        with self.assertRaises(ValueError):
-            quote["spline"](.01)
-        with self.assertRaises(ValueError):
-            curves.discount(quote["spline"], [2])
 
     def test_hagan_west(self):
         x = np.array([0., .5, 1., 3., 5., 8., 10., 20., 30.])
@@ -4903,7 +5017,7 @@ class TreasuryAnchorChecks(unittest.TestCase):
             self.assertFalse(fit["bonds"].independent.any())
             self.assertTrue(pca.issue_history({d: fit}, ["N5"], d).isna().all().all())
             with self.assertRaisesRegex(ValueError, "Treasury"):
-                curves.fit(notes.assign(issuer="Other"), method="Hermite")
+                curves.fit(notes.assign(issuer="Other"), method="Monotone convex")
             np.testing.assert_allclose(fit["bonds"].common_price, notes.dirty_price, atol=1e-7, rtol=0)
             par, missing = curves.par_history({d: fit}, [1, 5], "US Treasury")
             self.assertIn(d, missing)
@@ -4923,8 +5037,13 @@ class TreasuryAnchorChecks(unittest.TestCase):
         wi, _ = curves.prepare(pd.DataFrame([row]), "US Treasury", 0)
         rows = pd.concat([bonds, wi], ignore_index=True)
         fit = curves.fit_history({day: rows}, "US Treasury", method="Monotone convex")[day]
-        self.assertEqual(fit["anchors"].issue_id.iloc[0], "WI")
-        self.assertIn("When-issued", " ".join(fit["warnings"]))
+        self.assertEqual(fit["anchors"].issue_id.iloc[0], "N2")
+        self.assertIn("Different settlement", " ".join(fit["warnings"]))
+        wi = fit["bonds"].set_index("issue_id").loc["WI"]
+        self.assertTrue(pd.isna(wi.fitted_price))
+        self.assertFalse(wi.independent)
+        with self.assertRaises(ValueError):
+            curves.roll(wi, "US Treasury", fit["spline"], wi.settlement_date)
         rows.loc[rows.issue_id == "WI", "settlement_date"] = pd.NaT
         fallback = curves.fit_history({day: rows}, "US Treasury", method="Monotone convex")[day]
         self.assertEqual(fallback["anchors"].issue_id.iloc[0], "N2")
@@ -4954,7 +5073,12 @@ class SvenssonChecks(unittest.TestCase):
         self.assertIn("Issue status unavailable", result["warnings"][0])
         self.assertEqual(len(result["calibration"]), len(rows) - 1)
         self.assertEqual(len(result["bonds"]), len(rows))
-        np.testing.assert_allclose(result["bonds"].spread_bp, 0, atol=1e-7)
+        np.testing.assert_allclose(result["bonds"].spread_bp.iloc[1:], 0, atol=1e-7)
+        short = result["bonds"].iloc[0]
+        self.assertFalse(short.independent)
+        self.assertTrue(pd.isna(short.fitted_price))
+        with self.assertRaisesRegex(ValueError, "calibration range"):
+            curves.roll(short, self.market, result["spline"], short.settlement_date)
         self.assertEqual(curves.discount(result["spline"], 0.), 1.)
         rates, errors = curves.par_history({day: result}, [2, 5, 10], self.market)
         self.assertFalse(errors)
@@ -4982,13 +5106,39 @@ class SvenssonChecks(unittest.TestCase):
         rows = self.prices().assign(original_tenor=30.)
         rows["issue_date"] = rows.maturity_date - pd.DateOffset(years=30)
         sample, _, warnings = curves._svensson_sample(rows, self.market)
-        self.assertFalse(warnings)
-        self.assertEqual(set(rows.issue_id) - set(sample.issue_id), {"2", "300", "360"})
-        rows.loc[2, "issue_date"] = pd.NaT
-        sample, _, warnings = curves._svensson_sample(rows, self.market)
         self.assertTrue(warnings)
         self.assertEqual(len(sample), len(rows) - 1)
         self.assertEqual(len(curves._svensson_sample(rows, "German federal")[0]), len(rows))
+    def test_dated_issuance_universe(self):
+        prices = TreasuryInputChecks.mapped("Date,ID,Settlement,Maturity,Coupon %,Dirty\n"
+                                            "2024-01-03,A,2024-01-04,2033-01-15,4,103\n"
+                                            "2024-01-03,B,2024-01-04,2033-04-15,4,103")
+        ledger = TreasuryInputChecks.mapped("Date,ID,Original issue date,Original security term,Issuance complete\n"
+                                            "2024-01-03,A,2023-01-15,10-Year,yes\n"
+                                            "2024-01-03,B,2023-04-15,10-Year,yes\n"
+                                            "2024-01-03,B,2023-04-15,10-Year,yes\n"
+                                            "2024-01-03,C,2023-07-15,10-Year,yes", True)
+        for complete in (True, False):
+            terms = ledger if complete else ledger.drop(columns="issuance_complete")
+            rows = data.prepare_bonds(prices, self.market, terms=terms)
+            day = next(iter(BondSourceChecks.history(rows)["history"].values()))
+            sample, _, warnings = curves._svensson_sample(day, self.market)
+            self.assertEqual(bool(warnings), not complete)
+            self.assertEqual(sample.issue_id.tolist(), ["A"] if complete else ["A", "B"])
+
+    def test_shared_contractual_accrual(self):
+        row = dict(issue_id="A", quote_date=pd.Timestamp("2023-10-27"), settlement_date=pd.Timestamp("2023-10-30"),
+                   maturity_date=pd.Timestamp("2025-02-28"), coupon_pct=3.64, frequency=2,
+                   clean_price=99.75, accrued=.61, quote_precision=.001)
+        bonds, excluded = curves.prepare(pd.DataFrame([row]), self.market)
+        self.assertTrue(bonds.empty)
+        self.assertIn("2023-10-27 · A", excluded[0])
+        with self.assertRaisesRegex(ValueError, "Accrued interest"):
+            curves.supplied_valuation(dict(row, fitted_price=100), self.market)
+        row.update(accrued=.6004)
+        bonds, excluded = curves.prepare(pd.DataFrame([row]), self.market)
+        self.assertFalse(excluded)
+        self.assertAlmostEqual(bonds.dirty_price.iloc[0], 100.3504)
 
     def test_identification(self):
         for tau in [(0, 1), (2, -1)]:
@@ -4998,3 +5148,72 @@ class SvenssonChecks(unittest.TestCase):
             sample, _ = curves.prepare(rows, self.market, 0)
             with self.assertRaisesRegex(ValueError, "Svensson"):
                 curves.svensson_fit(sample, self.market)
+
+
+class AnalysisDateChecks(unittest.TestCase):
+    def test_snapshot_and_external_history(self):
+        day = pd.Timestamp("2018-12-31")
+        name = next((f for f in data.local_files("bond_data") if "FedInvest" in f), None)
+        if not name or TREASURY not in data.local_files():
+            self.skipTest("Local Treasury quotes unavailable")
+        lines = data.read_local(name).splitlines()
+        files = {"curve": b"\n".join([lines[0], *(line for line in lines if line.startswith(b"2018-12-31,"))]),
+                 "pca": data.read_local(TREASURY)}
+        for order in (["curve", "pca"], ["pca", "curve"]):
+            app = fresh()
+            state = app.session_state
+            for key in order:
+                app.file_uploader(key=key + "_upload").upload(key + ".csv", files[key]).run()
+            app.date_input(key="pca_start").set_value(date(2014, 1, 1))
+            app.multiselect(key="pca_columns").set_value(["DGS2", "DGS5", "DGS7", "DGS10"]).run()
+            for end in (None, date(2018, 12, 28), date(2025, 12, 31), None):
+                app.date_input(key="pca_asof").set_value(end).run()
+                self.assertFalse(app.exception)
+                self.assertEqual(state["pca_asof"], end)
+                cutoff = pd.Timestamp(end) if end else day
+                ref = state["references"]["Reference rates"]
+                self.assertEqual(ref["panel"]["asof"], cutoff)
+                if cutoff < day:
+                    self.assertNotIn("curve_source", state)
+                    self.assertTrue(any("No bond quotes" in w.value for w in app.warning))
+                    continue
+                self.assertEqual(state["curve_source"]["asof"], cutoff)
+                self.assertEqual(list(state["curve_source"]["history"]), [day])
+                if end is None:
+                    self.assertEqual(len(ref["panel"]["levels"]), 262)
+                    self.assertEqual(ref["levels"].index[-1], day)
+            click(app, "next_curves")
+            click(app, "curve_run")
+            self.assertEqual(len(state["curve_result"]["history"]), 1)
+            gap = state["curve_compare"][1][2]
+            self.assertEqual(list(gap.dropna().index), [day])
+            self.assertEqual(len(state["references"]["Reference rates"]["panel"]["levels"]), 262)
+
+    def test_inference_ignores_later_publications(self):
+        app = fresh()
+        prices = (b"Date,ID,Settlement,Maturity,Coupon %,Dirty,Market,Published at\n"
+                  b"2024-01-03,A,2024-01-04,2032-01-31,3,101,US,2024-01-03T19:00Z\n"
+                  b"2024-01-03,A,2024-01-04,2032-01-31,3,103,US,2024-01-05T11:00Z\n"
+                  b"2024-01-04,A,2024-01-05,2032-01-31,3,102,US,2024-01-04T22:00-05:00")
+        rates = (b"Date,Published,Vintage,DGS2,DGS5\n"
+                 b"2024-01-02,2024-01-02,A,2,4\n2024-01-03,2024-01-03,A,3,6\n"
+                 b"2024-01-03,2024-01-05,B,5,9\n2024-01-04,2024-01-05,A,4,8\n"
+                 b"2024-01-08,2024-01-08,A,7,")
+        app.file_uploader(key="pca_upload").upload("rates.csv", rates).run()
+        state = app.session_state
+        self.assertEqual(state["effective_cutoff"], pd.Timestamp("2024-01-04"))
+        app.file_uploader(key="curve_upload").upload("prices.csv", prices).run()
+        self.assertFalse(app.exception)
+        source = state["curve_source"]
+        self.assertEqual(source["asof"], pd.Timestamp("2024-01-04"))
+        self.assertEqual(list(source["history"]), [pd.Timestamp("2024-01-03")])
+        self.assertEqual(float(CurveWorkflowChecks.preview(app)["Dirty price"].item()), 101.)
+        ref = state["references"]["Reference rates"]
+        self.assertEqual(ref["levels"].index[-1], pd.Timestamp("2024-01-03"))
+        np.testing.assert_allclose(ref["levels"].iloc[-1], [300, 600])
+        app.date_input(key="pca_asof").set_value(date(2024, 1, 5)).run()
+        self.assertEqual(len(state["curve_source"]["history"]), 2)
+        self.assertEqual(float(CurveWorkflowChecks.preview(app)["Dirty price"].iloc[0]), 103.)
+        app.multiselect(key="pca_columns").set_value(["DGS2"]).run()
+        self.assertNotIn("panel", state["references"]["Reference rates"])
+        self.assertEqual(state["references"]["Reference rates"]["levels"].shape, (3, 1))

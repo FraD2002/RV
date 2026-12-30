@@ -310,7 +310,39 @@ def series_fields(frame):
     return dict(date=date, publication=publication, series=series, quote=match(_QUOTE) if series else None)
 
 
-def series_file(frame, name, digest, date, publication=None, series=None, quote=None, *, asof=None, date_format=None):
+def series_availability(frame, date, publication, date_format, start, asof):
+    """Keep only observation and release dates inside the information set for field inference."""
+    published = _releases(frame[publication], date_format, asof).dt.normalize() <= asof if publication else None
+    dates = _dates(frame[date], date_format, asof, published)
+    available = dates <= asof
+    if start:
+        available &= dates >= pd.Timestamp(start)
+    if published is not None:
+        available &= published
+    return available
+
+
+def common_cutoff(columns):
+    """Find the last shared observation date before checking releases and resolving revisions."""
+    common = None
+    for file, pos in columns.values():
+        frame = file.raw
+        formats = frame.attrs["formats"]
+        rows = frame.loc[file.rows(pos)]
+        dates = _dates(rows.iloc[:, file.date], formats["date_format"])
+        text = rows[file.column(pos)].str.removesuffix("%").str.strip()
+        valid = np.isfinite(_numbers(text, formats["decimal"] or "."))
+        if not formats["decimal"] and text.str.contains(",").any():
+            valid |= np.isfinite(_numbers(text, ","))
+        index = pd.DatetimeIndex(dates[valid].dropna().unique())
+        common = index if common is None else common.intersection(index)
+    if common is None or common.empty:
+        raise ValueError("The selected series have no common observation dates.")
+    return common.max()
+
+
+def series_file(frame, name, digest, date, publication=None, series=None, quote=None, *, asof=None, start=None,
+                date_format=None):
     """Map a wide or long table without pivoting away duplicates, revisions or source rows."""
     frame.attrs.setdefault("file", name)
     if date is None:
@@ -322,17 +354,16 @@ def series_file(frame, name, digest, date, publication=None, series=None, quote=
         raise ValueError(f"{name} · Map each source column only once.")
     available = None
     if asof is not None:
-        published = _releases(frame[publication], date_format, asof).dt.normalize() <= asof if publication else None
-        available = _dates(frame[date], date_format, asof, published) <= asof
-        if published is not None:
-            available &= published
+        available = series_availability(frame, date, publication, date_format, start, asof)
+        if not available.any():
+            raise ValueError(f"{name} · No quotes available in the selected period.")
+    sample = frame if available is None else frame.loc[available]
     tenor_unit = None
     if series is not None:
-        ids = frame[series]
+        ids = sample[series]
         missing = ids.str.lower().isin(MISSING) | ids.eq(UNCACHED)
-        invalid = missing if available is None else missing & available
-        if invalid.any():
-            row = invalid.idxmax()
+        if missing.any():
+            row = missing.idxmax()
             problem = UNCACHED if ids.at[row] == UNCACHED else "Missing series identifier"
             raise ValueError(f"{name} · {series} · row {row} · {problem}.")
         labels = dict(enumerate(ids[~missing].unique(), len(frame.columns)))
@@ -347,7 +378,7 @@ def series_file(frame, name, digest, date, publication=None, series=None, quote=
         for i, label in enumerate(frame):
             if label in columns:
                 continue
-            text = frame[label].str.removesuffix("%").str.strip()
+            text = sample[label].str.removesuffix("%").str.strip()
             if text.eq(UNCACHED).any() or any(np.isfinite(_numbers(text, mark)).any() for mark in (".", ",")):
                 labels[i] = label
                 if not re.fullmatch(metadata, _field(label)):
@@ -368,13 +399,14 @@ def parse_csv(content, name):
 BOND_REQUIRED = ("quote_date", "issue_id", "settlement_date", "maturity_date", "coupon_pct", "frequency")
 _BOND_FLAGS = ("inflation_linked", "floating_rate", "callable", "stripped", "amortising")
 _STATUS = ("benchmark", "on_the_run", "first_off_the_run")
-_AUCTION = ("issue_date", "original_tenor", "auction_date", "reopening")
+_AUCTION = ("issue_date", "original_tenor", "offered_tenor", "auction_date", "reopening")
 BILL_FIELDS = ("bill_discount", "bill_bey", "bill_discount_pct", "bill_bey_pct")
 _BASKETS = ("deliverable", "current_ctd", "recent_ctd", "expected_ctd")
 BASKET_PREFIXES = tuple(key + "_" for key in _BASKETS)
 _DAILY = ("repo_specialness_bp", "repo_rate_pct", "bid_ask_price", "net_flow_bn", "price_variance", *_STATUS)
+_REPO = ("repo_tenor", "repo_currency", "repo_date", "repo_source")
 _DETAILS = ("contract", "product_id", "exchange", "expiry_date", "forecast_date", "ctd_lookback_days",
-            "repo_tenor", "repo_currency", "repo_date", "gc_rate_bp", "specific_rate_bp", "flow_horizon",
+            *_REPO, "gc_rate_bp", "specific_rate_bp", "flow_horizon",
             "bid_price", "ask_price", "bid_timestamp", "ask_timestamp", "valid_to_date", *_BASKETS)
 _PROVENANCE = ("quote_source", "quote_side", "quote_timestamp", "available_timestamp", "time_zone", "vintage")
 _MARKETS = {"US Treasury": ("USD", ("us treasury", "us", "usa", "ust", "us treasuries")),
@@ -395,7 +427,9 @@ _BOND_ALIASES = {
     "available_date": "availability_date publication_date release_date published",
     "issue_date": "original_issue_date issuance_date", "effective_date": "effective_from valid_from",
     "auction_date": "auction_day", "reopening": "is_reopening reopened",
-    "original_tenor": "original_term original_tenor_years original_term_years original_security_term security_term",
+    "original_tenor": "original_term original_tenor_years original_term_years original_security_term",
+    "offered_tenor": "security_term offered_term offering_term",
+    "issuance_complete": "issuance_history_complete complete_issuance_history",
     "bill_discount": "bill_discount_decimal bank_discount_decimal bank_discount_rate_decimal",
     "bill_discount_pct": "bill_discount_percent bank_discount_pct bank_discount_rate_pct discount_rate_pct",
     "bill_bey": "bill_bey_decimal bond_equivalent_yield_decimal coupon_equivalent_decimal",
@@ -430,6 +464,7 @@ BOND_LABELS = {"": "Ignore", **{k: k.replace("_", " ").capitalize() for k in _BO
                "issue_id": "Issue ID", **{f"issue_part_{i}": f"Issue ID part {i}" for i in (1, 2, 3)},
                "coupon_pct": "Annual coupon",
                "original_tenor": "Original tenor (years or term)",
+               "offered_tenor": "Offered tenor (years or term)",
                "bill_discount": "Bill bank discount (decimal)", "bill_discount_pct": "Bill bank discount (%)",
                "bill_bey": "Bond-equivalent yield (decimal)", "bill_bey_pct": "Bond-equivalent yield (%)",
                "frequency": "Payments per year", "price": "Price", "wide_price": "Price by issue ID",
@@ -481,19 +516,21 @@ def coupon_unit(frame, column):
 
 
 def bill_mask(rows):
-    """Bill quotes and historical composites are inputs to the Treasury methods only."""
+    """Keep bill inputs separate from coupon issues."""
     mask = rows.filter(items=BILL_FIELDS).replace("", np.nan).notna().any(axis=1)
     if "instrument_type" in rows:
-        mask |= rows.instrument_type.astype("str").str.contains(r"\b(?:t?bills?|composite)\b", case=False, na=False)
+        mask |= rows.instrument_type.astype("str").str.contains(r"\bt?bills?\b", case=False, na=False)
     return mask
 
 
 def _tenor_years(values):
-    """Original security terms can be in years or named terms such as 13-Week."""
-    term = values.str.extract(r"(?i)^([\d.,]+)\s*-?\s*(week|wk|w|month|mo|m|year|yr|y)?s?$")
+    """Original and offered terms may be numeric, 13-Week or 9-Year 11-Month."""
+    term = values.str.extract(r"(?i)^([\d.,]+)\s*-?\s*(week|wk|w|month|mo|m|year|yr|y)?s?"
+                              r"(?:\s+(\d+)\s*-?\s*(?:month|mo|m)s?)?$")
     years = pd.to_numeric(term[0].str.replace(",", "."), errors="coerce")
     divisor = term[1].str.lower().str[0].map({"w": 52, "m": 12, "y": 1}).fillna(1)
-    return years.where(years > 0) / divisor
+    result = years / divisor + pd.to_numeric(term[2]).fillna(0) / 12
+    return result.where(result > 0)
 
 
 def bond_layout(frame, terms=False):
@@ -508,7 +545,7 @@ def bond_layout(frame, terms=False):
         name = _bond_name(column).replace("_", "")
         if name == "issuedate" and len(fields.get("issue_date", [])) > 1:
             mapping[column] = "effective_date" if terms and not {"auction_date", "quote_date"} & fields.keys() else ""
-        if name == "securityterm" and len(fields.get("original_tenor", [])) > 1:
+        if key == "issuance_complete" and not terms:
             mapping[column] = ""
         if terms and key == "quote_date":
             mapping[column] = "effective_date"
@@ -571,7 +608,7 @@ def bond_interpretation(field, example, coupon_unit=None, date_format=None, deci
         return "Per 100"
     if field == "expected_ctd" or field.startswith("expected_ctd_"):
         return "Probability, 0 to 1"
-    if field.startswith(BASKET_PREFIXES) or field in (*_BOND_FLAGS, *_STATUS, *_BASKETS, "reopening"):
+    if field.startswith(BASKET_PREFIXES) or field in (*_BOND_FLAGS, *_STATUS, *_BASKETS, "reopening", "issuance_complete"):
         return "Yes / No"
     if field.endswith("_bp"):
         return "Basis points"
@@ -620,7 +657,7 @@ def _optional(key):
 
 
 def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, date_format=None,
-              decimal=None, terms=False, price_basis=None, asof=None, classifications=None):
+              decimal=None, terms=False, price_basis=None, asof=None, start=None, classifications=None):
     """Convert one editable source to the same fields as a standard long bond CSV."""
     rows = pd.DataFrame(index=frame.index)
     rows["_source"] = source
@@ -630,8 +667,14 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
     if not terms:
         dates = bond_quote_dates(frame, mapping, quote_date, date_format, asof)
         rows["quote_date"] = dates.dt.strftime("%Y-%m-%d")
+        if start:
+            eligible &= dates >= pd.Timestamp(start)
         if asof is not None:
             eligible &= dates <= pd.Timestamp(asof)
+    if asof is not None and "available_timestamp" in mapping.values():
+        fields = {col: key for col, key in mapping.items() if key in ("available_timestamp", "time_zone")}
+        release = _instant(frame[list(fields)].rename(columns=fields), "available_timestamp")
+        eligible &= release.isna() | release.dt.normalize().le(asof)
     parts = sorted((key, col) for col, key in mapping.items() if key.startswith("issue_part_"))
     if parts:
         if "issue_id" in mapping.values() or len(parts) < 2 or any(
@@ -692,14 +735,17 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
                 if asof is not None:
                     eligible &= dates.isna() | (dates <= pd.Timestamp(asof))
             rows[key] = dates.dt.strftime("%Y-%m-%d")
-        elif key == "original_tenor":
+        elif key in ("original_tenor", "offered_tenor"):
             rows[key] = _tenor_years(values).astype("str")
+        elif key == "issuance_complete":
+            if terms:
+                rows[key] = values
         elif key == "instrument_type":
             rows[key] = values.replace(classifications or {})
             if values.isna().any():
                 rows["_missing_type"] = values.isna()
         elif (key in ("issue_id", "benchmark_id", "market", "issuer", "currency", "day_count", "payment_adjustment",
-                      "contract", "product_id", "exchange", "repo_tenor", "repo_currency", "flow_horizon",
+                      "contract", "product_id", "exchange", *_REPO, "flow_horizon",
                       "bid_timestamp", "ask_timestamp", "reopening", *_PROVENANCE, *_BOND_FLAGS, *_STATUS, *_BASKETS)
               or key.startswith(BASKET_PREFIXES)):
             rows[key] = values
@@ -743,11 +789,10 @@ def map_bonds(frame, mapping, *, source="", quote_date=None, coupon_unit=None, d
         if invalid.any() and not _optional(key):
             rows.loc[invalid, "_error"] = (rows._location[invalid] + f", {column}. Check " + raw[invalid] + ".")
     if "reopening" in rows:
-        # A reopening's auction term and issue date need not describe the original note.
+        # A reopening's issue date need not describe the original note.
         reopened = rows.reopening.str.lower().isin(["yes", "y", "true", "1", "1.0"])
         for column, key in mapping.items():
-            if (key in ("issue_date", "original_tenor") and
-                    _bond_name(column).replace("_", "") in ("issuedate", "securityterm")):
+            if key == "issue_date" and _bond_name(column).replace("_", "") == "issuedate":
                 rows.loc[reopened, key] = np.nan
     if "benchmark_id" in rows:
         identifiers = rows.pop("benchmark_id")
@@ -894,7 +939,13 @@ def _issue_data(rows, day, market):
             if key in (*_DAILY, "amount_outstanding_bn", *_AUCTION) or key.startswith(BASKET_PREFIXES):
                 rows[key] = rows[key].where(known & _valid_on(rows, key, day))
         rows = rows.drop(columns="effective_date")
-    keep = ("valid_to_date", "repo_tenor", "flow_horizon")
+    if "repo_rate_pct" in rows:
+        supplied = rows.repo_rate_pct.notna()
+        rows["repo_date"] = value("repo_date").fillna(day).where(supplied)
+        rows["repo_currency"] = value("repo_currency").str.upper().fillna(_MARKETS[market][0]).where(supplied)
+        origin = value("quote_source").fillna(value("_source"))
+        rows["repo_source"] = value("repo_source").fillna(origin).where(supplied)
+    keep = ("valid_to_date", *_REPO, "flow_horizon")
     return rows.drop(columns=[c for c in _DETAILS if c not in keep], errors="ignore")
 
 
@@ -915,6 +966,31 @@ def _match_updates(prices, updates):
     left = left.dropna(subset="_from").sort_values("_from")
     matched = pd.merge_asof(left, updates, by="issue_id", on="_from")
     return matched.set_index("_order").reindex(prices.index)
+
+
+def _issuance_ranks(prices, updates, market):
+    """Rank a declared complete, dated Treasury universe before matching its issues to prices."""
+    declared = updates.pop("issuance_complete").str.lower().isin(["yes", "y", "true", "1", "1.0"])
+    if market != "US Treasury" or not {"original_tenor", "issue_date"} <= set(updates):
+        return
+    for (day, tenor), ledger in updates.groupby(["effective_date", "original_tenor"]):
+        if (not day or not declared.loc[ledger.index].all() or ledger.issue_date.isna().any()
+                or ledger.issue_date.gt(day).any() or float(tenor) <= 1):
+            continue
+        issues = ledger[["issue_id", "issue_date"]].drop_duplicates()
+        if len(issues) < 2 or issues.issue_id.duplicated().any() or issues.issue_date.duplicated().any():
+            continue
+        ordered = issues.sort_values("issue_date", ascending=False).issue_id.to_list()
+        use = prices.quote_date.eq(day) & prices.original_tenor.eq(tenor) & prices._cutoff.ge(ledger._from.max())
+        if not use.any() or not prices.loc[use, "issue_id"].isin(ordered).all():
+            continue
+        for field, issue in zip(("on_the_run", "first_off_the_run"), ordered):
+            if field not in prices:
+                prices[field] = pd.Series(index=prices.index, dtype="str")
+            fill = use & prices[field].isna()
+            prices.loc[fill, field] = prices.loc[fill, "issue_id"].eq(issue).astype("str")
+        if ledger._unknown.any():
+            prices["_undated"] = prices.get("_undated", "") + use.map({True: "terms ", False: ""})
 
 
 def _join_terms(prices, terms, market):
@@ -953,10 +1029,12 @@ def _join_terms(prices, terms, market):
     effective = pd.to_datetime(dates.replace("", "1900-01-01"))
     updates["_from"] = updates._release.where(updates._release >= effective, effective)
     updates = _issue_data(updates, updates.effective_date, market)
-    attrs = [c for c in updates if c in (*_DAILY, "amount_outstanding_bn", *_AUCTION, "flow_horizon", "repo_tenor")
+    attrs = [c for c in updates if c in (*_DAILY, "amount_outstanding_bn", *_AUCTION, "flow_horizon")
              or c.startswith(BASKET_PREFIXES)]
     for key in attrs:
         cols = ["issue_id", "effective_date", "valid_to_date", "_location", "_release", "_from", "_unknown", key]
+        if key in ("repo_rate_pct", "repo_specialness_bp"):
+            cols.extend(k for k in _REPO if k in updates)
         supplied = updates[key].notna()
         if key == "amount_outstanding_bn":
             supplied &= updates.effective_date.ne("") | updates.available_date.ne("")
@@ -971,11 +1049,21 @@ def _join_terms(prices, terms, market):
         if "_error" in matched:
             values = values.where(matched._error.isna())
         used = values.notna() & (prices[key].isna() if key in prices else True)
+        if key in ("repo_rate_pct", "repo_specialness_bp"):
+            # Keep the term and provenance of the same dated revision as the rate.
+            copy = used
+            if key == "repo_specialness_bp" and "repo_rate_pct" in prices:
+                copy = used & prices.repo_rate_pct.isna()
+            for field in _REPO if key == "repo_rate_pct" else ("repo_tenor",):
+                if field in matched:
+                    prices.loc[copy, field] = matched.loc[copy, field]
         mark_undated(used & matched._unknown.eq(True), key)
         if key in prices:
             conflict = prices[key].notna() & values.notna() & prices[key].ne(values)
             values = prices[key].fillna(values).mask(conflict)
         prices[key] = values
+    if "issuance_complete" in updates:
+        _issuance_ranks(prices, updates, market)
     inherited = updates.drop(columns=[*attrs, "market", "currency", "available_date", "_width_at", *_DETAILS, *_PROVENANCE],
                              errors="ignore")
     terms = [c for c in inherited if c == "_error" or c not in ("issue_id", "effective_date") and not c.startswith("_")]
@@ -1119,12 +1207,10 @@ def normalize_bonds(frame, mapping, issuer, currency, market):
         if key.endswith("_date"):
             rows[key] = bond_dates(values, key == "quote_date")
             continue
-        if key == "instrument_type":
-            values = values.mask(values.str.lower().eq("composite"), "Composite")
-        if key in ("instrument_type", "day_count", "payment_adjustment", "repo_tenor", "flow_horizon", "_undated", *_PROVENANCE):
+        if key in ("instrument_type", "day_count", "payment_adjustment", *_REPO, "flow_horizon", "_undated", *_PROVENANCE):
             rows[key] = values
             continue
-        if key == "original_tenor":
+        if key in ("original_tenor", "offered_tenor"):
             rows[key] = _tenor_years(values)
             continue
         if key in (*_BOND_FLAGS, *_STATUS, "reopening", "independent") or key.startswith(BASKET_PREFIXES):
@@ -1151,7 +1237,7 @@ def normalize_bonds(frame, mapping, issuer, currency, market):
         rows["available_date"] = pd.NaT
     elif (rows.available_date < rows.quote_date).any():
         raise ValueError("A quote cannot be available before its quote date.")
-    rows = rows.drop_duplicates()
+    rows = rows.drop_duplicates(subset=rows.columns.difference(["repo_source"]))
     conflicts = rows.duplicated(["quote_date", "issue_id"])
     if conflicts.any():
         row = rows[conflicts].iloc[0]
@@ -1186,12 +1272,8 @@ def valuation_timing(rows, asof, effects=()):
     return ""
 
 
-def issue_valuations(frame, market, day, asof, basis="Issue-adjusted", unit="Percent", *, start=None):
-    """Normalize a pasted or imported issue history using the same price and date conventions as a fit."""
-    from curves import FREQUENCY, supplied_valuation
-
-    if market not in _MARKETS or basis not in ("Issue-adjusted", "Curve-only"):
-        raise ValueError("Choose a supported issuer and one valuation basis.")
+def _valuation_sheet(frame, unit, source):
+    """Convert each sheet to decimal yields and percentage coupons and repo before combining."""
     factor = {"Percent": 100, "Decimal": 1, "bp": 10000}.get(unit)
     if not factor:
         raise ValueError("State observed and fitted yield units as Percent, Decimal or bp.")
@@ -1200,7 +1282,7 @@ def issue_valuations(frame, market, day, asof, basis="Issue-adjusted", unit="Per
                "fitted_yield": "fitted_ytm", "observed_dirty": "dirty_price", "fitted_dirty": "fitted_price",
                "face_unit": "face", "valuation_basis": "basis", "real": "inflation_linked"}
     roles = {col: key for key, columns in bond_fields(frame).items() for col in columns}
-    factors = {}
+    factors = {"ytm": 1 / factor, "fitted_ytm": 1 / factor}
     for col in frame:
         name = _bond_name(col)
         stem, _, suffix = name.rpartition("_")
@@ -1217,13 +1299,32 @@ def issue_valuations(frame, market, day, asof, basis="Issue-adjusted", unit="Per
                 "ytm", "fitted_ytm", "spread_bp", "bpv", "face", "available_date", "independent", "repo_rate_pct")
     allowed = (*required, *optional, *_BOND_FLAGS, *_PROVENANCE, "market", "basis", "nominal", "instrument_type",
                "accrued", "quote_precision", "issue_date", "dated_date", "first_coupon_date", "last_coupon_date",
-               "ex_coupon_date", "day_count", "payment_adjustment", "repo_date", "repo_currency")
+               "ex_coupon_date", "day_count", "payment_adjustment", *_REPO)
     rows = frame.rename(columns=roles)
     rows = rows.loc[:, rows.columns.isin(allowed)].astype("str").apply(lambda c: c.str.strip())
     if rows.columns.has_duplicates or not set(required).issubset(rows):
         raise ValueError("Provide ID, Issuer, Currency, Quote and Maturity once each.")
     rows = rows.mask(rows.apply(lambda c: c.str.lower().isin(MISSING))).dropna(how="all")
     rows = rows.reindex(columns=[*rows, *(key for key in optional if key not in rows)]).astype("str")
+    for key in ("coupon_pct", "repo_rate_pct", "ytm", "fitted_ytm"):
+        if key.endswith("_pct") or unit == "Percent":
+            rows[key] = rows[key].str.removesuffix("%")
+        if (scale := factors.get(key, 1)) != 1:
+            values = pd.to_numeric(rows[key].str.replace(",", "."), errors="coerce")
+            # Keep malformed values for validation after release and revision filtering.
+            scaled = values.map(lambda x: str(Decimal(str(x)) * Decimal(str(scale))), na_action="ignore")
+            rows[key] = scaled.fillna(rows[key])
+    return rows.assign(_source=source)
+
+
+def issue_valuations(frame, market, day, asof, basis="Issue-adjusted", unit="Percent", *, start=None):
+    """Validate all normalized sheets together, including revisions across files."""
+    from curves import FREQUENCY, supplied_valuation
+
+    if market not in _MARKETS or basis not in ("Issue-adjusted", "Curve-only"):
+        raise ValueError("Choose a supported issuer and one valuation basis.")
+    tables = frame if isinstance(frame, dict) else {frame.attrs.get("file", "Supplied"): frame}
+    rows = pd.concat([_valuation_sheet(table, unit, name) for name, table in tables.items()], ignore_index=True)
     day, asof = pd.Timestamp(day), pd.Timestamp(asof)
     dates = bond_dates(rows.quote_date)
     rows = rows.loc[dates.between(pd.Timestamp(start) if start else dates.min(), day)].copy()
@@ -1249,11 +1350,7 @@ def issue_valuations(frame, market, day, asof, basis="Issue-adjusted", unit="Per
         raise ValueError("Only nominal fixed-rate bullet issues are supported.")
     rows["frequency"] = rows.frequency.fillna(str(FREQUENCY[market]))
     rows["independent"] = rows.independent.fillna("1")
-    for key in ("ytm", "fitted_ytm"):
-        if unit == "Percent":
-            rows[key] = rows[key].str.removesuffix("%")
-    rows["repo_rate_pct"] = rows.repo_rate_pct.str.removesuffix("%")
-    rows = _issue_data(rows, rows.quote_date, market).drop(columns="valid_to_date")
+    rows = _issue_data(rows, rows.quote_date, market).drop(columns=["valid_to_date", "_source"])
     rows = normalize_bonds(rows, {k: k for k in rows}, market, currency, market)
     if not rows.maturity_date.gt(rows.quote_date).all():
         raise ValueError("Each contractual maturity must follow its quote date.")
@@ -1262,8 +1359,6 @@ def issue_valuations(frame, market, day, asof, basis="Issue-adjusted", unit="Per
     if (rows.bpv.notna() & ~rows.face.gt(0)).any():
         raise ValueError("Supply a positive face unit for each BPV.")
     rows["bpv"] = rows.bpv * 100 / rows.pop("face")
-    for key, multiplier in {"ytm": 1 / factor, "fitted_ytm": 1 / factor, **factors}.items():
-        rows[key] *= multiplier
     rows["independent"] = rows.independent.eq(1)
     rows["basis"] = basis
     result = []
@@ -1283,7 +1378,9 @@ def bond_sample(frame, start, asof, mapping=None):
     if mapping is None:
         mapping = {key: key for key in frame}
     dates = bond_dates(frame[mapping["quote_date"]])
-    eligible = dates <= asof if asof is not None else dates.notna()
+    if asof is None:
+        asof = dates.max()
+    eligible = dates <= asof
     if start:
         eligible &= dates >= pd.Timestamp(start)
     if "available_date" in mapping or "available_timestamp" in mapping:
@@ -1293,15 +1390,11 @@ def bond_sample(frame, start, asof, mapping=None):
         published = (bond_dates(rows.available_date, required=False) if "available_date" in rows
                      else pd.Series(pd.NaT, index=rows.index))
         released = _cutoff(rows, published, "available_timestamp")
-        if asof is None:
-            asof = max(dates.max(), released.max().normalize()) if released.notna().any() else dates.max()
         applicable = released.isna() | released.dt.normalize().le(asof)
         if "issue_id" in rows:
             latest = released.where(applicable).groupby([dates, rows.issue_id]).transform("max")
             applicable &= released.isna() | released.eq(latest)
         eligible.loc[eligible] = applicable
-    if asof is None:
-        asof = dates.max()
     if not eligible.any():
         raise ValueError("No bond quotes available in the selected period.")
     return dates, eligible, asof

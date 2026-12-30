@@ -1,5 +1,7 @@
 """Covariance PCA, fixed quote portfolios and Chapter 3 sensitivity analysis."""
 
+import re
+
 import numpy as np
 import pandas as pd
 
@@ -65,7 +67,7 @@ def issue_history(history, ids, entry, weekly=False):
                result.get("approximate"), basket)
         if specification is None:
             specification = key
-        if (key != specification or result.get("method") == "Hermite" or bonds is None
+        if (key != specification or bonds is None
                 or not {"spread_bp", "independent"} <= set(bonds)):
             continue
         rows = _by_issue(bonds)
@@ -192,6 +194,25 @@ def carry_date(start, steps, frequency, confirmed=None):
     if frequency == "Weekly":
         return start + pd.DateOffset(weeks=steps)
     return start + pd.DateOffset(months=steps * {"Monthly": 1, "Quarterly": 3, "Annual": 12}[frequency])
+
+
+def repo_matches(tenor, start, end, market):
+    """Compare the quoted tenor to the actual financing period between settlements."""
+    term = str(tenor).strip().lower()
+    if term in ("on", "o/n", "overnight"):
+        term = "1d"
+    match = re.fullmatch(r"(\d{1,5})[ -]*(d(?:ays?)?|w(?:eeks?|ks?)?|m(?:onths?|os?)?|y(?:ears?|rs?)?)", term)
+    if not match or not 0 < int(match[1]) <= (end - start).days:
+        return False
+    n, unit = int(match[1]), match[2][0]
+    if unit in ("m", "y"):
+        months = n * (12 if unit == "y" else 1)
+        if months > 12 * (end.year - start.year) + end.month - start.month:
+            return False
+        due = curves._roll(start, months)
+    else:
+        due = start + pd.DateOffset(days=n * (7 if unit == "w" else 1))
+    return due == end or pd.Timestamp(curves._payments([due], market)[0]) == end
 
 
 def bond_carry(positions, end, quotes, *, details=False):

@@ -213,7 +213,7 @@ def issue_scatter(bonds, field, ylabel):
     values = bonds[field] * (100 if field == "ytm" else 1)
     # Keep identifiers and contractual dates as text in the tooltip, independent of browser timezone.
     points = [dict(value=[d.value // 1_000_000, y],
-                   name=f"{issue} · {coupon:g}% · {d:%Y-%m-%d} · {ylabel} {y:.6g}")
+                   name=f"{issue} · {coupon:g}% · {d:%Y-%m-%d} · {ylabel} {y}")
               for d, y, issue, coupon in zip(bonds.maturity_date, values, bonds.issue_id, bonds.coupon_pct)]
     series = dict(type="scatter", data=points, symbol="diamond", symbolSize=10,
                   itemStyle=dict(color=ACCENT))
@@ -412,6 +412,26 @@ def observed_curve(years, yields, tenors):
                 labelLayout=dict(hideOverlap=True))
     figure.update(dataset=dict(source=points.reset_index(drop=True)), series=[line],
                   tooltip=dict(trigger="item", confine=True, formatter="{@Tenor} · {@Yield}%"))
+    return figure
+
+
+def yield_comparison(values):
+    """Keep maturity spacing and missing nodes in the two quoted yield series."""
+    points = values.sort_index().rename_axis("Years").reset_index()
+    axis = dict(type="value", scale=True, name="Maturity (years)", nameLocation="middle", nameGap=32)
+    figure = _axes(axis, "Yield (%)", scale=True)
+    figure["grid"].update(left=76, right=30, top=46 if len(values.columns) > 1 else 20)
+    lines = []
+    for name in values:
+        external = name == "External"
+        lines.append(dict(name=name, type="line", encode=dict(x="Years", y=name), connectNulls=False,
+                          smooth=False, symbol="diamond" if external else "circle", symbolSize=8,
+                          itemStyle=dict(color=PALETTE[int(external)]),
+                          lineStyle=dict(type="dashed" if external else "solid", width=2),
+                          tooltip=dict(formatter=f"{name} · {{@Years}}Y · {{@{name}}}%")))
+    if len(lines) > 1:
+        figure["legend"] = dict(top=2)
+    figure.update(dataset=dict(source=points), series=lines, tooltip=dict(trigger="item", confine=True))
     return figure
 
 
