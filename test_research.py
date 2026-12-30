@@ -5151,19 +5151,29 @@ class SvenssonChecks(unittest.TestCase):
 
 
 class AnalysisDateChecks(unittest.TestCase):
+    def local_sources(self, prices, rates):
+        root = Path(self.enterContext(TemporaryDirectory())) / "data" / "raw"
+        self.enterContext(patch.object(data, "RAW_DIR", root))
+        files = {"curve": "bond_data/prices.csv", "pca": "market_series/rates.csv"}
+        for key, content in (("curve", prices), ("pca", rates)):
+            path = root / files[key]
+            path.parent.mkdir(parents=True)
+            path.write_bytes(content)
+        return files
+
     def test_snapshot_and_external_history(self):
         day = pd.Timestamp("2018-12-31")
         name = next((f for f in data.local_files("bond_data") if "FedInvest" in f), None)
         if not name or TREASURY not in data.local_files():
             self.skipTest("Local Treasury quotes unavailable")
         lines = data.read_local(name).splitlines()
-        files = {"curve": b"\n".join([lines[0], *(line for line in lines if line.startswith(b"2018-12-31,"))]),
-                 "pca": data.read_local(TREASURY)}
+        snapshot = b"\n".join([lines[0], *(line for line in lines if line.startswith(b"2018-12-31,"))])
+        files = self.local_sources(snapshot, data.read_local(TREASURY))
         for order in (["curve", "pca"], ["pca", "curve"]):
             app = fresh()
             state = app.session_state
             for key in order:
-                app.file_uploader(key=key + "_upload").upload(key + ".csv", files[key]).run()
+                app.multiselect(key=key + "_files").set_value([files[key]]).run()
             app.date_input(key="pca_start").set_value(date(2014, 1, 1))
             app.multiselect(key="pca_columns").set_value(["DGS2", "DGS5", "DGS7", "DGS10"]).run()
             for end in (None, date(2018, 12, 28), date(2025, 12, 31), None):
@@ -5190,7 +5200,6 @@ class AnalysisDateChecks(unittest.TestCase):
             self.assertEqual(len(state["references"]["Reference rates"]["panel"]["levels"]), 262)
 
     def test_inference_ignores_later_publications(self):
-        app = fresh()
         prices = (b"Date,ID,Settlement,Maturity,Coupon %,Dirty,Market,Published at\n"
                   b"2024-01-03,A,2024-01-04,2032-01-31,3,101,US,2024-01-03T19:00Z\n"
                   b"2024-01-03,A,2024-01-04,2032-01-31,3,103,US,2024-01-05T11:00Z\n"
@@ -5199,10 +5208,12 @@ class AnalysisDateChecks(unittest.TestCase):
                  b"2024-01-02,2024-01-02,A,2,4\n2024-01-03,2024-01-03,A,3,6\n"
                  b"2024-01-03,2024-01-05,B,5,9\n2024-01-04,2024-01-05,A,4,8\n"
                  b"2024-01-08,2024-01-08,A,7,")
-        app.file_uploader(key="pca_upload").upload("rates.csv", rates).run()
+        files = self.local_sources(prices, rates)
+        app = fresh()
+        app.multiselect(key="pca_files").set_value([files["pca"]]).run()
         state = app.session_state
         self.assertEqual(state["effective_cutoff"], pd.Timestamp("2024-01-04"))
-        app.file_uploader(key="curve_upload").upload("prices.csv", prices).run()
+        app.multiselect(key="curve_files").set_value([files["curve"]]).run()
         self.assertFalse(app.exception)
         source = state["curve_source"]
         self.assertEqual(source["asof"], pd.Timestamp("2024-01-04"))
@@ -5217,3 +5228,19 @@ class AnalysisDateChecks(unittest.TestCase):
         app.multiselect(key="pca_columns").set_value(["DGS2"]).run()
         self.assertNotIn("panel", state["references"]["Reference rates"])
         self.assertEqual(state["references"]["Reference rates"]["levels"].shape, (3, 1))
+
+    def test_standalone_market_is_not_reinterpreted_as_a_curve(self):
+        files = self.local_sources(
+            b"Date,ID,Settlement,Maturity,Coupon %,Dirty,Market\n2024-01-19,A,2024-01-22,2032-01-31,3,101,US",
+            b"Date,DGS2,DGS5\n2024-01-05,2,4\n2024-01-12,3,6\n2024-01-19,4,5")
+        app = fresh()
+        app.selectbox(key="pca_market").select("Other").run()
+        app.multiselect(key="pca_files").set_value([files["pca"]]).run()
+        self.assertEqual(app.session_state["panel"]["market"], "Other")
+        app.multiselect(key="curve_files").set_value([files["curve"]]).run()
+        self.assertNotIn("pca_market", [w.key for w in app.selectbox])
+        self.assertFalse(app.session_state["references"])
+        self.assertNotIn("panel", app.session_state)
+        self.assertTrue(any("standalone market" in w.value for w in app.warning))
+        app.multiselect(key="curve_files").set_value([]).run()
+        self.assertEqual(app.session_state["panel"]["market"], "Other")

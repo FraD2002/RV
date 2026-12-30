@@ -101,32 +101,8 @@ def change_files(key):
             state.pop(setting, None)
 
 
-def add_uploads(key):
-    """Keep uploaded bytes in this session and use the same reader as for local files."""
-    uploads = state.setdefault("uploads", {})
-    selected = list(state.get(key + "_files", []))
-    for file in state[key + "_upload"]:
-        name = f"Upload · {key} · {file.name}"
-        uploads[name] = file.getvalue()
-        if name not in selected:
-            selected.append(name)
-    state[key + "_files"] = selected
-    change_files(key)
-
-
-def read_source(name):
-    uploads = state.get("uploads", {})
-    return uploads[name] if name in uploads else data.read_local(name)
-
-
-def source_files(key, many, files, label="Local files"):
+def source_files(key, many=True, label="Local files"):
     available = data.local_files("bond_data" if key in ("curve", "terms", "valuations") else "market_series")
-    if key in ("pca", "curve", "terms", "valuations"):
-        with files.popover("Upload", width="content"):
-            st.file_uploader("Add temporary files", type=[e[1:] for e in sorted(data.EXTENSIONS)],
-                             accept_multiple_files=True, key=key + "_upload", on_change=add_uploads, args=(key,))
-            st.caption("Uploaded files stay in this session. Remove them from the selection to exclude them.")
-        available += [n for n in state.get("uploads", {}) if n.startswith(f"Upload · {key} · ")]
     files_key = key + "_files"
     previous = state.get(files_key)
     if previous:
@@ -135,8 +111,8 @@ def source_files(key, many, files, label="Local files"):
             st.warning("No longer available · " + ", ".join(missing))
             available += missing
     options: dict = dict(key=files_key, persist_state="session", on_change=change_files, args=(key,))
-    return (files.multiselect(label, available, wrap=True, **options) if many
-            else files.selectbox("Local file", available, index=None, **options))
+    return (st.multiselect(label, available, placeholder="Select local files", wrap=False, **options) if many
+            else st.selectbox("Local file", available, index=None, **options))
 
 
 def source_tables(key, names):
@@ -144,7 +120,7 @@ def source_tables(key, names):
     tables = {}
     delimiters = {"Automatic": None, "Comma": ",", "Semicolon": ";", "Tab": "\t", "Pipe": "|"}
     for name in names:
-        content = read_source(name)
+        content = data.read_local(name)
         digest = data.sha256(content).hexdigest()
         prefix = source_key(key, name)
         workbook = name.lower().endswith(".xlsx")
@@ -165,7 +141,7 @@ def source_tables(key, names):
     result = {}
     labels = ["Header row", "First data row", "Last data row"]
     saved = state.setdefault("source_rows", {})
-    with st.expander("File settings") as settings:
+    with st.expander("File settings", expanded=state.get(key + "_problem", False)) as settings:
         for source, (name, sheet, content, digest) in tables.items():
             ident = source_key(key, source)
             with st.container(horizontal=True):
@@ -196,7 +172,7 @@ def source_tables(key, names):
 
 
 def source_preview(key, tables):
-    st.subheader("Preview" if key == "curve" else "Raw preview")
+    st.markdown("**Preview**" if key == "curve" else "**Raw preview**")
     source = (st.selectbox("Preview source", list(tables), key=key + "_preview") if len(tables) > 1
               else next(iter(tables)))
     area = st.empty()
@@ -270,25 +246,27 @@ def series_inputs(key, tables, settings, start, asof):
     return result
 
 
-def source_columns(key, many, start, asof, files=st):
+def source_columns(key, names, start, asof, preview=None, instruments=st):
     """Keep local source selections separate for the panel and external relationships."""
-    names = source_files(key, many, files)
     if not names:
         return {}
+    many = isinstance(names, list)
     tables, settings = source_tables(key, names if many else [names])
     if key == "pca":
+        with preview:
+            source_preview(key, tables)
         parameters = {k: t for k, t in tables.items()
                       if {"BETA0", "BETA1", "BETA2", "TAU1"} <= {data._field(c).upper() for c in t}}
         if parameters:
+            tables = {k: t for k, t in tables.items() if k not in parameters}
             try:
                 parameter_source(parameters, settings)
             except ValueError as exc:
-                st.warning(str(exc))
-            tables = {k: t for k, t in tables.items() if k not in parameters}
+                if not tables:
+                    raise
+                preview.warning(str(exc))
             if not tables:
                 return {}
-        source_preview(key, tables)
-        st.subheader("Instruments")
     inputs = series_inputs(key, tables, settings, start, asof)
     items = [(file, pos, label) for file in inputs for pos, label in file.labels.items()]
     labels = [label for _, _, label in items]
@@ -301,11 +279,14 @@ def source_columns(key, many, start, asof, files=st):
     if old:
         labels += [c for c in (old if many else [old]) if c not in choices]
     options = dict(key=columns_key, persist_state="session")
-    selected = (st.multiselect("Columns", labels, default=defaults, **options) if many
-                else st.selectbox("Column", labels, index=0 if len(labels) == 1 else None, **options))
+    if many:
+        label = "Instrument columns" if key == "pca" else "Columns"
+        selected = instruments.multiselect(label, labels, default=defaults, wrap=False if key == "pca" else None, **options)
+    else:
+        selected = st.selectbox("Column", labels, index=0 if len(labels) == 1 else None, **options)
     if not selected:
         return {}
-    selection = selected if isinstance(selected, list) else [selected]
+    selection = selected if many else [selected]
     missing = [c for c in selection if c not in choices]
     if missing:
         raise ValueError("Missing selected columns · " + ", ".join(missing))
@@ -353,7 +334,7 @@ def quote_history(columns, units, asof, start):
 def external_series(panel, key, many=False):
     """Return external quotes on their original dates for exact-date matching by the caller."""
     try:
-        columns = source_columns(key, many, panel["levels"].index[0], panel["asof"])
+        columns = source_columns(key, source_files(key, many), panel["levels"].index[0], panel["asof"])
         if not columns:
             return None
         unit = st.selectbox("External quote unit", [*data.FACTORS, "index points"], index=None,
@@ -472,16 +453,15 @@ def sampled_date(label, dates, key):
 
 def analysis_period():
     st.subheader("Analysis period")
-    with st.container(horizontal=True):
-        dates: dict = dict(min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
-                           format="YYYY-MM-DD", persist_state="session")
-        st.date_input("Start date", None, key="pca_start", **dates)
-        with st.container(gap=None):
-            st.date_input("End date (as of)", None, key="pca_asof",
-                          help="Only observations available by this date are used.", **dates)
-            if state.cutoff_note:
-                st.caption(f"Using {state.effective_cutoff:%d %b %Y} · {state.cutoff_note}")
-        st.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
+    start, end, mode = st.columns(3)
+    dates: dict = dict(min_value=date(1700, 1, 1), max_value=date(2200, 1, 1),
+                       format="YYYY-MM-DD", persist_state="session")
+    start.date_input("Start date", None, key="pca_start", **dates)
+    end.date_input("End date (as of)", None, key="pca_asof",
+                   help="Only observations available by this date are used.", **dates)
+    if state.cutoff_note:
+        end.caption(f"Using {state.effective_cutoff:%d %b %Y} · {state.cutoff_note}")
+    mode.selectbox("PCA input", ["Levels", "Changes"], key="pca_mode", persist_state="session")
     if state.pop("daily_input", False):
         st.checkbox("Weekly sampling · last common observation by Friday", value=True,
                     key="pca_weekly", persist_state="session")
@@ -584,7 +564,6 @@ def parameter_source(tables, settings):
     if len(tables) != 1:
         raise ValueError("Select one Fed parameter table.")
     name, frame = next(iter(tables.items()))
-    source_preview("parameters", tables)
     fields = data.series_fields(frame)
     key = source_key("gsw", name, tuple(frame))
     with settings, st.container(horizontal=True):
@@ -634,17 +613,19 @@ def parameter_history(years):
                         retrospective=ref["retrospective"])
 
 
-def pca_sources():
+def pca_sources(files, summary, preview, instruments):
     markets = ["Yield curve", "Swap forwards", "Volatility surface", "Sovereign CDS", "Commodities", "FX", "Other"]
+    market = "Yield curve"
+    if not state.get("curve_files"):
+        market = st.selectbox("Market", markets, key="pca_market", persist_state="session")
+    elif state.get("pca_market", market) != market:
+        raise ValueError("Clear the standalone market files to compare yields, or remove the bond prices.")
     try:
-        with st.container(horizontal=True):
-            market = st.selectbox("Market", markets, key="pca_market", persist_state="session", width=250)
-            files = st.container()
-        selected = source_columns("pca", True, state.get("pca_start"), state.effective_cutoff, files)
+        selected = source_columns("pca", files, state.get("pca_start"), state.effective_cutoff, preview, instruments)
         if not selected:
             return
         if len(selected) < 2:
-            st.info("Select at least two comparable series for PCA.")
+            preview.info("Select at least two comparable series for PCA.")
             if market != "Yield curve":
                 return
         try:
@@ -674,13 +655,15 @@ def pca_sources():
                 ref = state.references["Reference rates"]
                 identity = (identity, ref["issuer"], ref["nominal"], ref["kind"])
             except ValueError as exc:
+                if state.get("curve_files"):
+                    raise
                 st.caption(f"Reference comparison unavailable · {exc}")
         if common.empty:
             raise ValueError("The selected series have no common dates in this period.")
         if len(meta) < 2:
             return
         if len(common) < 2 + (mode == "Changes"):
-            st.info("PCA requires at least two observations after sampling and differencing.")
+            preview.info("PCA requires at least two observations after sampling and differencing.")
             return
         panel = make_panel(common, future, meta, market, currency, mode, start, asof, frequency, weekly, identity, digests)
         if market == "Yield curve":
@@ -694,6 +677,9 @@ def pca_sources():
             panel.update(origin="Reference rates", issuer=ref["issuer"], nominal=ref["nominal"], kind=ref["kind"],
                          retrospective=ref["retrospective"])
             ref["panel"] = panel
+        else:
+            summary.caption(f"{market} · {panel['unit']}  \n{short_dates(common.index[0], common.index[-1])} · "
+                            f"{len(common):,} common dates · {len(meta)} series")
         with st.expander("Source details"):
             details.insert(2, "Unmatched", details.Quotes - len(common))
             st.dataframe(details, hide_index=True, alt="Excluded, unmatched and retained source observations")
@@ -702,8 +688,15 @@ def pca_sources():
             if panel["base"] is not None:
                 st.caption(f"Base quotes on {panel['base']:%Y-%m-%d} · scale applies after quote direction.")
         return panel
-    except (OSError, ValueError) as exc:
-        st.warning(str(exc))
+    finally:
+        if "gsw_input" in state:
+            parameter_history(state.get("curve_years") or DEFAULT_YEARS)
+        for ref in state.references.values():
+            levels = ref["levels"]
+            if not levels.empty:
+                summary.caption(f"{ref['provider']} · {ref['currency']} · {ref['kind'] or 'Convention unspecified'}  \n"
+                                f"{short_dates(levels.index.min(), levels.index.max())} · {len(levels):,} dates · "
+                                f"{len(levels.columns)} maturities")
 
 
 def bond_mapping(role, key, group, fields, settings):
@@ -804,11 +797,11 @@ def mapped_bonds(inputs, asof, start=None):
 
 
 def bond_preview(area, rows, selected):
-    if area is not None:
-        sample = rows.loc[rows._source == selected].head(5).set_index("_row").rename_axis("Row")
-        sample = sample[[c for c in sample if not c.startswith("_")]]
-        area.dataframe(sample.rename(columns=data.BOND_LABELS | {"coupon_pct": "Annual coupon (%)"}),
-                       row_height=28, placeholder="—", alt="Interpreted bond quotes per 100")
+    sample = rows.loc[rows._source == selected].head(5).set_index("_row").rename_axis("Row")
+    first = ["quote_date", "issue_id", "clean_price", "dirty_price", "maturity_date"]
+    sample = sample.filter(first + [c for c in sample if not c.startswith("_") and c not in first])
+    area.dataframe(sample.rename(columns=data.BOND_LABELS | {"coupon_pct": "Annual coupon (%)"}),
+                   row_height=28, placeholder="—", alt="Interpreted bond quotes per 100")
 
 
 def settlement_dates(prices):
@@ -826,51 +819,44 @@ def settlement_dates(prices):
             prices.loc[rows.index, "settlement_date"] = value.isoformat()
 
 
-def bond_sources():
-    st.subheader("Bond prices")
-    files = source_files("curve", True, st)
-    if not files:
-        return
-    summary = st.empty()
-    preview = st.container()
-    with st.expander("Edit data", expanded=state.get("edit_problem", False)):
-        tables, settings = source_tables("curve", files)
-        with preview:
-            selected, area = source_preview("curve", tables)
-        st.dataframe(tables[selected].head(5).rename_axis("Raw row"), row_height=28,
-                     alt="Raw bond data before mapping and unit conversion")
-        market_area = st.container()
-        st.markdown("**Column mapping**")
-        inputs = bond_inputs("curve", tables, settings)
-        suggested = None
-        try:
-            start, asof, mode = source_period(bonds=inputs)
-            prices = mapped_bonds(inputs, asof, start)
-            _, eligible, _ = data.bond_sample(prices, start, asof)
-            prices = prices.loc[eligible].copy()
-            if "market" in prices and prices.market.notna().any():
-                suggested = data.bond_market(prices[["market"]], None, None, None)[2]
-        finally:
-            with market_area:
-                market = choice("Market convention", list(curves.FREQUENCY), suggested, "curve_market", "Choose a market")
-        settlement_dates(prices)
-        terms = {}
-        coupons = prices.loc[~data.bill_mask(prices)]
-        needs_terms = ("maturity_date" not in prices or prices.maturity_date.isna().any()
-                       or not coupons.empty and ("coupon_pct" not in coupons or coupons.coupon_pct.isna().any()))
-        with st.expander("Bond terms", expanded=needs_terms):
-            term_files = source_files("terms", True, st, "Terms and dated issue characteristics")
-            if term_files:
-                term_tables, term_settings = source_tables("terms", term_files)
-                if set(tables).intersection(term_tables):
-                    raise ValueError("Choose separate sources for prices and bond terms.")
-                terms = bond_inputs("terms", term_tables, term_settings, terms=True)
-        if not market:
-            bond_preview(area, prices, selected)
-            raise ValueError("Choose the market convention in Edit data.")
-        contracts = mapped_bonds(terms, asof) if terms else None
-        frame = data.prepare_bonds(prices, market, terms=contracts)
-        source = data.bond_history(frame, {col: col for col in frame}, market, None, market, start, asof)
+def bond_sources(files, summary, preview):
+    tables, settings = source_tables("curve", files)
+    with preview:
+        selected, area = source_preview("curve", tables)
+    st.dataframe(tables[selected].head(5).rename_axis("Raw row"), row_height=28,
+                 alt="Raw bond data before mapping and unit conversion")
+    market_area = st.container()
+    st.markdown("**Column mapping**")
+    inputs = bond_inputs("curve", tables, settings)
+    suggested = None
+    try:
+        start, asof, mode = source_period(bonds=inputs)
+        prices = mapped_bonds(inputs, asof, start)
+        _, eligible, _ = data.bond_sample(prices, start, asof)
+        prices = prices.loc[eligible].copy()
+        if "market" in prices and prices.market.notna().any():
+            suggested = data.bond_market(prices[["market"]], None, None, None)[2]
+    finally:
+        with market_area:
+            market = choice("Market convention", list(curves.FREQUENCY), suggested, "curve_market", "Choose a market")
+    settlement_dates(prices)
+    terms = {}
+    coupons = prices.loc[~data.bill_mask(prices)]
+    needs_terms = ("maturity_date" not in prices or prices.maturity_date.isna().any()
+                   or not coupons.empty and ("coupon_pct" not in coupons or coupons.coupon_pct.isna().any()))
+    with st.expander("Bond terms", expanded=needs_terms):
+        term_files = source_files("terms", label="Terms and dated issue characteristics")
+        if term_files:
+            term_tables, term_settings = source_tables("terms", term_files)
+            if set(tables).intersection(term_tables):
+                raise ValueError("Choose separate sources for prices and bond terms.")
+            terms = bond_inputs("terms", term_tables, term_settings, terms=True)
+    if not market:
+        bond_preview(area, prices, selected)
+        raise ValueError("Choose the market convention in Edit data.")
+    contracts = mapped_bonds(terms, asof) if terms else None
+    frame = data.prepare_bonds(prices, market, terms=contracts)
+    source = data.bond_history(frame, {col: col for col in frame}, market, None, market, start, asof)
     history = source["history"]
     dates = pd.DatetimeIndex(history)
     frequency, weekly = sampling(data.source_frequency(dates), "book") if len(dates) > 1 else ("", False)
@@ -880,8 +866,8 @@ def bond_sources():
     conventions = [k.split("_")[0].capitalize() for k in ("clean_price", "dirty_price")
                    if k in sample and sample[k].notna().any()]
     basis = " / ".join(conventions) + " per 100" if conventions else "Bill yields"
-    summary.caption(f"{market} · {source['currency']} · {basis} · {dates.min():%Y-%m-%d} to "
-                    f"{dates.max():%Y-%m-%d} · {len(dates):,} dates · {sample.issue_id.nunique():,} issues")
+    summary.caption(f"{market} · {source['currency']} · {basis}  \n{short_dates(dates.min(), dates.max())} · "
+                    f"{len(dates):,} dates · {sample.issue_id.nunique():,} issues")
     failures = {d: msg for d, msg in history.items() if isinstance(msg, str)}
     retrospective = bool(data.valuation_timing(sample, source["asof"]))
     with st.expander("Source details", expanded=bool(failures)):
@@ -911,6 +897,30 @@ def bond_sources():
 DEFAULT_YEARS = [2, 5, 7, 10]
 
 
+def source_section(key, files, area, instruments=None):
+    problem = key + "_problem"
+    if not files and (key == "curve" or state.get("curve_files")):
+        state.pop(key + "_market", None)
+        state.pop(problem, None)
+        return
+    summary = area.container(gap=None)
+    preview = area.container()
+    try:
+        with area.expander("Edit data", expanded=state.get(problem, False)):
+            if key == "curve":
+                source = bond_sources(files, summary, preview)
+            else:
+                source = pca_sources(files, summary, preview, instruments)
+    except (OSError, ValueError) as exc:
+        if not state.get(problem):
+            state[problem] = True
+            st.rerun()
+        preview.warning(str(exc))
+        return
+    state.pop(problem, None)
+    return source
+
+
 def show_sources():
     override = state.get("pca_asof")
     state.effective_cutoff = pd.Timestamp(override) if override else None
@@ -919,22 +929,16 @@ def show_sources():
     state.pop("curve_compare", None)
     state.pop("gsw_input", None)
     state.daily_input = False
-    load_bonds()
-    with st.expander("External curve (optional)"):
-        panel = pca_sources()
-        if "gsw_input" in state:
-            try:
-                parameter_history(state.get("curve_years") or DEFAULT_YEARS)
-            except ValueError as exc:
-                st.warning(str(exc))
-    for ref in state.references.values():
-        levels = ref["levels"]
-        units = f"Betas in {ref['units'][0]}" if "direct" in ref else ", ".join(dict.fromkeys(ref["units"]))
-        if not levels.empty:
-            st.caption(f"{ref['provider']} · {ref['kind'] or 'Convention unspecified'} · {units} · "
-                       f"{levels.index.min():%Y-%m-%d} to {levels.index.max():%Y-%m-%d} · {len(levels):,} dates · "
-                       + ", ".join(map(tenor, levels.columns)))
-    if state.get("pca_files") or state.get("curve_files"):
+    left, right = st.columns(2)
+    with left:
+        bonds = source_files("curve", label="**Bond prices**")
+    with right:
+        external = source_files("pca", label="**External curve (optional)**")
+    instruments = st.container()
+    left, right = st.columns(2) if bonds and external else (st, st)
+    load_bonds(source_section("curve", bonds, left))
+    panel = source_section("pca", external, right, instruments)
+    if bonds or external:
         analysis_period()
     active = state.get("panel", {})
     if panel and panel["market"] != "Yield curve":
@@ -963,17 +967,8 @@ def clear_curves():
               "issue_fit_", "valuation_issue", "bond_analysis")
 
 
-def load_bonds():
+def load_bonds(source):
     previous = state.get("curve_source", {})
-    try:
-        source = bond_sources()
-        state.edit_problem = False
-    except (OSError, ValueError) as exc:
-        if not state.get("edit_problem"):
-            state.edit_problem = True
-            st.rerun()
-        st.warning(str(exc))
-        source = None
     if not previous and not source:
         return
     if not source or previous.get("identity") != source["identity"]:
@@ -3210,7 +3205,7 @@ def supplied_issues(market, day, cutoff):
         basis = st.selectbox("Valuation basis", ["Issue-adjusted", "Curve-only"], key="bond_basis", **settings)
         unit = st.selectbox("Supplied yield unit", ["Percent", "Decimal", "bp"], key="bond_unit", **settings)
     with st.expander("Valuation file"):
-        files = source_files("valuations", True, st)
+        files = source_files("valuations")
         if files:
             frame, _ = source_tables("valuations", files)
             source_preview("valuations", frame)
@@ -4151,7 +4146,7 @@ def time_ready(values):
 
 def files_changed(digests):
     try:
-        return any(data.sha256(read_source(name)).hexdigest() != digest for name, digest in digests.items())
+        return any(data.sha256(data.read_local(name)).hexdigest() != digest for name, digest in digests.items())
     except (OSError, ValueError):
         return True
 
@@ -4275,7 +4270,7 @@ def next_page():
 st.set_page_config(page_title="Relative Value · PCA & Mean Reversion", layout="wide")
 page = state.setdefault("page", "sources")
 refresh_inputs()
-with st.container(width=1050):
+with st.container(width="stretch" if page == "sources" else 1050):
     header()
     context = st.container()
     reason = screen() if "confirmed" in state else None
