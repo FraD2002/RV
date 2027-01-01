@@ -80,6 +80,17 @@ def issue_history(history, ids, entry, weekly=False):
     return lines.where(np.isfinite(lines))
 
 
+def issue_horizon(entry, maturity, frequency):
+    """Whole observation steps strictly before redemption, using the issue forecast calendar."""
+    if frequency == "Daily":
+        return int(np.busday_count((entry + pd.Timedelta(days=1)).date(), maturity.date()))
+    if frequency == "Weekly":
+        return ((maturity - entry).days - 1) // 7
+    months = (maturity.year - entry.year) * 12 + maturity.month - entry.month
+    steps = months // (12 // data.FREQUENCIES[frequency])
+    return steps - int(carry_date(entry, steps, frequency) >= maturity)
+
+
 def issue_stats(lines, bonds, frequency, steps=None, direction=None):
     """Descriptive evidence uses all valid dates. An OU fit needs consecutive observations."""
     result = pd.DataFrame(dict(count=lines.count(), current=lines.iloc[-1], mean=lines.mean(), sd=lines.std()))
@@ -104,8 +115,8 @@ def issue_stats(lines, bonds, frequency, steps=None, direction=None):
                 continue
             if not np.isfinite(steps) or steps < 1 or steps != int(steps):
                 raise ValueError("Choose a positive whole number of observations.")
-            end = entry + pd.offsets.BDay(steps) if frequency == "Daily" else carry_date(entry, steps, frequency)
-            if pd.isna(maturities.loc[issue]) or end >= maturities.loc[issue]:
+            maturity = maturities.loc[issue]
+            if pd.isna(maturity) or steps > issue_horizon(entry, maturity, frequency):
                 raise ValueError("Forecast reaches redemption.")
             values, _ = models.conditional_distributions(fit, x.iloc[-1], steps)
             result.at[issue, "change"] = values["change"][0]
