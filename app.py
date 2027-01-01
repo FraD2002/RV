@@ -1,4 +1,9 @@
-"""Relative value · Principal components, position analysis and implementation."""
+"""Relative value · Principal components, position analysis and implementation.
+
+Bond RV uses Chapter 8 issue valuations as inputs to Chapter 2. Screening with
+ADF and KPSS, gating the fit and freezing normalized cash BPVs are choices of
+this dashboard. Each basket is tested and modelled on its own joint history.
+"""
 
 from datetime import date
 from itertools import combinations
@@ -35,6 +40,9 @@ PAGES = {
     "valuation_history": ("Bond Relative Value", "Valuation History",
         "Compare selected issues through the quote date or inspect one issue. "
         "The fitted equilibrium can differ from zero. Only a stationarity pass opens model diagnostics."),
+    "rv_trade": ("Bond Relative Value", "Trade Construction",
+        "Set the side and cash BPV for each issue. Entry BPVs fix the weights. The combined residual needs "
+        "its own stationarity tests and diagnostics, even if each issue passes independently."),
     "structure": ("Principal Component Analysis", "Factor Structure",
         "See how much variation each component explains and how each maturity responds to it. "
         "Decide which movements have an economic interpretation."),
@@ -82,6 +90,9 @@ PAGES = {
         "Compare issues near each target maturity, size the chosen bonds using observed BPVs and estimate "
         "dirty price change, coupons and funding under an unchanged curve. Issue forecasts are separate "
         "from the constant-maturity portfolio model."),
+    "rv_carry": ("Trade Implementation", "Carry & Financing",
+        "Estimate cash flows on the confirmed holdings under an unchanged curve. Funding and costs depend "
+        "on your trading terms. Residual convergence is a separate estimate."),
     "execution": ("Trade Implementation", "Execution Strategies",
         "Evaluate the direction, size and exit rules you choose. Compare the result with holding "
         "the same side to the horizon."),
@@ -841,9 +852,9 @@ def bond_sources(files, summary, preview):
     suggested = None
     try:
         start, asof, mode = source_period(bonds=inputs)
-        prices = mapped_bonds(inputs, asof, start)
-        _, eligible, _ = data.bond_sample(prices, start, asof)
-        prices = prices.loc[eligible].copy()
+        all_prices = mapped_bonds(inputs, asof, start)
+        _, eligible, _ = data.bond_sample(all_prices, start, asof)
+        prices = all_prices.loc[eligible].copy()
         if "market" in prices and prices.market.notna().any():
             suggested = data.bond_market(prices[["market"]], None, None, None)[2]
     finally:
@@ -900,7 +911,7 @@ def bond_sources(files, summary, preview):
                      opts["date_format"], opts["decimal"], opts["coupon_unit"], opts["price_basis"])
                     for name, (_, opts) in mapped.items())
     identity = (columns, source["digest"], source["market"], source["issuer"], source["currency"], start, asof)
-    return dict(source, identity=identity, digests=digests, start=start, mode=mode,
+    return dict(source, identity=identity, digests=digests, start=start, mode=mode, evaluation=(all_prices, contracts),
                 retrospective=retrospective, frequency=frequency, weekly=weekly)
 
 
@@ -1500,10 +1511,7 @@ def clear_passage():
     clear_execution()
 
 
-def clear_results(issue=False):
-    if issue:
-        drop_keys("rv_ou_fit", "rv_ou_passage_", "rv_ou_simulation", "rv_ou_refit_", "rv_ou_parameter")
-        return
+def clear_results():
     change_direction(False)
     drop_keys("passage_")
     for key in ("fit", "simulation", "simulations", "parameter", "refit_seed", "pc_overlay",
@@ -1533,8 +1541,8 @@ def pca_period(levels, mode):
 
 
 def title(key):
-    if key == "spread" and issue_research:
-        return "Yield Residual"
+    if key == "diagnostics" and issue_research:
+        return "Model Diagnostics"
     if key == "maturities" and not state.get("panel", {}).get("ordered", True):
         return "Asset Selection"
     return PAGES[key][1]
@@ -1544,9 +1552,13 @@ def header():
     _, _, help_text = PAGES[page]
     if issue_research:
         help_text = {
-            "spread": "Test this issue’s yield residual for stationarity. A pass cannot establish future convergence.",
+            "diagnostics": "Check the active residual's empirical changes and dispersion. A stationarity pass "
+                           "does not establish that the combined residual follows an OU process.",
             "precision": "Assess uncertainty by simulating and refitting residual histories under the fitted OU model.",
-            "distributions": "Inspect the projected yield residual and its uncertainty before redemption.",
+            "distributions": "Inspect residual forecasts before redemption. Residual Sharpe measures convergence "
+                             "only. Outright curve risk, carry, financing and costs can change the cash result.",
+            "execution": "Compare holding with exits chosen at entry. Simulations use residual levels on "
+                         "observation dates. Later prices are indicative marks for evaluation only.",
         }.get(page, help_text.replace("spread levels", "residual levels"))
     panel = state.get("panel", {})
     if panel.get("mode") == "Changes":
@@ -1586,12 +1598,14 @@ def position_label(draft):
 
 
 def context_line():
-    if issue_research and page not in RV_PAGES and page not in ("sources", "curves"):
+    if issue_research:
+        if page not in RESEARCH | {"rv_carry"} or "rv_sample" not in state:
+            return
         sample = state.rv_sample
         method = method_label(state.curve_result["settings"][-1], state.curve_source)
-        files = state.curve_files
-        source = files[0] if len(files) == 1 else f"{files[0]} + {len(files) - 1} more"
-        st.caption(f"{state.curve_source['market']} · {source} · {method} · {sample.name} · {YIELD_RESIDUAL} · "
+        position = active_trade()
+        label = trade_formula(position) if position else f"{sample.name} · Issue research"
+        st.caption(f"{state.curve_source['market']} · {method} · {label} · {YIELD_RESIDUAL} · "
                    f"{sample.attrs['frequency']} · {period(sample)}")
         return
     if page in RV_PAGES or page in ("sources", "curves", "bonds") or "panel" not in state:
@@ -1630,7 +1644,9 @@ def context_line():
 
 
 def in_route(key):
-    return PAGES[key][0] in ("Data", "Mean Reversion") or (key in RV_PAGES) == issue_research
+    if key in ("sources", "curves") or key in RESEARCH:
+        return True
+    return (key in RV_PAGES or key in ("rv_trade", "rv_carry")) == issue_research
 
 
 def locked(key, reason):
@@ -1640,18 +1656,27 @@ def locked(key, reason):
         return None
     if key == "curves":
         return None if "curve_source" in state or state.get("references") else "Select a reference or bond prices on Sources."
-    if key in RV_PAGES:
+    if key == "rv_trade" and not state.get("rv_ids"):
+        return "Choose Build trade on Valuation History."
+    if key in RV_PAGES or key == "rv_trade":
         return valuation_problem()
-    if key == "spread" or key in RESEARCH:
+    if key in RESEARCH or key in ("spread", "rv_carry"):
         if issue_research:
-            reason = state.get("rv_ou_tests", {}).get("reason")
-        if issue_research and "rv_sample" not in state:
-            return "Inspect an issue with consecutive independent valuations on Valuation History."
-        if not issue_research and "confirmed" not in state:
-            return "Confirm a spread on Hedge Stability."
-        if key in RESEARCH and reason:
-            return title("spread") + " · " + reason
-        if key in FIT_PAGES and model_key("fit") not in state:
+            if key in ("rv_carry", "execution") and not active_trade():
+                return "Confirm a position on Trade Construction."
+            if "rv_sample" not in state:
+                return "Analyse an issue or confirm a position first."
+            reason = state.rv_ou_tests["reason"]
+            if reason:
+                return reason
+            if key in ("rv_carry", "execution") and not rv_steps(state.rv_sample):
+                return "Choose a forecast horizon before redemption on Rich/Cheap Analysis."
+        else:
+            if "confirmed" not in state:
+                return "Confirm a spread on Hedge Stability."
+            if key in RESEARCH and reason:
+                return title("spread") + " · " + reason
+        if key in FIT_PAGES | {"rv_carry"} and model_key("fit") not in state:
             return "Fit OU on OU Estimation."
         if issue_research and key in ("distributions", "passage") and state.rv_sample.attrs["limit"] < 1:
             return "The next observation would reach or pass redemption."
@@ -1752,10 +1777,10 @@ def show_changes(series):
     return changes
 
 
-def show_spread(series, tests, evidence, reason):
+def show_spread(series, tests, reason):
     plot_history(series)
     st.text(diagnostics.summary(series))
-    if not issue_research and state.confirmed["external"]:
+    if state.confirmed["external"]:
         st.caption("Ordinary ADF reference distributions on estimated residuals do not give a formal "
                    "Engle–Granger test.")
     show_stationarity(tests["levels"], "Levels")
@@ -1763,6 +1788,10 @@ def show_spread(series, tests, evidence, reason):
         st.warning(reason)
     else:
         st.text("Eligible for mean reversion analysis.")
+    show_differences(series, tests)
+
+
+def show_differences(series, tests):
     with st.expander("First differences", key=model_key("differences"),
                      on_change="rerun" if issue_research else "ignore") as view:
         if issue_research and not view.open:
@@ -1775,25 +1804,24 @@ def show_spread(series, tests, evidence, reason):
         support, explanation = diagnostics.joint_stationarity(*differences)
         st.caption(explanation)
         st.subheader("Order of integration")
-        st.text(diagnostics.integration_order(evidence, support))
+        st.text(diagnostics.integration_order(tests["evidence"], support))
 
 
-def screen(series, source=None):
+def screen(series, source):
     identity = source, diagnostics.STATIONARITY_SPECIFICATION
-    key = model_key("tests")
-    if not issue_research and (state.get(key, {}).get("identity") != identity or "reason" not in state[key]):
+    if state.get("tests", {}).get("identity") != identity:
         if page in ("factors", "idea", "maturities"):
             return "Review the confirmed position on Spread."
         clear_results()
-        state[key] = dict(identity=identity, **diagnostics.level_tests(series))
-    tests = state[key]
+        state.tests = dict(identity=identity, **diagnostics.level_tests(series))
+    tests = state.tests
     reason = tests["reason"]
-    if not issue_research and not time_ready(series):
+    if not time_ready(series):
         reason = "Check the frequency and gaps on Sources."
-    if reason and model_key("fit") in state:
-        clear_results(issue_research)
+    if reason and "fit" in state:
+        clear_results()
     if page == "spread":
-        show_spread(series, tests, tests["evidence"], reason)
+        show_spread(series, tests, reason)
     return reason
 
 
@@ -3114,8 +3142,18 @@ def show_parameters(series, fit, summary=None):
 def show_estimate(series):
     key = model_key("fit")
     st.latex(r"dX_t=\kappa(\mu-X_t)\,dt+\sigma\,dW_t")
-    if st.button("Fit OU", key="estimate", type="primary"):
-        clear_results(issue_research)
+    if issue_research:
+        fits = state.rv_analysis["fits"]
+        identity = state.rv_model
+        if identity not in fits and st.button("Fit OU", key="estimate", type="primary"):
+            try:
+                fits[identity] = state[key] = models.fit_ou(series)
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+                fits[identity] = str(exc)
+        if isinstance(fits.get(identity), str):
+            st.warning(f"OU fit unavailable · {fits[identity]}")
+    elif st.button("Fit OU", key="estimate", type="primary"):
+        clear_results()
         try:
             state[key] = models.fit_ou(series)
         except (ValueError, ArithmeticError) as exc:
@@ -3225,6 +3263,171 @@ def supplied_issues(market, day, cutoff):
     return history, data.source_frequency(pd.DatetimeIndex(history)), False, version
 
 
+def show_rv_trade(ids, bonds, lines, stats, day, clock, currency, horizon):
+    """Keep edits by issue ID while updating face and achieved BPV in the same grid."""
+    rows = bonds.loc[ids]
+    st.caption(f"Quote {day:%d %b %Y} · {currency} · Horizon {horizon or 'unavailable'}")
+    table = pd.DataFrame({"Issue ID": ids, "Maturity": rows.maturity_date.dt.date, "Status": rows.status,
+                          "Suggested": stats.loc[ids, "suggested"]})
+    editable = ["Side", "Target BPV"]
+    table["Side"] = pd.Series(index=rows.index, dtype="str")
+    table["Target BPV"] = np.nan
+    if "rv_edit_draft" in state:
+        table[editable] = state.rv_edit_draft
+    for i, changes in state.get("rv_edit_table", {}).get("edited_rows", {}).items():
+        for field in changes.keys() & set(editable):
+            table.at[ids[i], field] = changes[field]
+    with st.container(horizontal=True, vertical_alignment="bottom"):
+        suggested = table.Suggested.isin(["Buy", "Sell"])
+        if st.button("Apply suggestions", key="rv_edit_apply", disabled=not suggested.any()):
+            table.loc[suggested, "Side"] = table.loc[suggested, "Suggested"]
+            state.pop("rv_edit_table", None)
+        switch = len(ids) == 2 and set(table.Side) == {"Buy", "Sell"}
+        common = switch and st.checkbox("Equal BPV", value=table["Target BPV"].nunique() <= 1,
+                                        key="rv_edit_equal", persist_state="session")
+        if common:
+            target = table["Target BPV"].dropna()
+            amount = st.number_input(f"BPV per leg ({currency})", min_value=0., width=190,
+                                     value=None if target.empty else float(target.iloc[0]),
+                                     key="rv_edit_amount", persist_state="session")
+            table["Target BPV"] = np.nan if amount is None else amount
+    state.rv_edit_draft = table[editable].copy()
+    grid = st.container()
+    with st.expander("Lot rounding"), st.container(horizontal=True):
+        lots = [st.number_input(f"Face lot · {i}", value=None, key=f"rv_edit_lot_{i}", persist_state="session")
+                for i in ids]
+    table[["Signed face", "Achieved BPV"]] = np.nan
+    position = None
+    try:
+        position = pca.residual_position(rows, lines, day, clock, currency, table.Side, table["Target BPV"], lots)
+        legs = position["legs"]
+        table["Signed face"], table["Achieved BPV"] = legs.face, legs.signed_bpv
+    except ValueError as exc:
+        st.caption(str(exc))
+    colors = {"Buy": "color: #137066", "Sell": "color: #a33e36"}
+    grid.data_editor(table.style.map(colors.get, subset=["Suggested"]), key="rv_edit_table", hide_index=True,
+                     disabled=table.columns.difference(editable).tolist(), placeholder="—",
+                     column_config={"Side": st.column_config.SelectboxColumn(options=["Buy", "Sell"]),
+                                    "Target BPV": st.column_config.NumberColumn(min_value=0., format="%.2f", disabled=common),
+                                    "Signed face": st.column_config.NumberColumn(format="%,.2f"),
+                                    "Achieved BPV": st.column_config.NumberColumn(format="%+.2f")},
+                     alt="Choose sides and target BPVs to review signed face amounts and achieved BPVs")
+    opposite = table.index[suggested & table.Side.notna() & table.Side.ne(table.Suggested)]
+    if len(opposite):
+        st.caption("Opposite to the residual forecast · " + ", ".join(opposite))
+    if position:
+        kind = "Outright holding" if len(ids) == 1 else "Bond switch" if switch else "Portfolio"
+        net = legs.signed_bpv.sum()
+        st.markdown(f"**{kind}** · Net BPV {net:+,.2f} {currency}/bp")
+        if net:
+            st.caption("The position retains exposure to a parallel rate shift.")
+        else:
+            st.caption("A small parallel rate shift is offset to first order. Slope, curvature and issue risk remain.")
+    return position
+
+
+def change_rv_horizon():
+    drop_keys("rv_cash_", "rv_exit_")
+
+
+def active_trade():
+    return None if state.get("rv_research") else state.get("rv_position")
+
+
+def activate_rv(series, identity):
+    """The curve, cutoff and clock own the cache. Only signed relative weights identify a basket within it."""
+    cache = state.rv_analysis
+    if identity != state.get("rv_model"):
+        drop_keys("rv_ou_", "rv_exit_result")
+    if identity not in cache["tests"]:
+        cache["tests"][identity] = diagnostics.level_tests(series, issue_frequency=series.attrs["frequency"])
+    state.rv_model, state.rv_sample = identity, series
+    state.rv_ou_tests = cache["tests"][identity]
+    fit = cache["fits"].get(identity)
+    if isinstance(fit, dict):
+        state.rv_ou_fit = fit
+
+
+def analyse_issue(issue):
+    clock = "Weekly" if state.curve_source["weekly"] else state.curve_source["frequency"]
+    day = valuation_date()
+    bonds = rv_bonds(state.curve_result["history"][day]["bonds"])
+    sample = pca.issue_sample(state.rv_analysis["lines"][issue], clock).copy()
+    sample.attrs.update(unit="bp", frequency=clock, limit=pca.issue_horizon(day, bonds.at[issue, "maturity_date"], clock))
+    activate_rv(sample, issue)
+    state.rv_research = True
+    state.page = "diagnostics"
+
+
+def clear_rv_position():
+    drop_keys("rv_position", "rv_sample", "rv_model", "rv_research", "rv_ou_")
+    change_rv_horizon()
+
+
+def build_trade(ids):
+    if set(ids) != set(state.get("rv_ids", [])):
+        clear_rv_position()
+        drop_keys("rv_edit_")
+        state.rv_ids = list(ids)
+    state.page = "rv_trade"
+
+
+def trade_formula(position):
+    legs = position["legs"]
+    if len(legs) == 1:
+        return ("Buy " if position["direction"] < 0 else "Sell ") + legs.index[0]
+    terms = []
+    for issue, w in position["weights"].items():
+        sign = "− " if w < 0 else "+ " if terms else ""
+        coefficient = "" if abs(w) == 1 else f"{abs(w):.8g} × "
+        terms.append(f"{sign}{coefficient}r({issue})")
+    return "S = " + " ".join(terms)
+
+
+def construct_trade():
+    ids, day = state.rv_ids, valuation_date()
+    source, history = state.curve_source, state.curve_result["history"]
+    bonds = rv_bonds(history[day]["bonds"])
+    clock = "Weekly" if source["weekly"] else source["frequency"]
+    lines, stats, horizon = issue_estimates(history, day, clock, state.rv_analysis, ids, None, "rv_horizon")
+    draft = show_rv_trade(ids, bonds, lines, stats, day, clock, source["currency"], horizon)
+    position = state.get("rv_position")
+    if position and (not draft or not draft["legs"].face.equals(position["legs"].face)):
+        if draft and draft["weights"].equals(position["weights"]):
+            # A change in scale affects cash, but leaves the residual paths intact.
+            drop_keys("rv_position", "rv_sample")
+            change_rv_horizon()
+        else:
+            clear_rv_position()
+        position = None
+    with st.container(horizontal=True):
+        st.button("Back to Valuation History", key="rv_review", on_click=state.update, kwargs={"page": "valuation_history"})
+        confirm = st.button("Confirm position", key="rv_confirm", type="primary", disabled=draft is None or bool(position))
+    if confirm:
+        state.rv_position = position = draft
+    if not position:
+        return
+    state.rv_research = False
+    series = position["series"]
+    # A single issue retains its own level and fit on both sides.
+    identity = ids[0] if len(ids) == 1 else tuple(position["weights"].sort_index().items())
+    activate_rv(series, identity)
+    tests = state.rv_ou_tests
+    st.markdown(f"**{trade_formula(position)}**")
+    if len(ids) > 1:
+        st.caption(f"One bp lower is approximately {position['currency']} {position['scale']:,.2f} of convergence gain.")
+        dated_chart(series.to_frame(), "Combined residual (bp)", "rv_combined", frequency=clock, selected=day)
+        st.caption(f"{period(series)} · Current {series.iloc[-1]:+.3f} bp · Sample mean {series.mean():+.3f} bp")
+        if clock == "Weekly" and day.day_of_week != 4:
+            st.caption("Partial final week · Through the selected quote date.")
+        show_stationarity(tests["levels"], "Combined residual")
+    if tests["reason"]:
+        st.warning(f"{tests['label']} · {tests['reason']}")
+    else:
+        st.caption("Stationarity · Pass")
+        forward("diagnostics")
+
+
 def fitted_issues(panel, market, day):
     """Keep the original cross-section and curve, independent of the inspection dates."""
     source = state.get("curve_source")
@@ -3290,6 +3493,13 @@ def valued(bonds):
     return np.isfinite(bonds.fitted_price) & np.isfinite(bonds.spread_bp)
 
 
+def rv_bonds(entry):
+    bonds = entry.loc[valued(entry)].set_index("issue_id")
+    bonds["status"] = np.select([~bonds.independent, bonds.spread_bp > 0, bonds.spread_bp < 0],
+                                ["Mechanically fitted", "Cheap", "Rich"], default="At fitted value")
+    return bonds
+
+
 def valuation_problem():
     if "curve_result" not in state:
         return "Fit a curve to bond prices first."
@@ -3302,7 +3512,7 @@ def valuation_problem():
 
 
 def issue_estimates(history, day, clock, cache, requested, area, key):
-    """Cache independent residuals and unit-buy estimates shared by both issue comparisons."""
+    """Cache the observed sample separately from its horizon-specific forecasts."""
     entry = history[day]["bonds"]
     if "lines" not in cache:
         cache["lines"] = pca.issue_history(history, entry.issue_id, day, clock == "Weekly")
@@ -3312,24 +3522,34 @@ def issue_estimates(history, day, clock, cache, requested, area, key):
     if options:
         default = "2W" if "2W" in options else next(iter(options))
         if area is None:
-            horizon = state.get(key, default)
+            horizon = state.setdefault(key, default)
         else:
             horizon = area.selectbox("Issue forecast horizon", list(options), index=list(options).index(default),
-                                     key=key, persist_state="session", width=220)
+                                     key=key, persist_state="session", width=220,
+                                     on_change=change_rv_horizon if issue_research else None)
     steps = options.get(horizon)
-    eligible = None
-    if issue_research:
-        tests = cache.setdefault("tests", {})
-        for issue in requested:
-            if issue not in tests:
+    fits = cache.setdefault("fits", {})
+    base = cache.get(None, pd.DataFrame())
+    missing = [i for i in requested if i not in base.index]
+    if missing:
+        eligible = None
+        if issue_research:
+            tests = cache.setdefault("tests", {})
+            for issue in missing:
                 tests[issue] = diagnostics.level_tests(lines[issue], issue_frequency=clock)
-        eligible = {i for i in requested if tests[i]["label"] == "Pass"}
+            eligible = {i for i in missing if tests[i]["label"] == "Pass"}
+        calculated = pca.issue_stats(lines[missing], entry, clock, eligible=eligible, fits=fits)
+        if issue_research:
+            calculated["stationarity"] = [tests[i]["label"] for i in missing]
+            calculated["suggested"] = ""
+        base = cache[None] = pd.concat([base, calculated])
     stats = cache.get(steps, pd.DataFrame())
     missing = [i for i in requested if i not in stats.index]
     if missing:
-        calculated = pca.issue_stats(lines[missing], entry, clock, steps, direction=1, eligible=eligible)
+        calculated = pca.issue_forecasts(base.loc[missing], fits, entry, day, clock, steps, direction=1)
         if issue_research:
-            calculated["stationarity"] = [tests[i]["label"] for i in missing]
+            change = calculated.change
+            calculated["suggested"] = np.select([change < 0, change > 0], ["Buy", "Sell"], default="")
         stats = cache[steps] = pd.concat([stats, calculated])
     return lines, stats, horizon
 
@@ -3341,25 +3561,26 @@ def issue_table(bonds, stats, clock, horizon, *, compare=False):
     table["Z-score"] = stats.z
     table["Stationarity"] = stats.stationarity
     half = f"Half-life ({PERIODS[clock]})" if clock else "Half-life"
-    sharpe = "Gross Sharpe · Long bond" + (f" · {horizon}" if horizon else "")
-    table[half], table[sharpe] = stats.half_life, stats.sharpe
-    if compare:
-        table = table.drop(columns=["Maturity", "Status"])
-    else:
+    sharpe = "Residual Sharpe" + (f" · {horizon}" if horizon else "")
+    table["Suggested side"] = stats.suggested
+    table[sharpe] = stats.sharpe * stats.suggested.map({"Buy": 1, "Sell": -1})
+    table[half] = stats.half_life
+    if not compare:
         table = filter_issues(table)
     colors = {"Rich": "color: #a33e36", "Cheap": "color: #137066", "Pass": "color: #137066",
               "Fail": "color: #a33e36", "Inconclusive": "color: #85610e", "Unavailable": "color: #66717c"}
-    colored = ["Stationarity"] if compare else ["Status", "Stationarity"]
-    display = table.rename_axis("Issue ID").reset_index().style.map(colors.get, subset=colored)
-    formats = {k: st.column_config.NumberColumn(format="%.2f") for k in ("Z-score", half, sharpe)}
+    display = table.rename_axis("Issue ID").reset_index().style.map(colors.get, subset=["Status", "Stationarity"])
+    formats = {k: st.column_config.NumberColumn(format="%.2f") for k in ("Z-score", half)}
+    formats[sharpe] = st.column_config.NumberColumn(format="%.2f", help=(
+        "Expected gain from convergence divided by its forecast standard deviation for the suggested side. "
+        "Excludes curve moves, carry, financing and trading costs."))
     formats["Maturity"] = st.column_config.DateColumn(format="YYYY-MM-DD")
     formats[YIELD_RESIDUAL] = st.column_config.NumberColumn(format="%.3f")
-    if not compare:
-        formats["Stationarity"] = st.column_config.TextColumn(help=(
-            "ADF and KPSS test each issue individually at 5%. Screening many bonds can produce false positives. "
-            "A pass does not establish profitable convergence."))
+    formats["Stationarity"] = st.column_config.TextColumn(help=(
+        "ADF and KPSS test each issue individually at 5%. Screening many bonds can produce false positives. "
+        "A pass does not establish profitable convergence."))
     options = dict(column_config=formats, hide_index=True, row_height=28, placeholder="—",
-                   alt="Current issue valuations and historical estimates for a long bond")
+                   alt="Current issue valuations, stationarity and residual forecasts for the suggested sides")
     if compare:
         st.dataframe(display, key="rv_compare_table", **options)
         return
@@ -3389,22 +3610,20 @@ def filter_issues(table):
 
 
 def view_issue(issue):
-    if issue != state.get("rv_issue"):
-        drop_keys("rv_ou_", "rv_sample")
-        state.rv_issue = issue
+    state.rv_issue = issue
     state.page = "valuation_history"
 
 
 def rich_cheap_table(display, visible, options):
     selected = state.rv_selected
+    hidden = [i for i in selected if i not in visible]
 
     def select():
         # Streamlit reports original row positions even when the browser has sorted the table.
         rows = state.rv_table["selection"]["rows"]
-        hidden = [i for i in selected if i not in visible]
         state.rv_selected = hidden + list(visible.take(rows))
         if state.get("rv_issue") not in state.rv_selected:
-            drop_keys("rv_issue", "rv_sample", "rv_ou_")
+            state.pop("rv_issue", None)
 
     checked = np.flatnonzero(visible.isin(selected)).tolist()
     if "rv_table" not in state or state.rv_table["selection"]["rows"] != checked:
@@ -3417,9 +3636,9 @@ def rich_cheap_table(display, visible, options):
                   args=(selected[0] if count == 1 else None,))
         if count:
             st.button("Clear selection", key="rv_clear", type="tertiary", on_click=drop_keys,
-                      args=("rv_selected", "rv_issue", "rv_sample", "rv_ou_"))
-        if count > len(checked):
-            st.caption(f"Hidden by filters · {count - len(checked)} selected")
+                      args=("rv_selected", "rv_issue"))
+        if hidden:
+            st.caption(f"Hidden by filters · {len(hidden)} selected · {', '.join(hidden)}")
 
 
 def coefficient_history(history, dates, clock):
@@ -3439,9 +3658,7 @@ def coefficient_history(history, dates, clock):
 def show_bond_value():
     source, result, day = state.curve_source, state.curve_result, valuation_date()
     history = result["history"]
-    entry = history[day]["bonds"]
-    bonds = entry.loc[valued(entry)].set_index("issue_id")
-    bonds.loc[~bonds.independent, "status"] = "Mechanically fitted"
+    bonds = rv_bonds(history[day]["bonds"])
     clock = "Weekly" if source["weekly"] else source["frequency"]
     cache = state.setdefault("rv_analysis", {"spec": diagnostics.STATIONARITY_SPECIFICATION})
     selected = state.rv_selected = [i for i in state.get("rv_selected", []) if i in bonds.index]
@@ -3454,34 +3671,39 @@ def show_bond_value():
     comparing = len(selected) > 1
     issue = st.selectbox("Issue ID", selected if comparing else sorted(bonds.index), index=None, key="rv_issue",
                          placeholder="Inspect one of the selected issues" if comparing else "Select an issue",
-                         persist_state="session", on_change=drop_keys, args=("rv_ou_", "rv_sample"))
+                         persist_state="session")
     requested = [issue] if issue else selected if comparing else []
     lines, stats, horizon = issue_estimates(history, day, clock, cache, requested, None, "rv_horizon")
     if issue:
         bond = bonds.loc[issue]
         coupon = f" · {bond.coupon_pct:g}%" if pd.notna(bond.coupon_pct) else ""
         st.caption(f"{issue}{coupon} · Maturity {bond.maturity_date:%Y-%m-%d} · Quote {day:%Y-%m-%d} · {bond.status}")
-        line = lines[issue]
-        tests = state.rv_ou_tests = cache["tests"][issue]
+        line = lines.loc[lines[issue].first_valid_index():, issue].copy()
+        line.attrs.update(unit="bp", frequency=clock)
+        tests = cache["tests"][issue]
         issue_detail(line, stats.loc[issue], clock, horizon, "rv_history_line", bond.spread_bp)
         show_stationarity(tests["levels"], "Yield residual")
         st.caption(" · ".join(filter(None, (tests["label"], tests["reason"]))))
         if tests["label"] != "Unavailable":
-            sample = line.loc[line.first_valid_index():].copy()
-            sample.attrs.update(unit="bp", frequency=clock, limit=pca.issue_horizon(day, bond.maturity_date, clock))
-            state.rv_sample = sample
+            show_differences(line, tests)
     elif comparing:
         st.caption(f"{day:%d %b %Y} · {len(selected)} issues")
-        dated_chart(lines[selected], YIELD_RESIDUAL, "rv_comparison", frequency=clock)
+        comparison = lines[selected]
+        dated_chart(comparison.loc[comparison.first_valid_index():], YIELD_RESIDUAL, "rv_comparison", frequency=clock)
         issue_table(bonds.loc[selected], stats, clock, horizon, compare=True)
     coefficient_history(history, lines.index, clock)
+    basket = selected or requested
+    if basket:
+        st.caption("Trade selection · " + ", ".join(basket))
     with st.container(horizontal=True):
         st.button("Back to Rich/Cheap Analysis", key="rv_back", on_click=state.update, kwargs={"page": "rich_cheap"})
         if issue and comparing:
             st.button("Back to comparison", key="rv_compare", on_click=view_issue, args=(None,))
         if issue:
-            st.button("Analyse mean reversion", key="rv_revert", disabled="rv_sample" not in state,
-                      on_click=state.update, kwargs={"page": "spread"})
+            st.button("Analyse issue", key="rv_analyse", disabled=tests["label"] != "Pass",
+                      on_click=analyse_issue, args=(issue,))
+        if basket:
+            st.button(f"Build trade ({len(basket)})", key="rv_build", on_click=build_trade, args=(basket,))
 
 
 def issue_detail(line, row, clock, horizon, key, current):
@@ -3494,14 +3716,21 @@ def issue_detail(line, row, clock, horizon, key, current):
     details = {YIELD_RESIDUAL: current, "Mean (bp)": row["mean"], "Sample SD (bp)": row.sd,
                "Z-score": row.z, "Obs.": int(row["count"])}
     if np.isfinite(row.mu):
-        details.update({"OU mean (bp)": row.mu, f"Half-life ({PERIODS[clock]})": row.half_life,
-                        f"Expected change · {horizon} (bp)": row.change})
+        details.update({"OU mean (bp)": row.mu, f"Half-life ({PERIODS[clock]})": row.half_life})
+        if not issue_research:
+            details[f"Expected change · {horizon} (bp)"] = row.change
     st.dataframe(pd.DataFrame([details]), hide_index=True, placeholder="—", alt="Yield residual history and estimates")
+    if issue_research and horizon:
+        forecast = {"Expected Δ (bp)": row.change, f"Buy Sharpe · {horizon}": row.sharpe,
+                    f"Sell Sharpe · {horizon}": -row.sharpe}
+        st.dataframe(pd.DataFrame([forecast]), hide_index=True, placeholder="—",
+                     alt="Expected yield residual change and signed Sharpe ratios for buying and selling")
     if row["count"] == 1 and pd.notna(row.current):
         st.caption("One observation. Dispersion, Z-score and mean reversion estimates require more history.")
     elif row.reason:
         st.caption(row.reason)
-    st.caption("Repo and benchmark premiums may persist. These estimates do not establish stationarity.")
+    if not issue_research:
+        st.caption("Repo and benchmark premiums may persist. These estimates do not establish stationarity.")
 
 
 def issue_analysis(history, day, frequency, weekly, groups, directions, labels):
@@ -3998,6 +4227,25 @@ def horizons(frequency, grid=False, horizon=None):
     return dates
 
 
+def rv_steps(series):
+    clock = series.attrs["frequency"]
+    if clock:
+        steps = horizons(clock, grid=True).get(state.get("rv_horizon"))
+        if steps and steps <= series.attrs["limit"]:
+            trade = active_trade()
+            if trade and intended_exit(series, steps) >= trade["legs"].maturity_date.min():
+                return None
+            return steps
+
+
+def intended_exit(series, steps):
+    day, clock = series.index[-1], series.attrs["frequency"]
+    if clock == "Daily":
+        calendar = curves._calendar(state.curve_source["market"])
+        return pd.Timestamp(np.busday_offset(day.date(), steps, roll="backward", busdaycal=calendar))
+    return pca.carry_date(day, steps, clock)
+
+
 def forecast_path(series, frame, chart):
     if not issue_research and not state.panel["later"].empty:
         try:
@@ -4018,10 +4266,13 @@ def show_distributions(series):
     frequency, unit = series.attrs["frequency"], series.attrs["unit"]
     change = diagnostics.change_unit(series)
     fit, x = state[model_key("fit")], series.iloc[-1]
-    side = None if issue_research else SIDES.get(state.get("side"))
+    trade = active_trade() if issue_research else None
+    side = trade["direction"] if trade else None
+    if not issue_research:
+        side = SIDES.get(state.get("side"))
     year = data.FREQUENCIES[frequency]
     limit = min(year, series.attrs.get("limit", year))
-    dates = horizons(frequency, horizon=limit)
+    dates = horizons(frequency, grid=issue_research, horizon=limit)
     steps = list(dates.values())
     # Include fractional horizons in the plotted curve and read the table from the same exact transitions.
     grid = np.union1d(np.arange(1, limit + 1), steps)
@@ -4037,26 +4288,48 @@ def show_distributions(series):
     row = st.columns(3 if side else 2)
     row[0].metric(f"Latest observation ({unit})", f"{x:+.5g}")
     row[1].metric(f"Fitted mean ({unit})", f"{fit['mu']:+.5g}")
-    if side:
+    if trade:
+        row[2].metric("Convergence at the mean (bp)", f"{pnl['at_mean']:+.5g}")
+    elif side:
         row[2].metric(f"Gross P&L at the mean ({change})", f"{pnl['at_mean']:+.5g}")
     chart = st.container()
 
-    if side:
+    if issue_research:
+        if trade:
+            ratios = models.trade_ratios(values, steps, year, side)
+        n = rv_steps(series)
+        if n:
+            i = steps.index(n)
+            summary = {"Expected level (bp)": values["mean"][i], "Expected Δ (bp)": values["change"][i],
+                       "SD (bp)": values["sd"][i]}
+            if trade:
+                summary["Residual Sharpe"] = ratios["sharpe"][i]
+                summary[f"Convergence estimate ({trade['currency']})"] = trade["scale"] * pnl["expected"][i]
+            st.caption(f"{state.rv_horizon} · {duration(n, observation_unit(series))} · "
+                       f"Intended exit {intended_exit(series, n):%d %b %Y}")
+            st.dataframe(pd.DataFrame([summary]), hide_index=True, alt="Selected horizon residual forecast")
+        else:
+            st.caption("The selected issue horizon reaches redemption. Choose a shorter horizon on Rich/Cheap Analysis.")
+        if trade:
+            st.caption("The cash estimate is first-order residual convergence only. Curve moves, carry, financing "
+                       "and costs also affect the bond return.")
+    elif side:
         week = {"Expected P&L": pnl["expected"][0], "Adverse band": pnl["band"][0], "P&L at band": pnl["at_band"][0]}
     else:
         week = frame.loc[steps[0]].rename({"Mean": "Expected level"}).to_dict()
     number = st.column_config.NumberColumn
-    columns = {name: number(f"{name} ({change if 'P&L' in name else unit})", format="%+.5g") for name in week}
-    label = "1 week" if "1W" in dates else duration(steps[0], observation_unit(series))
-    st.dataframe(pd.DataFrame([{"Horizon": label, **week}]), hide_index=True, column_config=columns,
-                 row_height=28, alt="Conditional outlook over the first forecast horizon")
+    if not issue_research:
+        columns = {name: number(f"{name} ({change if 'P&L' in name else unit})", format="%+.5g") for name in week}
+        label = "1 week" if "1W" in dates else duration(steps[0], observation_unit(series))
+        st.dataframe(pd.DataFrame([{"Horizon": label, **week}]), hide_index=True, column_config=columns,
+                     row_height=28, alt="Conditional outlook over the first forecast horizon")
     if limit < year:
         st.caption("Forecasts stop before redemption.")
     if steps[0] < 1:
         st.caption("One week falls between observations. The chart and table use OU model interpolation.")
     elif frequency == "Daily" and "1W" in dates:
         st.caption("One week represents five daily observations.")
-    if side:
+    if side and not issue_research:
         st.caption("Gross P&L is per spread unit before carry and costs. Currency P&L requires sizing. "
                    "The band is a possible moving stop. Losses can exceed the amount shown.")
     forecast_path(series, frame, chart)
@@ -4081,6 +4354,12 @@ def show_distributions(series):
     if not side:
         return
     with st.expander("Ex ante Sharpe ratio"):
+        if trade:
+            table = pd.DataFrame({"Horizon": list(dates), "Residual Sharpe": ratios["sharpe"],
+                                  "Annualized residual Sharpe": ratios["annualized_sharpe"]})
+            st.dataframe(table, hide_index=True, placeholder="—", alt="Signed gross residual Sharpe for the confirmed trade")
+            st.caption("Signed convergence gain divided by conditional SD. Annualization assumes repeatable opportunities.")
+            return
         carry, cost = trade_inputs(series)
         ratios = models.trade_ratios(values, steps, year, side, carry, cost)
         table = pd.DataFrame(ratios)
@@ -4183,6 +4462,89 @@ def show_event(label, rate, count):
         st.caption(f"{label} {rate:.2%} · Wilson 95% interval {interval(rate, count)}")
 
 
+def rv_cash_table(position, end, **marks):
+    currency = position["currency"]
+    terms = state.get("rv_cash_rates", pd.DataFrame(index=position["legs"].index,
+                                                  columns=["Rate", "Basis", "Costs"], dtype=float))
+    cash = pca.position_cash(position, end, terms, **marks)
+    amounts = cash.drop(columns="Settlement")
+    total = amounts.sum(skipna=False)
+    display = cash.rename_axis("Issue ID").reset_index()
+    display["Settlement"] = display.Settlement.dt.strftime("%Y-%m-%d")
+    st.dataframe(display, hide_index=True, placeholder="—", alt=f"Signed cash components by issue in {currency}",
+                 column_config={c: st.column_config.NumberColumn(format="%.2f") for c in amounts})
+    summary = [f"{label} · {total[label]:+,.2f} {currency}" for label in ("Gross cash", "Net cash")
+               if pd.notna(total[label])]
+    if summary:
+        st.markdown("**" + " · ".join(summary) + "**")
+    if "spline" in marks and cash["Dirty price change"].isna().any():
+        st.caption("The unchanged curve cannot price every rolled issue.")
+    if pd.isna(total["Net cash"]):
+        st.caption("A dash indicates missing data. Net cash requires complete marks, financing and costs for every issue.")
+
+
+def show_rv_carry(position, exit_date):
+    day, legs = position["day"], position["legs"]
+    market, currency = state.curve_source["market"], position["currency"]
+    st.caption(f"{short_dates(day, exit_date)} · {currency} · The entry curve and each full yield gap stay fixed. "
+               "The roll excludes convergence.")
+    with st.container(horizontal=True):
+        settlement = st.date_input("Exit settlement", curves.settlement_date(exit_date, market),
+                                   min_value=exit_date.date(), max_value=date(2199, 12, 31),
+                                   format="YYYY-MM-DD", key="rv_cash_settlement", persist_state="session")
+        basis = st.selectbox("Financing day count", [360, 365], format_func=lambda b: f"ACT/{b}",
+                             key="rv_cash_basis", persist_state="session")
+    inputs = pd.DataFrame({"Issue ID": legs.index, "Entry settlement": legs.settlement_date.dt.date,
+                           "Repo (%)": np.nan, "Costs": np.nan})
+    edited = bond_grid("rv_cash_terms", (day, exit_date, tuple(legs.face.items())), inputs,
+                       disabled=["Issue ID", "Entry settlement"], alt=f"Annual repo rates and round-trip costs in {currency}",
+                       column_config={"Costs": st.column_config.NumberColumn(f"Round-trip costs ({currency})", min_value=0.)})
+    if (edited.Costs < 0).any() or np.isinf(edited[["Repo (%)", "Costs"]]).any().any():
+        state.pop("rv_cash_rates", None)
+        raise ValueError("Check financing and enter a nonnegative round-trip cost per leg.")
+    state.rv_cash_rates = pd.DataFrame(dict(Rate=edited["Repo (%)"] / 100, Basis=basis, Costs=edited.Costs))
+    st.caption("Annual repo rates apply to the full dirty value until settlement. Round-trip costs stay fixed "
+               "for early exits. Enter zero explicitly where applicable.")
+    if not settlement:
+        st.info("Enter the exit settlement date to calculate carry.")
+        return
+    rv_cash_table(position, exit_date, settlement=pd.Timestamp(settlement),
+                  spline=state.curve_result["history"][day]["spline"])
+
+
+def show_observed(position, exit_date, target, stop):
+    st.subheader("Observed outcome")
+    source, day = state.curve_source, position["day"]
+    identity = day, exit_date, tuple(source["digests"].items())
+    if state.get("rv_cash_history", (None,))[0] != identity:
+        marks = pca.outcome_history(source, state.curve_result, day, exit_date)
+        state.rv_cash_history = identity, marks
+    history, sections = state.rv_cash_history[1]
+    if len(history) == 1:
+        st.caption(f"No later quotes are available through {exit_date:%Y-%m-%d}.")
+        return
+    path, rule = pca.observed_exit(position, history, exit_date, target, stop)
+    end = path.index[-1]
+    st.caption(f"{rule} · {end:%Y-%m-%d} · Indicative closing marks. A quoted crossing does not guarantee a fill "
+               "at the barrier.")
+    if path.iloc[1:].notna().any():
+        dated_chart(path.to_frame("Observed residual"), "Residual (bp)", "rv_cash_path", frequency=position["clock"])
+    if path.isna().any():
+        st.caption("Missing residual marks · " + ", ".join(path.index[path.isna()].strftime("%Y-%m-%d")))
+    if pd.notna(path.iloc[-1]):
+        gain = position["direction"] * position["scale"] * (path.iloc[-1] - path.iloc[0])
+        st.caption(f"Residual · {path.iloc[-1]:+.3f} bp · First-order convergence estimate · "
+                   f"{gain:+,.2f} {position['currency']}")
+    else:
+        st.caption("No complete residual mark at the intended exit.")
+    if end not in sections:
+        st.caption("No exit prices on this date. No other quote was substituted.")
+        return
+    st.caption(f"Dirty-price results in {position['currency']} include earned coupons once. "
+               "Net cash uses the financing and cost assumptions from Carry & Financing.")
+    rv_cash_table(position, end, rows=sections[end])
+
+
 def show_execution(series):
     fit, x = state.fit, series.iloc[-1]
     unit, clock = diagnostics.change_unit(series), observation_unit(series)
@@ -4266,6 +4628,46 @@ def show_execution(series):
         st.caption("Intervals measure simulation uncertainty under the fitted OU process.")
 
 
+def rv_execution(position, end):
+    """Evaluate the declared levels before exposing any later marks."""
+    series, direction = position["series"], position["direction"]
+    steps = rv_steps(series)
+    entry, fit = series.iloc[-1], state.rv_ou_fit
+    favorable = "Lower" if direction < 0 else "Higher"
+    st.caption(f"Intended exit {end:%d %b %Y} · Entry {entry:+.4f} bp · OU mean {fit['mu']:+.4f} bp · "
+               f"{favorable} residuals are favourable.")
+    settings = dict(value=None, format="%.8g", on_change=state.pop, args=("rv_exit_result", None),
+                    persist_state="session")
+    left, right = st.columns(2)
+    target = left.number_input("Target (bp, optional)", key="rv_exit_target", **settings)
+    stop = right.number_input("Stop (bp, optional)", key="rv_exit_stop", **settings)
+    with st.expander("Simulation settings"), st.container(horizontal=True):
+        count, seed = path_inputs("exit", lambda: state.pop("rv_exit_result", None))
+    plan = dict(target=target, stop=stop, stop_type="No stop" if stop is None else "Fixed level", size_rule="One unit")
+    try:
+        execution.validate_plan(entry, steps, direction, **plan)
+    except ValueError:
+        st.info("Set the target below entry and the stop above it." if direction < 0 else
+                "Set the target above entry and the stop below it.")
+        return
+    if st.button("Evaluate trade", key="rv_evaluate", type="primary"):
+        state.rv_exit_result = execution.evaluate(series, fit, steps, data.FREQUENCIES[position["clock"]],
+                                                  direction, **plan, simulations=count, seed=seed)
+    if "rv_exit_result" not in state:
+        return
+    table = pd.DataFrame(state.rv_exit_result["rows"])
+    if len(table) == 1:
+        table.loc[0, "rule"] = "Hold to horizon"
+    labels = {"rule": "Plan", "mean": "Mean gain (bp)", "sd": "SD (bp)", "loss": "P(loss)",
+              "target_first": "Target first", "stop_first": "Stop first", "time_exit": "Time exit"}
+    formats = {labels[k]: st.column_config.NumberColumn(format="percent")
+               for k in ("loss", "target_first", "stop_first", "time_exit")}
+    st.caption(f"{count:,} common OU paths · Gross residual outcomes at observation dates, including overshoots.")
+    st.dataframe(table[list(labels)].rename(columns=labels), hide_index=True, column_config=formats,
+                 alt="Simulated residual outcomes under the declared exit rules")
+    show_observed(position, end, target, stop)
+
+
 def show_passage(series):
     unit, clock = series.attrs["unit"], observation_unit(series)
     frequency = series.attrs["frequency"]
@@ -4279,9 +4681,11 @@ def show_passage(series):
         with st.container(horizontal=True):
             target = barrier_input(series, "Target level", "passage_target")
             stop = barrier_input(series, "Stop level", "passage_stop")
-        if not issue_research:
+        if not issue_research or active_trade():
             st.caption("These levels are for first passage analysis. Choose trade exits on Execution Strategies.")
     levels = [(reference, "Long-run mean"), (target, "Target"), (stop, "Stop")]
+    if issue_research:
+        levels.append((0., "Zero residual"))
     names = {b: " / ".join(name for value, name in levels if value == b) for b, _ in levels if b is not None}
     with st.expander("Simulation and monitoring settings"):
         with st.container(horizontal=True):
@@ -4385,6 +4789,9 @@ def refresh_inputs():
     # Changed files must be read by the page which owns the parsing choices.
     if page == "sources":
         return
+    if "curve_source" in state and "evaluation" not in state.curve_source:
+        state.page = "sources"
+        st.rerun()
     sources = [state.get("curve_source"), state.get("panel"), *state.get("references", {}).values()]
     if any(s and files_changed(s["digests"]) for s in sources):
         state.page = "sources"
@@ -4412,6 +4819,13 @@ def render_page(sample):
         return
     if page in RV_PAGES:
         show_bond_value()
+        return
+    if page == "rv_trade":
+        construct_trade()
+        return
+    if issue_research and page in ("rv_carry", "execution"):
+        end = intended_exit(sample, rv_steps(sample))
+        (show_rv_carry if page == "rv_carry" else rv_execution)(state.rv_position, end)
         return
     if page == "spread":
         return
@@ -4460,7 +4874,11 @@ def next_page():
     elif page in ("hedge", "exposure"):
         key = "exposure" if page == "hedge" else "stability"
         forward(key, f"Continue to {title(key)}")
-    elif page == "passage" and not issue_research:
+    elif issue_research and page == "passage":
+        forward("rv_carry")
+    elif page == "rv_carry":
+        forward("execution")
+    elif page == "passage":
         if "passage_result" in state and not locked("bonds", reason):
             forward("bonds")
         else:
@@ -4483,9 +4901,11 @@ if restore:
     state.page = state.get(last_page, entry)
 page = state.page
 refresh_inputs()
-if "rv_analysis" in state and state.rv_analysis.get("spec") != diagnostics.STATIONARITY_SPECIFICATION:
-    drop_keys("rv_analysis", "rv_sample", "rv_ou_")
-    if issue_research and PAGES[page][0] == "Mean Reversion":
+if "rv_analysis" in state and ("fits" not in state.rv_analysis or
+                               state.rv_analysis.get("spec") != diagnostics.STATIONARITY_SPECIFICATION):
+    clear_rv_position()
+    drop_keys("rv_analysis", "rv_ids", "rv_edit_")
+    if issue_research and page not in RV_PAGES | {"sources", "curves"}:
         state.page = "valuation_history"
         st.rerun()
 with st.container(width="stretch" if page == "sources" else 1050):
@@ -4493,13 +4913,13 @@ with st.container(width="stretch" if page == "sources" else 1050):
     context = st.container()
     if issue_research:
         sample = state.get("rv_sample")
-        reason = screen(sample) if sample is not None else None
+        reason = None
     else:
         position = state.get("confirmed", {})
         sample = position.get("series")
         reason = screen(sample, position["identity"]) if sample is not None else None
     why = locked(page, reason)
-    if why and restore:
+    if why and (restore or not in_route(page)):
         state.page = next(k for k in (entry, "curves", "sources") if not locked(k, reason))
         st.rerun()
     if why:

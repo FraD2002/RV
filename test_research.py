@@ -664,7 +664,8 @@ class CurveWorkflowChecks(unittest.TestCase):
         with patch.object(diag, "stationarity", side_effect=lambda x: pairs[x.name]) as tests:
             click(app, "rv_open")
         self.assertEqual(app.segmented_control(key="analysis").value, "Bond RV")
-        self.assertFalse({"individual", "hedge", "execution", "bonds"} & {w.key for w in app.sidebar.button})
+        self.assertFalse({"individual", "hedge", "spread", "bonds"} & {w.key for w in app.sidebar.button})
+        self.assertTrue(blocked(app, "rv_trade", "rv_carry", "execution"))
         history = state["curve_result"]["history"]
         entry = history[day]["bonds"].set_index("issue_id")
         lines = pca.issue_history(history, entry.index, day, weekly=True)
@@ -680,13 +681,17 @@ class CurveWorkflowChecks(unittest.TestCase):
                          ["Pass", "Fail", "Inconclusive", "Inconclusive", "Unavailable", "Pass", "Unavailable", "Pass"])
         self.assertEqual(list(state["rv_analysis"]["lines"].index), list(dates[:-2]))
         self.assertTrue(table["Obs."].eq(12).all())
-        self.assertEqual(table.Status.to_dict(), entry.status.to_dict())
+        self.assertEqual(table.Status.to_dict(), entry.spread_bp.map(lambda r: "Rich" if r < 0 else "Cheap").to_dict())
         passed = table.Stationarity == "Pass"
         expected.loc[~passed, ["half_life", "sharpe"]] = np.nan
-        np.testing.assert_allclose(table[["Yield residual (bp)", "Z-score", "Half-life (weeks)",
-                                          "Gross Sharpe · Long bond · 2W"]],
-                                   expected.loc[table.index, ["current", "z", "half_life", "sharpe"]])
+        np.testing.assert_allclose(table[["Yield residual (bp)", "Z-score", "Half-life (weeks)"]],
+                                   expected.loc[table.index, ["current", "z", "half_life"]])
+        changes = expected.change.where(passed)
+        self.assertEqual(table["Suggested side"].tolist(), np.select(
+            [changes < 0, changes > 0], ["Buy", "Sell"], default="").tolist())
+        np.testing.assert_allclose(table["Residual Sharpe · 2W"], expected.sharpe.abs())
         with (patch.object(curves, "fit", side_effect=AssertionError),
+              patch.object(models, "fit_ou", side_effect=AssertionError),
               patch.object(diag, "stationarity", side_effect=AssertionError),
               patch.object(pca, "issue_stats", side_effect=AssertionError)):
             click(app, "valuation_history")
@@ -696,8 +701,10 @@ class CurveWorkflowChecks(unittest.TestCase):
                 detail = next(t.value for t in app.dataframe if "Decision at 5%" in t.value)
                 decisions = ["—" if t is None else "Reject H0" if t[-1] else "Do not reject H0" for t in pairs[issue]]
                 self.assertEqual(detail["Decision at 5%"].fillna("—").tolist(), decisions)
-                if None not in pairs[issue]:
-                    click(app, "rv_revert")
+                self.assertEqual(blocked(app, "rv_analyse"), not passed[issue])
+                if passed[issue]:
+                    click(app, "rv_analyse")
+                    self.assertEqual(app.title[0].value, "Model Diagnostics")
                     self.assertEqual(state["rv_ou_tests"]["levels"], pairs[issue])
                     self.assertEqual(blocked(app, "diagnostics"), not passed[issue])
                     click(app, "valuation_history")
@@ -716,7 +723,7 @@ class CurveWorkflowChecks(unittest.TestCase):
             self.assertTrue(any("hidden" in c.value.lower() for c in app.caption))
             click(app, "rv_view")
             comparison = next(t.value for t in app.dataframe if "Issue ID" in t.value).set_index("Issue ID")
-            pd.testing.assert_frame_equal(comparison, table.loc[comparison.index].drop(columns=["Maturity", "Status"]))
+            pd.testing.assert_frame_equal(comparison, table.loc[comparison.index])
             chart = app.echarts_chart(key="rv_comparison")
             ids = chart.spec["legend"]["data"]
             self.assertCountEqual(ids, ["004", "006", "008"])
@@ -743,14 +750,17 @@ class CurveWorkflowChecks(unittest.TestCase):
             click(app, "rv_back")
             app.multiselect(key="rv_stationarity").set_value(["Pass"]).run()
             self.assertEqual(app.dataframe(key="rv_table").value["Issue ID"].tolist(), ["006"])
-        with patch.object(diag, "stationarity", side_effect=AssertionError):
+        with patch.object(diag, "stationarity", side_effect=AssertionError), patch.object(models, "fit_ou", side_effect=AssertionError):
             app.selectbox(key="rv_horizon").select("1M").run()
         monthly = pca.issue_stats(lines, entry, "Weekly", 4, direction=1)
         changed = app.dataframe(key="rv_table").value.set_index("Issue ID")
-        np.testing.assert_allclose(changed["Gross Sharpe · Long bond · 1M"], monthly.loc[changed.index, "sharpe"])
+        np.testing.assert_allclose(changed["Residual Sharpe · 1M"], monthly.loc[changed.index, "sharpe"].abs())
         click(app, "rv_view")
         app.selectbox(key="rv_issue").select(issue).run()
-        click(app, "rv_revert")
+        forecast = next(t.value for t in app.dataframe if "Buy Sharpe · 1M" in t.value)
+        ratio = monthly.at[issue, "sharpe"]
+        np.testing.assert_allclose(forecast.iloc[0], [monthly.at[issue, "change"], ratio, -ratio])
+        click(app, "rv_analyse")
         self.assertEqual(state["rv_ou_tests"]["levels"], pairs[issue])
         self.assertTrue(all(k not in state for k in ("panel", "basis", "confirmed", "side")))
         click(app, "curves")
@@ -795,17 +805,19 @@ class CurveWorkflowChecks(unittest.TestCase):
         passed = screen.Stationarity.eq("Pass")
         np.testing.assert_allclose(screen[["Yield residual (bp)", "Obs.", "Z-score"]],
                                    buy[["Yield residual (bp)", "Observations", "Z-score"]])
-        forecasts = ["Half-life (weeks)", "Gross Sharpe · Long bond · 2W"]
-        np.testing.assert_allclose(screen.loc[passed, forecasts], buy.loc[passed, [forecasts[0], "Gross issue Sharpe · 2W"]])
+        forecasts = ["Half-life (weeks)", "Residual Sharpe · 2W"]
+        np.testing.assert_allclose(screen.loc[passed, forecasts],
+                                   buy.loc[passed, [forecasts[0], "Gross issue Sharpe · 2W"]].abs())
         self.assertTrue(screen.loc[~passed, forecasts].isna().all().all())
         self.assertTrue(buy.loc[~passed, "Gross issue Sharpe · 2W"].notna().any())
         app.multiselect(key="rv_stationarity").set_value(["Pass"]).run()
         ids = app.dataframe(key="rv_table").value["Issue ID"].tolist()
         select_rows(app, "rv_table", [ids.index("008")])
         click(app, "rv_view")
-        click(app, "rv_revert")
-        click(app, "estimation")
-        click(app, "estimate")
+        with patch.object(models, "fit_ou", side_effect=AssertionError):
+            click(app, "rv_analyse")
+            click(app, "estimation")
+            self.assertNotIn("estimate", [w.key for w in app.button])
         self.assertAlmostEqual(state["rv_ou_fit"]["half_life"], screen.at["008", "Half-life (weeks)"])
         click(app, "distributions")
         self.assertNotIn("pc_overlay", [w.key for w in app.checkbox])
@@ -815,7 +827,8 @@ class CurveWorkflowChecks(unittest.TestCase):
         app.number_input(key="rv_ou_passage_steps").set_value(3).run()
         click(app, "run_passage")
         results = state["rv_ou_passage_result"]
-        self.assertFalse({"execution", "bonds", "next_execution", "next_bonds"} & {w.key for w in app.button})
+        self.assertTrue(blocked(app, "rv_carry", "execution"))
+        self.assertFalse({"spread", "bonds", "next_execution", "next_bonds"} & {w.key for w in app.button})
         with patch.object(diag, "stationarity", side_effect=AssertionError):
             app.segmented_control(key="analysis").set_value("PCA").run()
             self.assertEqual(state["page"], "bonds")
@@ -831,9 +844,83 @@ class CurveWorkflowChecks(unittest.TestCase):
             self.assertEqual(state["rv_stationarity"], ["Pass"])
         click(app, "valuation_history")
         app.selectbox(key="rv_issue").select("001").run()
-        self.assertEqual(state["rv_ou_tests"]["levels"], diag.stationarity(state["rv_analysis"]["lines"]["001"]))
-        for key in ("rv_ou_fit", "rv_ou_passage_result"):
-            self.assertNotIn(key, state)
+        self.assertIs(state["rv_ou_tests"], state["rv_analysis"]["tests"]["008"])
+        self.assertIs(state["rv_ou_passage_result"], results)
+        self.assertEqual(state["rv_selected"], ["008"])
+
+    def test_confirmed_residual_trade(self):
+        dates = pd.date_range("2023-08-04", periods=45, freq="W-FRI")
+        app = self.open_bonds(self.quotes(dates))
+        click(app, "next_curves")
+        app.text_input(key="curve_knots").set_value("0, 2, 5, 7, 12").run()
+        click(app, "curve_run")
+        app.selectbox(key="curve_date").select(dates[-3]).run()
+        click(app, "rv_open")
+        state = app.session_state
+        screen = app.dataframe(key="rv_table").value.set_index("Issue ID")
+        cache = state["rv_analysis"]
+        a, b = "003", "005"
+        self.assertFalse(screen.loc[[a, b], "Stationarity"].eq("Pass").any())
+        select_rows(app, "rv_table", [screen.index.get_loc(i) for i in (a, b)])
+        click(app, "rv_view")
+        app.selectbox(key="rv_issue").select(a).run()
+        click(app, "rv_build")
+        self.assertEqual(state["rv_ids"], [a, b])
+        self.assertTrue(blocked(app, "rv_confirm", "diagnostics"))
+        self.edit(app, "rv_edit_table", {0: {"Side": "Buy"}, 1: {"Side": "Sell"}})
+        app.number_input(key="rv_edit_amount").set_value(100.).run()
+        with patch.object(models, "fit_ou", side_effect=AssertionError):
+            click(app, "rv_confirm")
+            sample = state["rv_sample"]
+            pd.testing.assert_series_equal(sample, cache["lines"][a] - cache["lines"][b], check_names=False)
+            self.assertEqual(sample.index[-1], dates[-3])
+            self.assertEqual(state["rv_ou_tests"]["label"], "Pass")
+            self.assertTrue(blocked(app, "distributions", "execution"))
+            click(app, "next_diagnostics")
+            click(app, "next_estimation")
+        click(app, "estimate")
+        fit = state["rv_ou_fit"]
+        self.assertEqual(fit, models.fit_ou(sample))
+        click(app, "distributions")
+        values, _ = models.conditional_distributions(fit, sample.iloc[-1], 2)
+        summary = app.dataframe[0].value.iloc[0]
+        self.assertAlmostEqual(summary["Residual Sharpe"], -values["change"][0] / values["sd"][0])
+        self.assertAlmostEqual(summary["Convergence estimate (USD)"], -100 * values["change"][0])
+        click(app, "rv_carry")
+        self.assertTrue(app.dataframe[-1].value["Net cash"].isna().all())
+        click(app, "next_execution")
+        app.number_input(key="rv_exit_target").set_value(float(sample.iloc[-1] - .1)).run()
+        click(app, "rv_evaluate")
+        self.assertEqual(len(app.dataframe[0].value), 2)
+        self.assertEqual(len(app.echarts_chart(key="rv_cash_path").spec["series"]), 1)
+        with patch.object(diag, "stationarity", side_effect=AssertionError), patch.object(models, "fit_ou", side_effect=AssertionError):
+            click(app, "rv_trade")
+            app.number_input(key="rv_edit_amount").set_value(200.).run()
+            self.assertTrue(blocked(app, "diagnostics", "rv_carry", "execution"))
+            for key in ("rv_position", "rv_exit_result", "rv_cash_rates"):
+                self.assertNotIn(key, state)
+            click(app, "rv_confirm")
+            self.assertIs(state["rv_ou_fit"], fit)
+            self.assertEqual(state["rv_position"]["scale"], 200)
+        app.checkbox(key="rv_edit_equal").uncheck().run()
+        self.edit(app, "rv_edit_table", {1: {"Target BPV": 75.}})
+        with patch.object(diag, "stationarity", return_value=STATIONARY[::-1]), patch.object(models, "fit_ou", side_effect=AssertionError):
+            click(app, "rv_confirm")
+        self.assertEqual(state["rv_ou_tests"]["label"], "Fail")
+        self.assertNotIn("rv_ou_fit", state)
+        self.assertTrue(blocked(app, "diagnostics", "estimation", "execution"))
+        click(app, "rich_cheap")
+        select_rows(app, "rv_table", [screen.index.get_loc("008")])
+        click(app, "rv_view")
+        click(app, "rv_build")
+        with patch.object(models, "fit_ou", side_effect=AssertionError), patch.object(diag, "stationarity", side_effect=AssertionError):
+            for side, sign in (("Buy", 1), ("Sell", -1)):
+                self.edit(app, "rv_edit_table", {0: {"Side": side, "Target BPV": 100.}})
+                click(app, "rv_confirm")
+                self.assertIs(state["rv_ou_fit"], cache["fits"]["008"])
+                click(app, "distributions")
+                self.assertAlmostEqual(app.dataframe[0].value.at[0, "Residual Sharpe"], sign * cache[2].at["008", "sharpe"])
+                click(app, "rv_trade")
 
     def test_reference_and_snapshot(self):
         dates = pd.bdate_range("2024-03-04", periods=20)
@@ -4974,6 +5061,58 @@ class SelectionChecks(unittest.TestCase):
         self.assertTrue(pca.bond_candidates(bonds, target, 1, 0, "2023-12-30").empty)
         self.assertEqual(len(pca.bond_candidates(bonds, target, 1, None)), 6)
 
+    def test_fixed_residual_position(self):
+        days = pd.date_range("2020-01-03", periods=6, freq="W-FRI")
+        day = days[-2]
+        lines = pd.DataFrame(dict(B=[np.nan, 1, 1, 1, -3, 900], A=[2, 1, 0, 1, 2, 400],
+                                  C=[np.nan, np.nan, 0, 2, 1, 300]), index=days)
+        bonds = pd.DataFrame(dict(quote_date=day, settlement_date=day, market="US Treasury", currency="USD",
+                                  maturity_date=[day + pd.Timedelta(weeks=n) for n in (8, 3, 6)],
+                                  spread_bp=lines.loc[day], dirty_price=99., fitted_price=100., independent=True),
+                             index=list("ABC")).assign(bpv=[.05, .08, .3], face_unit=[100., 100., 1000.])
+
+        def position(sides, targets, lots=None, rows=bonds, history=lines):
+            return pca.residual_position(rows.iloc[:len(sides)], history, day, "Weekly", "USD", sides, targets, lots)
+
+        switch = position(["Buy", "Sell"], [100, 100])
+        expected = (lines.A - lines.B).loc[days[1]:day]
+        np.testing.assert_array_equal(switch["series"], expected)
+        self.assertEqual(switch["limit"], 2)
+        self.assertEqual(switch["direction"], -1)
+        falls = -np.eye(2) @ switch["weights"]
+        np.testing.assert_allclose(switch["direction"] * switch["scale"] * falls, [100, -100])
+        reverse = position(["Sell", "Buy"], [100, 100])
+        np.testing.assert_array_equal(reverse["series"], -expected)
+        for side, direction in [("Buy", -1), ("Sell", 1)]:
+            one = position([side], [100])
+            self.assertEqual(one["direction"], direction)
+            pd.testing.assert_series_equal(one["series"], lines.A.loc[:day])
+        sides = ["Buy", "Sell", "Buy"]
+        basket = position(sides, [100, 80, 60])
+        twice = position(sides, [200, 160, 120])
+        np.testing.assert_allclose(basket["weights"], [1, -.8, .6])
+        combined = lines.A - .8 * lines.B + .6 * lines.C
+        np.testing.assert_allclose(basket["series"], combined.loc[days[2]:day])
+        pd.testing.assert_series_equal(twice["series"], basket["series"])
+        np.testing.assert_allclose(twice["legs"].face, [400000, -200000, 400000])
+        rounded = position(sides, [100, 80, 60], [60000., 30000., 30000.])
+        legs = rounded["legs"]
+        np.testing.assert_allclose(legs.signed_bpv, [90, -72, 63])
+        np.testing.assert_allclose(rounded["weights"], -pca.quote_weights(legs.face, legs.bpv, legs.face_unit, 90))
+        gaps = lines.copy()
+        gaps.at[days[3], "B"] = np.nan
+        self.assertTrue(pd.isna(position(sides, [1]*3, history=gaps)["series"].loc[days[3]]))
+        gaps.at[day, "A"] = np.nan
+        with self.assertRaises(ValueError):
+            position(sides, [1]*3, history=gaps)
+        for inputs in [dict(currency="EUR"), dict(market="German federal"), dict(independent=False),
+                       dict(bpv=0), dict(face_unit=-1), dict(quote_date=days[0]), dict(settlement_date=pd.NaT)]:
+            with self.subTest(inputs), self.assertRaises(ValueError):
+                position(sides, [1]*3, rows=bonds.assign(**inputs))
+        for bad in [([None], [1]), (["Buy"], [0]), (["Sell"], [1], [1e6])]:
+            with self.assertRaises(ValueError):
+                position(*bad)
+
     def test_issue_evidence(self):
         levels = [.68, .71, .70, .77, .79, .79, .82, .86]
         dates = pd.date_range("2020-01-03", periods=len(levels), freq="W-FRI")
@@ -5029,11 +5168,69 @@ class SelectionChecks(unittest.TestCase):
             pd.testing.assert_series_equal(check.call_args.args[0], lines.A.iloc[2:])
         self.assertEqual(tests["label"], "Pass")
         self.assertEqual(tests["levels"], STATIONARY)
+        fits = {}
+        with patch.object(models, "fit_ou", side_effect=ValueError("Invalid slope")) as estimate:
+            for steps in (2, 4):
+                failed = pca.issue_stats(lines, bonds, "Weekly", steps, 1, eligible={"A"}, fits=fits)
+                self.assertEqual(failed.at["A", "reason"], "Invalid slope")
+                self.assertTrue(failed.loc["A", ["half_life", "change", "sharpe"]].isna().all())
+            estimate.assert_called_once()
         gated = pca.issue_stats(lines, mature, "Weekly", 2, 1, eligible={"A"})
         self.assertTrue(np.isfinite(gated.at["A", "half_life"]))
         self.assertTrue(pd.isna(gated.at["A", "sharpe"]))
         with patch.object(diag, "stationarity", side_effect=ValueError("Invalid sample")):
             self.assertEqual(diag.level_tests(lines.A, issue_frequency="Weekly")["label"], "Unavailable")
+
+    def test_observed_cash_and_entry_cutoff(self):
+        day, middle, end = pd.date_range("2024-01-05", periods=3, freq="W-FRI")
+        quotes = CurveWorkflowChecks.quotes([day, middle, end])
+        frame = data.read_table(quotes.to_csv(index=False).encode(), "test.csv")
+        prices = data.map_bonds(frame, data.bond_layout(frame)["mapping"], coupon_unit="Percent", asof=day)
+        source = BondSourceChecks.history(data.prepare_bonds(prices, "US Treasury"), asof=day)
+        source["evaluation"] = prices, None
+        settings = (1, (0, 2, 5, 7, 12), (), curves.LOSSES[0], curves.METHODS[0])
+        fitted = curves.fit_history(source["history"], "US Treasury", *settings)
+        result = dict(history=fitted, settings=settings)
+        legs = fitted[day]["bonds"].set_index("issue_id").loc[["001", "002"]]
+        lines = pca.issue_history(fitted, legs.index, day)
+        position = pca.residual_position(legs, lines, day, "Weekly", "USD", ["Buy", "Sell"], [100, 100])
+        history, sections = pca.outcome_history(source, result, day, end)
+        self.assertEqual(list(fitted), [day])
+        path, rule = pca.observed_exit(position, history, end)
+        self.assertEqual(rule, "Horizon")
+        raw = pca.issue_history(history, legs.index, end)
+        np.testing.assert_allclose(path, raw["001"] - raw["002"])
+        early, rule = pca.observed_exit(position, history, end, stop=path[middle] - .1)
+        self.assertEqual((rule, early.index[-1], early.iloc[-1]), ("Stop", middle, path[middle]))
+        absent = end + pd.Timedelta(days=3)
+        incomplete, _ = pca.observed_exit(position, history, absent)
+        self.assertEqual(list(incomplete.index), [day, middle, end, absent])
+        self.assertTrue(pd.isna(incomplete.iloc[-1]))
+        sale = pca.residual_position(legs.iloc[:1], lines, day, "Weekly", "USD", ["Sell"], [100])
+        np.testing.assert_allclose(pca.observed_exit(sale, history, end)[0], raw["001"])
+        terms = pd.DataFrame(dict(Costs=[7., 2.], Rate=.02, Basis=360), index=legs.index)
+        cash = pca.position_cash(position, end, terms, rows=sections[end])
+        roll = pca.position_cash(position, end, terms, settlement=end, spline=fitted[day]["spline"])
+        units = position["legs"].face / 100
+        dirty = sections[end].set_index("issue_id").loc[legs.index].dirty_price
+        gross = units * (dirty - legs.dirty_price + legs.coupon_pct / 2)
+        np.testing.assert_allclose(cash["Gross cash"], gross)
+        np.testing.assert_allclose(cash["Net cash"], gross - units * legs.dirty_price * .02 * 14 / 360 - terms.Costs)
+        np.testing.assert_allclose(cash.Coupons, roll.Coupons)
+        self.assertFalse(np.allclose(cash["Gross cash"], roll["Gross cash"]))
+        partial = pca.position_cash(position, end, terms.assign(Rate=np.nan), rows=sections[end].iloc[:1])
+        self.assertTrue(partial["Net cash"].isna().all())
+        np.testing.assert_allclose(partial["Gross cash"], [gross.iloc[0], np.nan])
+        self.assertTrue(pca.position_cash(position, absent, terms, rows=sections[end])["Gross cash"].isna().all())
+        source["history"].update(sections)
+        with patch.object(curves, "fit_history", side_effect=AssertionError):
+            cached, _ = pca.outcome_history(source, dict(result, history=history), day, end)
+            self.assertIs(cached[end], history[end])
+        prices.loc[prices.quote_date.eq(f"{middle:%Y-%m-%d}"), "available_date"] = f"{end:%Y-%m-%d}"
+        delayed, _ = pca.outcome_history(source, dict(result, history=history), day, end)
+        missing, rule = pca.observed_exit(position, delayed, end, stop=path[middle] - .1)
+        self.assertTrue(pd.isna(missing[middle]))
+        self.assertEqual(rule, "Horizon")
 
     def test_funding_and_partial_carry(self):
         entry, exit_date = pd.Timestamp("2019-01-02"), pd.Timestamp("2019-04-02")
@@ -5057,6 +5254,7 @@ class SelectionChecks(unittest.TestCase):
             pca.bond_carry(positions, end, quotes.assign(Settlement=end, Exit=entry))
         same = quotes.assign(Settlement=exit_date)
         np.testing.assert_allclose(pca.bond_carry(positions, end, same), [0., 0.])
+        np.testing.assert_allclose(pca.bond_carry(positions, end, same.assign(Flows=0.), observed=True), [10., -20.])
 
     def test_treasury_selection_and_carry(self):
         name = next((f for f in data.local_files("bond_data")

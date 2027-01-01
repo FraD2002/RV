@@ -48,14 +48,14 @@ def bond_candidates(bonds, target, direction, months=2, cap=None):
     return rows.loc[rank.sort_values(list(rank)).index]
 
 
-def issue_history(history, ids, entry, weekly=False):
+def issue_history(history, ids, entry, weekly=False, *, forward=False):
     """Keep the same issues and fitted specification through entry, including failures as gaps."""
     dates = pd.DatetimeIndex(sorted([d for d in history if d < entry] + [entry]))
     if weekly:
         dates = dates[~dates.to_period("W-FRI").duplicated(keep="last")]
     lines = pd.DataFrame(index=dates, columns=ids, dtype=float)
     specification = None
-    for day in reversed(dates):
+    for day in (dates if forward else reversed(dates)):
         result = history.get(day)
         if not result or "error" in result:
             continue
@@ -103,30 +103,45 @@ def issue_sample(series, frequency):
     return sample
 
 
-def issue_stats(lines, bonds, frequency, steps=None, direction=None, *, eligible=None):
-    """Descriptive evidence uses all valid dates. An OU fit needs consecutive observations."""
+def issue_stats(lines, bonds, frequency, steps=None, direction=None, *, eligible=None, fits=None):
+    """Keep the original OU fit or failure with each eligible issue, independent of horizon."""
+    if fits is None:
+        fits = {}
     result = pd.DataFrame(dict(count=lines.count(), current=lines.iloc[-1], mean=lines.mean(), sd=lines.std()))
     result.loc[(result["count"] > 1) & lines.max().eq(lines.min()), "sd"] = 0.
     result["z"] = (result.current - result["mean"]) / result.sd.where(result.sd > 0)
     result[["mu", "half_life", "change", "sharpe"]] = np.nan
     result["reason"] = ""
-    maturities = _by_issue(bonds).maturity_date
-    entry = lines.index[-1]
     for issue, series in lines.items():
         if eligible is not None and issue not in eligible:
             continue
-        try:
-            x = issue_sample(series, frequency)
-            fit = models.fit_ou(x)
+        if issue not in fits:
+            try:
+                fits[issue] = models.fit_ou(issue_sample(series, frequency))
+            except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+                fits[issue] = str(exc)
+        fit = fits[issue]
+        if isinstance(fit, str):
+            result.at[issue, "reason"] = fit
+        else:
             result.loc[issue, ["mu", "half_life"]] = fit["mu"], fit["half_life"]
-            if steps is None:
-                continue
+    if steps is None:
+        return result
+    return issue_forecasts(result, fits, bonds, lines.index[-1], frequency, steps, direction)
+
+
+def issue_forecasts(stats, fits, bonds, entry, frequency, steps, direction):
+    """Forecast only fitted issues, preserving the sign of the position's residual gain."""
+    result = stats.copy()
+    maturities = _by_issue(bonds).maturity_date
+    for issue in result.index[result.mu.notna()]:
+        try:
             if not np.isfinite(steps) or steps < 1 or steps != int(steps):
                 raise ValueError("Choose a positive whole number of observations.")
             maturity = maturities.loc[issue]
             if pd.isna(maturity) or steps > issue_horizon(entry, maturity, frequency):
                 raise ValueError("Forecast reaches redemption.")
-            values, _ = models.conditional_distributions(fit, x.iloc[-1], steps)
+            values, _ = models.conditional_distributions(fits[issue], result.at[issue, "current"], steps)
             result.at[issue, "change"] = values["change"][0]
             if direction is not None:
                 ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], -direction)
@@ -171,6 +186,53 @@ def quote_weights(nominal, bpv, face, scale):
     if scale is None or not np.isfinite(scale) or scale <= 0:
         raise ValueError("Enter a positive amount per synthetic bp.")
     return -nominal * _bpv_rate(bpv, face) / scale
+
+
+def residual_position(bonds, lines, day, clock, currency, sides, targets, lots=None):
+    """Freeze the actual entry BPVs and use only complete observations of those same issues."""
+    ids = bonds.index
+    if bonds.empty or not ids.is_unique or ids.isna().any() or not ids.isin(lines.columns).all():
+        raise ValueError("Select distinct issues with valuation histories.")
+    market = bonds.market.iloc[0]
+    if (market not in data._MARKETS or not bonds.market.eq(market).all()
+            or not bonds.currency.eq(currency).all() or data._MARKETS[market][0] != currency):
+        raise ValueError("Use one market and currency for all issues.")
+    if (not bonds.quote_date.eq(day).all() or not bonds.settlement_date.ge(day).all()
+            or not bonds.maturity_date.gt(bonds.settlement_date).all()):
+        raise ValueError("Check entry quotes, settlements and redemption dates.")
+    values = lines.loc[:day, ids]
+    if (day not in values.index or not np.isfinite(values.loc[day]).all() or not bonds.independent.isin([True]).all()
+            or not np.isfinite(bonds[["spread_bp", "dirty_price", "fitted_price"]]).all().all()
+            or (bonds[["dirty_price", "fitted_price"]] <= 0).any().any()):
+        raise ValueError("Every leg needs an independent valuation and valid prices on the quote date.")
+    signs = pd.Series(sides, index=ids).map({"Buy": 1, "Sell": -1})
+    if signs.isna().any():
+        raise ValueError("Choose Buy or Sell for each issue.")
+    targets = pd.Series(targets, index=ids, dtype=float)
+    if not np.isfinite(targets).all() or (targets <= 0).any():
+        raise ValueError("Enter a positive target BPV for each issue.")
+    # Fitted prices and BPVs are quoted per 100 face. bond_size returns yield exposure.
+    terms = pd.DataFrame(dict(BPV=bonds.bpv, Face=bonds.get("face_unit", 100.),
+                              Lot=pd.Series(lots, index=ids, dtype=float)))
+    signed = signs * targets
+    _, sized = bond_size(signed, terms, -1, 1.)
+    achieved = signed.where(terms.Lot.isna(), -sized.Exposure)
+    lost = ids[(np.sign(sized.Traded) != signs) | (np.sign(achieved) != signs) | ~np.isfinite(achieved)]
+    if len(lost):
+        raise ValueError(f"{', '.join(lost)} rounded to zero or changed sign. Check the lot size.")
+    legs = bonds.assign(face=sized.Traded, face_unit=terms.Face, signed_bpv=achieved)
+    scale = achieved.abs().max()
+    weights = achieved / scale
+    values = values.loc[max(values[i].first_valid_index() for i in ids):]
+    limit = issue_horizon(day, bonds.maturity_date.min(), clock) if clock in data.FREQUENCIES else 0
+    if len(ids) == 1:
+        series, direction = values[ids[0]].copy(), -int(signs.iloc[0])
+    else:
+        name = "Switch residual" if len(ids) == 2 and signs.sum() == 0 else "Portfolio residual"
+        series, direction = (values @ weights).rename(name), -1
+    series.attrs.update(unit="bp", frequency=clock, limit=limit)
+    return dict(legs=legs, day=day, clock=clock, currency=currency, scale=scale,
+                weights=weights, series=series, direction=direction, limit=limit)
 
 
 def bond_size(weights, terms, side, amount, anchor=None):
@@ -234,7 +296,7 @@ def repo_matches(tenor, start, end, market):
     return due == end or pd.Timestamp(curves._payments([due], market)[0]) == end
 
 
-def bond_carry(positions, end, quotes, *, details=False):
+def bond_carry(positions, end, quotes, *, details=False, observed=False):
     """Signed cash by traded issue. Preserve available components when a financing term is missing."""
     end = pd.Timestamp(end)
     if (positions["Maturity"] <= end).any():
@@ -272,13 +334,98 @@ def bond_carry(positions, end, quotes, *, details=False):
         cash.loc[repo, "Funding"] = interest[repo]
     parts = pd.DataFrame(dict(Price=units * (cash.Roll - cash.Entry), Coupons=units * cash.Flows,
                               Funding=cash.Funding))
-    parts.loc[same] = 0.
+    # When-issued quotes can move even if both trades settle on the issue date.
+    if not observed:
+        parts.loc[same] = 0.
     parts["Carry"] = parts.sum(axis=1, skipna=False)
     if details:
         return parts
     if not np.isfinite(parts.Carry).all():
         raise ValueError("Enter both dirty prices, interim flows and signed funding. Enter zeros explicitly.")
     return parts.Carry
+
+
+def outcome_history(source, result, entry, end):
+    """Reuse dated fits where possible. Any new marks stay outside the estimation history."""
+    market = source["market"]
+    prices, contracts = source["evaluation"]
+    dates = pd.to_datetime(prices.quote_date)
+    history = {entry: result["history"][entry]}
+    sections, pending = {}, {}
+    for day, rows in prices[dates.gt(entry) & dates.le(end)].groupby(dates):
+        published = rows.get("available_date", pd.Series(pd.NaT, index=rows.index))
+        release = data._cutoff(rows, published, "available_timestamp")
+        known = release.isna() | release.le(data._cutoff(rows, rows.quote_date, "quote_timestamp"))
+        if day in result["history"] and known.all():
+            history[day] = result["history"][day]
+            sections[day] = source["history"][day]
+            continue
+        if not known.any():
+            history[day] = dict(error="No quotes available on the valuation date.")
+            continue
+        try:
+            dated = data.prepare_bonds(rows[known], market, terms=contracts)
+            sample = data.bond_history(dated, {c: c for c in dated}, source["issuer"], source["currency"],
+                                       market, day, day)
+            sections[day] = pending[day] = sample["history"][day]
+        except ValueError as exc:
+            history[day] = dict(error=str(exc))
+    if pending:
+        history.update(curves.fit_history(pending, market, *result["settings"]))
+    return history, sections
+
+
+def observed_exit(position, history, end, target=None, stop=None):
+    """Use the first observed crossing at its actual quote, or the predeclared horizon."""
+    legs, direction = position["legs"], position["direction"]
+    residuals = issue_history(history, legs.index, end, forward=True)
+    for day, fit in history.items():
+        if day == position["day"] or "error" in fit:
+            continue
+        rows = _by_issue(fit["bonds"]).reindex(legs.index)
+        same = rows.maturity_date.eq(legs.maturity_date) & rows.coupon_pct.eq(legs.coupon_pct)
+        residuals.loc[day, ~same] = np.nan
+    path = residuals.iloc[:, 0] if len(legs) == 1 else residuals @ position["weights"]
+    for date, value in path.iloc[1:].items():
+        if target is not None and direction * (value - target) >= 0:
+            return path.loc[:date], "Target"
+        if stop is not None and direction * (value - stop) <= 0:
+            return path.loc[:date], "Stop"
+    return path, "Horizon"
+
+
+def position_cash(position, end, terms, *, settlement=None, spline=None, rows=None):
+    """Signed dirty-price and coupon cash. An observed exit never uses the projected roll."""
+    legs = position["legs"]
+    market = legs.market.iloc[0]
+    sizes = pd.DataFrame(dict(ID=legs.index, Currency=legs.currency, Quote=legs.quote_date,
+                              Maturity=legs.maturity_date, Traded=legs.face, Face=legs.face_unit))
+    quotes = sizes.assign(Entry=legs.dirty_price, Settlement=legs.settlement_date, Exit=settlement,
+                          Horizon=end, Flows=np.nan, Roll=np.nan, Rate=terms.Rate, Basis=terms.Basis)
+    if spline is None:
+        if isinstance(rows, pd.DataFrame):
+            exact = rows.quote_date.eq(end) & rows.issue_id.isin(legs.index)
+            marks, _ = curves.prepare(rows.loc[exact], market, min_years=0)
+            if not marks.empty:
+                marks = _by_issue(marks).reindex(legs.index)
+                same = marks.maturity_date.eq(legs.maturity_date) & marks.coupon_pct.eq(legs.coupon_pct)
+                quotes["Exit"] = marks.settlement_date.where(same)
+                quotes["Roll"] = marks.dirty_price.where(same)
+        quotes = quotes.dropna(subset=["Exit"])
+    for issue, exit_date in quotes.Exit.items():
+        row = legs.loc[issue]
+        if spline is not None:
+            try:
+                roll = curves.roll(row, market, spline, exit_date)
+                quotes.loc[issue, ["Roll", "Flows"]] = roll["roll_price"], roll["coupons"]
+                continue
+            except ValueError:
+                pass  # Coupons and financing can still be known outside the curve's support.
+        quotes.at[issue, "Flows"] = curves.coupon_flows(row, market, exit_date)["coupons"]
+    cash = bond_carry(sizes.loc[quotes.index], end, quotes, details=True, observed=spline is None).reindex(legs.index)
+    return pd.DataFrame({"Settlement": pd.to_datetime(quotes.Exit), "Dirty price change": cash.Price, "Coupons": cash.Coupons,
+                         "Gross cash": cash.Price + cash.Coupons, "Funding": cash.Funding,
+                         "Costs": terms.Costs, "Net cash": cash.Carry - terms.Costs}, index=legs.index)
 
 
 _EPS = np.finfo(float).eps
