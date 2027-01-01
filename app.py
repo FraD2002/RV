@@ -22,8 +22,8 @@ PAGES = {
         "Load dated bond prices per 100 and optionally an external curve. Check coupon units, price convention "
         "and settlement under Edit data. Choose a history on Yield Curves before running PCA."),
     "curves": ("Data", "Yield Curves",
-        "Review a reference curve, value individual bonds and confirm which history to use for PCA."),
-    "individual": ("Data", "Individual Series",
+        "Review the curve, choose a history for PCA or analyse fitted bond valuations on the selected quote date."),
+    "individual": ("Principal Component Analysis", "Individual Series",
         "Inspect each series on the dates shared by the instruments. Check for gaps, unusual moves "
         "and inconsistent units."),
     "rich_cheap": ("Bond Relative Value", "Rich/Cheap Analysis",
@@ -33,8 +33,8 @@ PAGES = {
         "It excludes outright rate exposure, carry, financing and trading costs. "
         "It is not the expected return of an unhedged bond."),
     "valuation_history": ("Bond Relative Value", "Valuation History",
-        "Inspect one issue through the selected quote date. Its fitted equilibrium may differ from zero. "
-        "Screening estimates do not establish stationarity."),
+        "Compare selected issues through the quote date or inspect one issue. "
+        "The fitted equilibrium can differ from zero. Only a stationarity pass opens model diagnostics."),
     "structure": ("Principal Component Analysis", "Factor Structure",
         "See how much variation each component explains and how each maturity responds to it. "
         "Decide which movements have an economic interpretation."),
@@ -985,6 +985,9 @@ def load_bonds(source):
         clear_curves()
         if not source:
             state.pop("curve_source", None)
+            if issue_research:
+                state.analysis = "PCA"
+                st.rerun()
             return
         state.pop("curve_date", None)
         if set(state.get("curve_effects", ())) - set(source["fields"]):
@@ -1307,7 +1310,7 @@ def curve_controls(source, day, settings, button):
 
 
 def pca_history(source, years, different_convention):
-    st.subheader("PCA history")
+    st.subheader("Principal Component Analysis")
     refs = state.references
     choices = {k: v["panel"] for k, v in refs.items() if "panel" in v and (years or k != "Fed GSW parameters")}
     if "curve_rates" in state:
@@ -1320,7 +1323,8 @@ def pca_history(source, years, different_convention):
     active = state.get("panel", {}).get("origin")
     if len(choices) > 1:
         chosen = st.selectbox("PCA history", list(choices), index=list(choices).index(active) if active in choices else None,
-                              placeholder="Choose a history", key="curve_pca_source", label_visibility="collapsed")
+                              placeholder="Choose a history", key="curve_pca_source", label_visibility="collapsed",
+                              persist_state="session")
     else:
         chosen = next(iter(choices), None)
     panel = choices.get(chosen)
@@ -1330,12 +1334,11 @@ def pca_history(source, years, different_convention):
         kind = YIELD_LABELS.get(panel["kind"], "Unspecified yield convention")
         tenors = ", ".join(panel["meta"].Maturity.map(tenor))
         frequency = panel["frequency"] or "Frequency unknown"
-        st.caption(f"{label} · {kind} · {tenors} · {frequency} {panel['mode'].lower()} · "
+        note = "Local par yields" if chosen == "Bond curve" and different_convention else kind
+        st.caption(f"{label} · {note} · {tenors} · {frequency} {panel['mode'].lower()} · "
                    f"{short_dates(dates[0], dates[-1])} · {len(dates):,} observations")
-        if chosen == "Bond curve" and different_convention:
-            st.caption("Local PCA uses constant-maturity par yields under the fitted curve's convention.")
-    elif not choices:
-        st.caption("PCA requires two maturities and two common observations after sampling and differencing.")
+    else:
+        st.caption("Choose a history for PCA." if choices else "PCA requires two maturities and two common observations.")
     return panel
 
 
@@ -1375,7 +1378,7 @@ def show_curves(source):
                         break
         day = date_area.selectbox("Quote date", dates[::-1], format_func=lambda d: f"{d:%Y-%m-%d}", key="curve_date",
                                   width="stretch" if source else 220, persist_state="session",
-                                  on_change=drop_keys, args=("rv_",))
+                                  on_change=change_quote_date)
     if source:
         current = curve_controls(source, day, settings, button)
         view = "Bond yields"
@@ -1407,15 +1410,21 @@ def show_curves(source):
         different = show_yields(source, ref, day, years)
     if source:
         fit_warnings(source, day, current, method)
-    panel = pca_history(source, years, different)
-    with st.container(horizontal=True):
-        if st.button("Use for PCA", key="curve_use", disabled=panel is None):
+    left, right = st.columns(2, gap="large")
+    with left:
+        with st.container(height="stretch"):
+            panel = pca_history(source, years, different)
+        if st.button("Use for PCA", key="curve_use", disabled=panel is None, width="stretch"):
             load_pca(panel)
-            state.page = "individual"
+            state.update(analysis="PCA", page="individual")
             st.rerun()
+    with right:
         problem = valuation_problem()
-        st.button("Analyse bonds", key="rv_open", disabled=bool(problem), help=problem,
-                  on_click=state.update, kwargs={"page": "rich_cheap"})
+        with st.container(height="stretch"):
+            st.subheader("Bond Relative Value")
+            st.caption(problem or f"{day:%d %b %Y} · {valued(current['bonds']).sum():,} valued issues")
+        st.button("Analyse bonds", key="rv_open", disabled=bool(problem), width="stretch",
+                  on_click=state.update, kwargs={"analysis": "Bond RV", "page": "rich_cheap"})
 
 
 def drop_keys(*prefixes):
@@ -1491,8 +1500,8 @@ def clear_passage():
     clear_execution()
 
 
-def clear_results():
-    if issue_research:
+def clear_results(issue=False):
+    if issue:
         drop_keys("rv_ou_fit", "rv_ou_passage_", "rv_ou_simulation", "rv_ou_refit_", "rv_ou_parameter")
         return
     change_direction(False)
@@ -1525,7 +1534,7 @@ def pca_period(levels, mode):
 
 def title(key):
     if key == "spread" and issue_research:
-        return "Yield residual"
+        return "Yield Residual"
     if key == "maturities" and not state.get("panel", {}).get("ordered", True):
         return "Asset Selection"
     return PAGES[key][1]
@@ -1577,7 +1586,7 @@ def position_label(draft):
 
 
 def context_line():
-    if issue_research:
+    if issue_research and page not in RV_PAGES and page not in ("sources", "curves"):
         sample = state.rv_sample
         method = method_label(state.curve_result["settings"][-1], state.curve_source)
         files = state.curve_files
@@ -1620,16 +1629,24 @@ def context_line():
                    f"{panel['frequency'] or 'Frequency unknown'} · {period(panel['levels'], 'level')}")
 
 
+def in_route(key):
+    return PAGES[key][0] in ("Data", "Mean Reversion") or (key in RV_PAGES) == issue_research
+
+
 def locked(key, reason):
+    if not in_route(key):
+        return "Switch analysis routes to open this page."
     if key == "sources":
         return None
     if key == "curves":
         return None if "curve_source" in state or state.get("references") else "Select a reference or bond prices on Sources."
     if key in RV_PAGES:
         return valuation_problem()
-    if issue_research and key in ("bonds", "execution"):
-        return "Return to the PCA position for trade implementation."
     if key == "spread" or key in RESEARCH:
+        if issue_research:
+            reason = state.get("rv_ou_tests", {}).get("reason")
+        if issue_research and "rv_sample" not in state:
+            return "Inspect an issue with consecutive independent valuations on Valuation History."
         if not issue_research and "confirmed" not in state:
             return "Confirm a spread on Hedge Stability."
         if key in RESEARCH and reason:
@@ -1663,7 +1680,11 @@ def sidebar(reason):
     with st.sidebar.container(gap=None):
         section = None
         for key, (group, *_) in PAGES.items():
-            if key == "curves" and locked(key, reason):
+            if key == "individual" and "curve_source" in state:
+                st.space(8)
+                st.segmented_control("Analysis", ["PCA", "Bond RV"], required=True, key="analysis",
+                                     width="stretch", on_change=state.update, kwargs={"page": None})
+            if not in_route(key) or key == "curves" and locked(key, reason):
                 continue
             if group != section:
                 st.space(8)
@@ -1742,7 +1763,10 @@ def show_spread(series, tests, evidence, reason):
         st.warning(reason)
     else:
         st.text("Eligible for mean reversion analysis.")
-    with st.expander("First differences"):
+    with st.expander("First differences", key=model_key("differences"),
+                     on_change="rerun" if issue_research else "ignore") as view:
+        if issue_research and not view.open:
+            return
         changes = show_changes(series)
         if "changes" not in tests:
             tests["changes"] = diagnostics.stationarity(changes)
@@ -1754,30 +1778,22 @@ def show_spread(series, tests, evidence, reason):
         st.text(diagnostics.integration_order(evidence, support))
 
 
-def screen(series, source):
+def screen(series, source=None):
     identity = source, diagnostics.STATIONARITY_SPECIFICATION
     key = model_key("tests")
-    if state.get(key, {}).get("identity") != identity:
+    if not issue_research and (state.get(key, {}).get("identity") != identity or "reason" not in state[key]):
         if page in ("factors", "idea", "maturities"):
             return "Review the confirmed position on Spread."
         clear_results()
-        state[key] = dict(identity=identity, levels=diagnostics.stationarity(series))
-
-    tests = state[key]["levels"]
-    evidence, reason = diagnostics.joint_stationarity(*tests)
+        state[key] = dict(identity=identity, **diagnostics.level_tests(series))
+    tests = state[key]
+    reason = tests["reason"]
     if not issue_research and not time_ready(series):
         reason = "Check the frequency and gaps on Sources."
-    elif evidence is True:
-        reason = None
-    elif evidence is False:
-        reason = "ADF does not reject a unit root and KPSS rejects stationarity."
-    elif None in tests:
-        missing = [name for name, result in zip(("ADF", "KPSS"), tests) if result is None]
-        reason = f"Unavailable test results for {' and '.join(missing)}."
     if reason and model_key("fit") in state:
-        clear_results()
+        clear_results(issue_research)
     if page == "spread":
-        show_spread(series, state[key], evidence, reason)
+        show_spread(series, tests, tests["evidence"], reason)
     return reason
 
 
@@ -1819,6 +1835,10 @@ def dated_chart(values, label, key=None, *, right=None, height=310, limits=None,
             blank = dates[:-1][gaps] + pd.Timedelta(days=1)
             values = values.reindex(dates.union(blank))
     figure = diagnostics.timeline(values, label, right, selected=selected)
+    if key == "rv_comparison":
+        for line, count in zip(figure["series"], values.count()):
+            if count == 1:
+                line.update(showSymbol=True, symbol="circle")
     if mean is not None:
         figure["series"][0]["markLine"]["data"].append(
             dict(yAxis=mean, lineStyle=dict(type="dashed", color=diagnostics.ACCENT)))
@@ -3095,7 +3115,7 @@ def show_estimate(series):
     key = model_key("fit")
     st.latex(r"dX_t=\kappa(\mu-X_t)\,dt+\sigma\,dW_t")
     if st.button("Fit OU", key="estimate", type="primary"):
-        clear_results()
+        clear_results(issue_research)
         try:
             state[key] = models.fit_ou(series)
         except (ValueError, ArithmeticError) as exc:
@@ -3255,6 +3275,12 @@ def fitted_issues(panel, market, day):
     return supplied_issues(market, day, cutoff)
 
 
+def change_quote_date():
+    selected = state.get("rv_selected", [])
+    drop_keys("rv_")
+    state.rv_selected = selected
+
+
 def valuation_date():
     history = state.curve_result["history"]
     return next(iter(history)) if len(history) == 1 else state.curve_date
@@ -3291,54 +3317,109 @@ def issue_estimates(history, day, clock, cache, requested, area, key):
             horizon = area.selectbox("Issue forecast horizon", list(options), index=list(options).index(default),
                                      key=key, persist_state="session", width=220)
     steps = options.get(horizon)
+    eligible = None
+    if issue_research:
+        tests = cache.setdefault("tests", {})
+        for issue in requested:
+            if issue not in tests:
+                tests[issue] = diagnostics.level_tests(lines[issue], issue_frequency=clock)
+        eligible = {i for i in requested if tests[i]["label"] == "Pass"}
     stats = cache.get(steps, pd.DataFrame())
     missing = [i for i in requested if i not in stats.index]
     if missing:
-        calculated = pca.issue_stats(lines[missing], entry, clock, steps, direction=1)
+        calculated = pca.issue_stats(lines[missing], entry, clock, steps, direction=1, eligible=eligible)
+        if issue_research:
+            calculated["stationarity"] = [tests[i]["label"] for i in missing]
         stats = cache[steps] = pd.concat([stats, calculated])
     return lines, stats, horizon
 
 
-def rich_cheap_table(bonds, stats, clock, horizon):
-    maturities = bonds.maturity_date
-    with st.expander("Filters"), st.container(horizontal=True):
-        first, last = maturities.min().date(), maturities.max().date()
-        dates = st.date_input("Maturity range", (first, last), min_value=first, max_value=last,
-                              key="rv_maturity", persist_state="session", format="YYYY-MM-DD")
-        status = st.multiselect("Status", ["Rich", "Cheap"], key="rv_status", persist_state="session")
-        score = st.number_input("Minimum absolute Z-score", min_value=0., value=None, step=.1,
-                                key="rv_score", persist_state="session")
+def issue_table(bonds, stats, clock, horizon, *, compare=False):
     table = bonds[["maturity_date", "spread_bp", "status"]].rename(columns={
         "maturity_date": "Maturity", "spread_bp": YIELD_RESIDUAL, "status": "Status"})
     table["Obs."] = stats["count"]
     table["Z-score"] = stats.z
+    table["Stationarity"] = stats.stationarity
     half = f"Half-life ({PERIODS[clock]})" if clock else "Half-life"
     sharpe = "Gross Sharpe · Long bond" + (f" · {horizon}" if horizon else "")
     table[half], table[sharpe] = stats.half_life, stats.sharpe
+    if compare:
+        table = table.drop(columns=["Maturity", "Status"])
+    else:
+        table = filter_issues(table)
+    colors = {"Rich": "color: #a33e36", "Cheap": "color: #137066", "Pass": "color: #137066",
+              "Fail": "color: #a33e36", "Inconclusive": "color: #85610e", "Unavailable": "color: #66717c"}
+    colored = ["Stationarity"] if compare else ["Status", "Stationarity"]
+    display = table.rename_axis("Issue ID").reset_index().style.map(colors.get, subset=colored)
+    formats = {k: st.column_config.NumberColumn(format="%.2f") for k in ("Z-score", half, sharpe)}
+    formats["Maturity"] = st.column_config.DateColumn(format="YYYY-MM-DD")
+    formats[YIELD_RESIDUAL] = st.column_config.NumberColumn(format="%.3f")
+    if not compare:
+        formats["Stationarity"] = st.column_config.TextColumn(help=(
+            "ADF and KPSS test each issue individually at 5%. Screening many bonds can produce false positives. "
+            "A pass does not establish profitable convergence."))
+    options = dict(column_config=formats, hide_index=True, row_height=28, placeholder="—",
+                   alt="Current issue valuations and historical estimates for a long bond")
+    if compare:
+        st.dataframe(display, key="rv_compare_table", **options)
+        return
+    rich_cheap_table(display, table.index, options)
+
+
+def filter_issues(table):
+    with st.expander("Filters"):
+        left, right = st.columns(2)
+        first, last = table.Maturity.min().date(), table.Maturity.max().date()
+        dates = left.date_input("Maturity range", (first, last), min_value=first, max_value=last,
+                                key="rv_maturity", persist_state="session", format="YYYY-MM-DD")
+        status = right.multiselect("Status", ["Rich", "Cheap"], key="rv_status", persist_state="session")
+        score = left.number_input("Minimum absolute Z-score", min_value=0., value=None, step=.1,
+                                  key="rv_score", persist_state="session")
+        results = right.multiselect("Stationarity", ["Pass", "Fail", "Inconclusive", "Unavailable"],
+                                    key="rv_stationarity", persist_state="session")
     if len(dates) == 2:
         table = table[table.Maturity.dt.date.between(*dates)]
     if status:
         table = table[table.Status.isin(status)]
     if score is not None:
         table = table[table["Z-score"].abs() >= score]
+    if results:
+        table = table[table.Stationarity.isin(results)]
+    return table
 
-    def inspect():
+
+def view_issue(issue):
+    if issue != state.get("rv_issue"):
+        drop_keys("rv_ou_", "rv_sample")
+        state.rv_issue = issue
+    state.page = "valuation_history"
+
+
+def rich_cheap_table(display, visible, options):
+    selected = state.rv_selected
+
+    def select():
+        # Streamlit reports original row positions even when the browser has sorted the table.
         rows = state.rv_table["selection"]["rows"]
-        if rows:
-            issue = table.index[rows[0]]
-            if issue != state.get("rv_issue"):
-                drop_keys("rv_ou_")
-            state.rv_issue = issue
-            state.page = "valuation_history"
+        hidden = [i for i in selected if i not in visible]
+        state.rv_selected = hidden + list(visible.take(rows))
+        if state.get("rv_issue") not in state.rv_selected:
+            drop_keys("rv_issue", "rv_sample", "rv_ou_")
 
-    colors = {"Rich": "color: #a33e36", "Cheap": "color: #137066"}
-    display = table.rename_axis("Issue ID").reset_index().style.map(colors.get, subset=["Status"])
-    formats = {k: st.column_config.NumberColumn(format="%.2f") for k in ("Z-score", half, sharpe)}
-    formats["Maturity"] = st.column_config.DateColumn(format="YYYY-MM-DD")
-    formats[YIELD_RESIDUAL] = st.column_config.NumberColumn(format="%.3f")
-    st.dataframe(display, column_config=formats, hide_index=True, row_height=28, placeholder="—",
-                 key="rv_table", selection_mode="single-row", on_select=inspect,
-                 alt="Current issue valuations and historical estimates for a long bond")
+    checked = np.flatnonzero(visible.isin(selected)).tolist()
+    if "rv_table" not in state or state.rv_table["selection"]["rows"] != checked:
+        state.rv_table = {"selection": {"rows": checked, "columns": [], "cells": []}}
+    st.dataframe(display, key="rv_table", selection_mode="multi-row", on_select=select, **options)
+    count = len(selected)
+    action = "Compare histories" if count > 1 else "View history"
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.button(f"{action} ({count})", key="rv_view", disabled=not count, on_click=view_issue,
+                  args=(selected[0] if count == 1 else None,))
+        if count:
+            st.button("Clear selection", key="rv_clear", type="tertiary", on_click=drop_keys,
+                      args=("rv_selected", "rv_issue", "rv_sample", "rv_ou_"))
+        if count > len(checked):
+            st.caption(f"Hidden by filters · {count - len(checked)} selected")
 
 
 def coefficient_history(history, dates, clock):
@@ -3362,36 +3443,45 @@ def show_bond_value():
     bonds = entry.loc[valued(entry)].set_index("issue_id")
     bonds.loc[~bonds.independent, "status"] = "Mechanically fitted"
     clock = "Weekly" if source["weekly"] else source["frequency"]
-    cache = state.setdefault("rv_analysis", {})
+    cache = state.setdefault("rv_analysis", {"spec": diagnostics.STATIONARITY_SPECIFICATION})
+    selected = state.rv_selected = [i for i in state.get("rv_selected", []) if i in bonds.index]
     if page == "rich_cheap":
         method = method_label(result["settings"][-1], source)
         st.caption(f"{day:%d %b %Y} · {method} · {len(bonds):,} issue{'s' if len(bonds) != 1 else ''}")
         _, stats, horizon = issue_estimates(history, day, clock, cache, bonds.index, st, "rv_horizon")
-        rich_cheap_table(bonds, stats, clock, horizon)
+        issue_table(bonds, stats, clock, horizon)
         return
-    issue = st.selectbox("Issue ID", sorted(bonds.index), index=None, key="rv_issue", persist_state="session",
-                         placeholder="Select an issue", on_change=drop_keys, args=("rv_ou_",))
-    requested = [] if issue is None else [issue]
+    comparing = len(selected) > 1
+    issue = st.selectbox("Issue ID", selected if comparing else sorted(bonds.index), index=None, key="rv_issue",
+                         placeholder="Inspect one of the selected issues" if comparing else "Select an issue",
+                         persist_state="session", on_change=drop_keys, args=("rv_ou_", "rv_sample"))
+    requested = [issue] if issue else selected if comparing else []
     lines, stats, horizon = issue_estimates(history, day, clock, cache, requested, None, "rv_horizon")
-    if issue is not None:
+    if issue:
         bond = bonds.loc[issue]
         coupon = f" · {bond.coupon_pct:g}%" if pd.notna(bond.coupon_pct) else ""
         st.caption(f"{issue}{coupon} · Maturity {bond.maturity_date:%Y-%m-%d} · Quote {day:%Y-%m-%d} · {bond.status}")
         line = lines[issue]
+        tests = state.rv_ou_tests = cache["tests"][issue]
         issue_detail(line, stats.loc[issue], clock, horizon, "rv_history_line", bond.spread_bp)
+        show_stationarity(tests["levels"], "Yield residual")
+        st.caption(" · ".join(filter(None, (tests["label"], tests["reason"]))))
+        if tests["label"] != "Unavailable":
+            sample = line.loc[line.first_valid_index():].copy()
+            sample.attrs.update(unit="bp", frequency=clock, limit=pca.issue_horizon(day, bond.maturity_date, clock))
+            state.rv_sample = sample
+    elif comparing:
+        st.caption(f"{day:%d %b %Y} · {len(selected)} issues")
+        dated_chart(lines[selected], YIELD_RESIDUAL, "rv_comparison", frequency=clock)
+        issue_table(bonds.loc[selected], stats, clock, horizon, compare=True)
     coefficient_history(history, lines.index, clock)
     with st.container(horizontal=True):
         st.button("Back to Rich/Cheap Analysis", key="rv_back", on_click=state.update, kwargs={"page": "rich_cheap"})
-        if issue is not None:
-            sample = line.loc[line.first_valid_index():].copy()
-            ready = sample.notna().all() and data.regular(sample.index, clock)
-            if st.button("Analyse mean reversion", key="rv_revert", disabled=not ready,
-                         help=None if ready else "Requires consecutive independent valuations through the quote date."):
-                limit = pca.issue_horizon(day, bond.maturity_date, clock)
-                sample.attrs.update(unit="bp", frequency=clock, limit=limit)
-                state.rv_sample = sample
-                state.page = "spread"
-                st.rerun()
+        if issue and comparing:
+            st.button("Back to comparison", key="rv_compare", on_click=view_issue, args=(None,))
+        if issue:
+            st.button("Analyse mean reversion", key="rv_revert", disabled="rv_sample" not in state,
+                      on_click=state.update, kwargs={"page": "spread"})
 
 
 def issue_detail(line, row, clock, horizon, key, current):
@@ -4300,7 +4390,7 @@ def refresh_inputs():
         state.page = "sources"
         st.rerun()
     hedge = state.get("draft", {}).get("hedge")
-    if hedge and page != "hedge" and files_changed(hedge["digests"]):
+    if not issue_research and hedge and page != "hedge" and files_changed(hedge["digests"]):
         state.page = "hedge"
         st.rerun()
 
@@ -4385,21 +4475,38 @@ def next_page():
 
 
 st.set_page_config(page_title="Relative Value · PCA & Mean Reversion", layout="wide")
-page = state.setdefault("page", "sources")
-if page != "spread" and page not in RESEARCH:
-    state.pop("rv_sample", None)
-issue_research = "rv_sample" in state
+issue_research = state.setdefault("analysis", "PCA") == "Bond RV"
+last_page = "rv_page" if issue_research else "pc_page"
+entry = "rich_cheap" if issue_research else "individual"
+restore = state.setdefault("page", "sources") is None
+if restore:
+    state.page = state.get(last_page, entry)
+page = state.page
 refresh_inputs()
+if "rv_analysis" in state and state.rv_analysis.get("spec") != diagnostics.STATIONARITY_SPECIFICATION:
+    drop_keys("rv_analysis", "rv_sample", "rv_ou_")
+    if issue_research and PAGES[page][0] == "Mean Reversion":
+        state.page = "valuation_history"
+        st.rerun()
 with st.container(width="stretch" if page == "sources" else 1050):
     header()
     context = st.container()
-    sample = state.get("rv_sample") if issue_research else state.get("confirmed", {}).get("series")
-    source_id = (sample.name, sample.index[-1]) if issue_research else state.get("confirmed", {}).get("identity")
-    reason = screen(sample, source_id) if sample is not None else None
+    if issue_research:
+        sample = state.get("rv_sample")
+        reason = screen(sample) if sample is not None else None
+    else:
+        position = state.get("confirmed", {})
+        sample = position.get("series")
+        reason = screen(sample, position["identity"]) if sample is not None else None
     why = locked(page, reason)
+    if why and restore:
+        state.page = next(k for k in (entry, "curves", "sources") if not locked(k, reason))
+        st.rerun()
     if why:
         st.info(why)
     else:
+        if page not in ("sources", "curves"):
+            state[last_page] = page
         try:
             render_page(sample)
         except (ValueError, ArithmeticError) as exc:

@@ -12,6 +12,7 @@ from statsmodels.tsa.stattools import adfuller
 
 import data
 import models
+import pca
 
 
 INK = "#252b2e"
@@ -122,6 +123,32 @@ def joint_stationarity(adf, kpss):
         (True, True): (None, "ADF and KPSS give conflicting results."),
         (False, False): (None, "The tests provide insufficient evidence to determine stationarity."),
     }[adf[-1], kpss[-1]]
+
+
+def level_tests(series, *, issue_frequency=None):
+    """Keep the original test pair and its joint interpretation for screening and inspection."""
+    levels = (None, None)
+    try:
+        if issue_frequency is not None:
+            series = pca.issue_sample(series, issue_frequency)
+            if len(series) == 1:
+                raise ValueError("Only one independent observation.")
+            if series.min() == series.max():
+                raise ValueError("The yield residual is constant.")
+        levels = stationarity(series)
+    except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+        return dict(levels=levels, evidence=None, label="Unavailable", reason=str(exc))
+    evidence, reason = joint_stationarity(*levels)
+    if None in levels:
+        missing = [name for name, result in zip(("ADF", "KPSS"), levels) if result is None]
+        label, reason = "Unavailable", f"Unavailable test results for {' and '.join(missing)}."
+    elif evidence is False:
+        label, reason = "Fail", "ADF does not reject a unit root and KPSS rejects stationarity."
+    elif evidence is True:
+        label, reason = "Pass", None
+    else:
+        label = "Inconclusive"
+    return dict(levels=levels, evidence=evidence, label=label, reason=reason)
 
 
 def integration_order(levels, differences):

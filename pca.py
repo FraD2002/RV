@@ -91,7 +91,19 @@ def issue_horizon(entry, maturity, frequency):
     return steps - int(carry_date(entry, steps, frequency) >= maturity)
 
 
-def issue_stats(lines, bonds, frequency, steps=None, direction=None):
+def issue_sample(series, frequency):
+    """Keep the issue's own consecutive history up to an independent current quote."""
+    if pd.isna(series.iloc[-1]):
+        raise ValueError("No current independent valuation.")
+    if frequency not in data.FREQUENCIES:
+        raise ValueError("Unknown observation frequency.")
+    sample = series.loc[series.first_valid_index():]
+    if sample.isna().any() or (len(sample) > 1 and not data.regular(sample.index, frequency)):
+        raise ValueError("Gaps or irregular observation dates.")
+    return sample
+
+
+def issue_stats(lines, bonds, frequency, steps=None, direction=None, *, eligible=None):
     """Descriptive evidence uses all valid dates. An OU fit needs consecutive observations."""
     result = pd.DataFrame(dict(count=lines.count(), current=lines.iloc[-1], mean=lines.mean(), sd=lines.std()))
     result.loc[(result["count"] > 1) & lines.max().eq(lines.min()), "sd"] = 0.
@@ -101,14 +113,10 @@ def issue_stats(lines, bonds, frequency, steps=None, direction=None):
     maturities = _by_issue(bonds).maturity_date
     entry = lines.index[-1]
     for issue, series in lines.items():
+        if eligible is not None and issue not in eligible:
+            continue
         try:
-            if pd.isna(series.iloc[-1]):
-                raise ValueError("No current independent valuation.")
-            if frequency not in data.FREQUENCIES:
-                raise ValueError("Unknown observation frequency.")
-            x = series.loc[series.first_valid_index():]
-            if x.isna().any() or (len(x) > 1 and not data.regular(x.index, frequency)):
-                raise ValueError("Gaps or irregular observation dates.")
+            x = issue_sample(series, frequency)
             fit = models.fit_ou(x)
             result.loc[issue, ["mu", "half_life"]] = fit["mu"], fit["half_life"]
             if steps is None:
@@ -123,7 +131,7 @@ def issue_stats(lines, bonds, frequency, steps=None, direction=None):
             if direction is not None:
                 ratios = models.trade_ratios(values, steps, data.FREQUENCIES[frequency], -direction)
                 result.at[issue, "sharpe"] = ratios["sharpe"][0]
-        except ValueError as exc:
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
             result.at[issue, "reason"] = str(exc)
     return result
 
