@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from openpyxl import Workbook
 from statsmodels.datasets import macrodata
+from streamlit.dataframe_util import convert_arrow_bytes_to_pandas_df
 from streamlit.testing.v1 import AppTest
 
 import benchmarks
@@ -104,6 +105,15 @@ RESEARCH_PAGES = ("diagnostics", "estimation", "precision", "distributions", "pa
 
 def plotted(chart):
     return next(iter(chart.datasets.values()))
+
+
+def forecast_table(app, column="Expected level"):
+    return next(t.value for t in app.dataframe if column in t.value)
+
+
+def forecast_path(app):
+    chart = app.echarts_chart(key="conditional_path")
+    return plotted(chart).set_index("index")
 
 
 def observed(chart):
@@ -822,6 +832,8 @@ class CurveWorkflowChecks(unittest.TestCase):
         click(app, "distributions")
         self.assertNotIn("pc_overlay", [w.key for w in app.checkbox])
         self.assertEqual(len(app.metric), 2)
+        self.assertEqual([e.label for e in app.main.expander], ["Conditional densities and probabilities"])
+        self.assertNotIn("Residual Sharpe", forecast_table(app, "Expected level (bp)"))
         click(app, "passage")
         app.number_input(key="rv_ou_passage_count").set_value(50)
         app.number_input(key="rv_ou_passage_steps").set_value(3).run()
@@ -883,9 +895,15 @@ class CurveWorkflowChecks(unittest.TestCase):
         self.assertEqual(fit, models.fit_ou(sample))
         click(app, "distributions")
         values, _ = models.conditional_distributions(fit, sample.iloc[-1], 2)
-        summary = app.dataframe[0].value.iloc[0]
+        summary = forecast_table(app, "Convergence estimate (USD)").iloc[0]
         self.assertAlmostEqual(summary["Residual Sharpe"], -values["change"][0] / values["sd"][0])
         self.assertAlmostEqual(summary["Convergence estimate (USD)"], -100 * values["change"][0])
+        self.assertTrue(any(f"Intended exit {dates[-1]:%d %b %Y}" in c.value for c in app.caption))
+        forecasts = forecast_table(app).set_index("Horizon")
+        ratios = forecast_table(app, "Annualized residual Sharpe").set_index("Horizon")
+        self.assertTrue(forecasts.index.equals(ratios.index))
+        self.assertEqual(summary["Residual Sharpe"], ratios.at["2W", "Residual Sharpe"])
+        self.assertEqual(summary["Expected level (bp)"], forecasts.at["2W", "Expected level"])
         click(app, "rv_carry")
         self.assertTrue(app.dataframe[-1].value["Net cash"].isna().all())
         click(app, "next_execution")
@@ -919,7 +937,8 @@ class CurveWorkflowChecks(unittest.TestCase):
                 click(app, "rv_confirm")
                 self.assertIs(state["rv_ou_fit"], cache["fits"]["008"])
                 click(app, "distributions")
-                self.assertAlmostEqual(app.dataframe[0].value.at[0, "Residual Sharpe"], sign * cache[2].at["008", "sharpe"])
+                summary = forecast_table(app, "Convergence estimate (USD)")
+                self.assertAlmostEqual(summary.at[0, "Residual Sharpe"], sign * cache[2].at["008", "sharpe"])
                 click(app, "rv_trade")
 
     def test_reference_and_snapshot(self):
@@ -2793,6 +2812,16 @@ class ForecastChecks(unittest.TestCase):
         np.testing.assert_allclose(variance, .4 * (1 - .6**(2*steps)) / (1 - .6**2))
         grid, pdf = models.normal_grid(mean[-1], values["sd"][-1])
         self.assertAlmostEqual(np.sum(np.diff(grid) * (pdf[1:] + pdf[:-1]) / 2), 1., delta=1e-4)
+        labels = ["1W", "2W", "1M", "2M", "3M", "6M", "9M", "1Y", "7 obs.", "Unconditional"]
+        chart = diag.densities(dict.fromkeys(labels, (grid, pdf)), 1., "bp")
+        styles = {s["name"]: s["lineStyle"] for s in chart["series"][:-1]}
+        self.assertEqual(len({(v["color"], str(v["type"])) for v in styles.values()}), len(labels))
+        self.assertGreater(styles["Unconditional"]["width"], styles["1Y"]["width"])
+        for name in ("9M", "1Y", "Unconditional"):
+            single = diag.densities({name: (grid, pdf)}, 1., "bp")
+            self.assertEqual(single["legend"]["data"], [name])
+            self.assertEqual(single["series"][0]["lineStyle"], styles[name])
+            self.assertEqual(single["series"][-1]["markLine"]["data"], [{"xAxis": 1.}])
         draws = np.concatenate(list(models.path_batches([1.], fit, 10, 16384)))[:, 1:]
         # Estimate Monte Carlo error from 64 independent batches for both moments.
         for samples, expected in ((draws, mean), ((draws-mean)**2, variance)):
@@ -3130,6 +3159,35 @@ class PCAWorkflowChecks(unittest.TestCase):
                 self.check_curve_and_factors(app)
                 self.check_factor_histories(app, months)
                 click(app, "sources")
+
+    def test_external_correlations(self):
+        app = self.treasury()
+        use_curve(app)
+        click(app, "external")
+        app.multiselect(key="explore_files").set_value([TREASURY]).run()
+        b = app.session_state["basis"]
+        rows = [[np.nan, -1., 0., 1.], [-.003, .003, .126, np.nan]]
+        fits = [ValueError() if pd.isna(r) else {"corr": r} for row in rows for r in row]
+        with patch.object(pca, "regress", autospec=True, side_effect=fits):
+            app.multiselect(key="explore_columns").set_value(["DGS2", "DGS5"]).run()
+        main, details = [t for t in app.dataframe if "Factor" in t.value.columns[-1]]
+        np.testing.assert_allclose(pd.concat([main.value, details.value[["Factor 4"]]], axis=1), rows)
+        dates = b["scores"].index
+        self.assertEqual(details.value.loc["DGS2"].tolist(), [len(dates), dates[0], dates[-1], 1.])
+        for table, labels in ((main, [["—", "-1.00", "0.00"], ["0.00", "0.00", "+0.13"]]),
+                              (details, [["+1.00"], ["—"]])):
+            style = table.proto.arrow_data.styler
+            display = convert_arrow_bytes_to_pandas_df(style.display_values)
+            self.assertEqual(display.filter(like="Factor").values.tolist(), labels)
+            self.assertNotRegex(style.styles, "row0_col0" if table is main else "col[012]|row1_col3")
+        self.assertIn("rgb(172, 27, 42)", main.proto.arrow_data.styler.styles)
+        self.assertIn("rgb(249, 249, 249)", main.proto.arrow_data.styler.styles)
+        self.assertIn("rgb(0, 90, 60)", details.proto.arrow_data.styler.styles)
+        with patch.dict(b, factors=b["factors"][:3]):
+            app.run()
+            counts = next(t for t in app.dataframe if "First match" in t.value)
+            pd.testing.assert_frame_equal(counts.value, details.value.drop(columns="Factor 4"))
+            self.assertFalse(counts.proto.arrow_data.styler.styles)
 
     def check_curve_and_factors(self, app):
         panel, b = app.session_state["panel"], app.session_state["basis"]
@@ -3803,19 +3861,26 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "next_distributions")
         self.assertNotIn("simulation", state)
         self.assertNotIn("side", [w.key for w in app.selectbox])
-        self.assertNotIn("Observed", plotted(app.echarts_chart(key="conditional_path")).set_index("index"))
+        self.assertNotIn("Observed", forecast_path(app))
         app.checkbox(key="pc_overlay").check().run()
-        path = plotted(app.echarts_chart(key="conditional_path")).set_index("index")
-        values, _ = models.conditional_distributions(state["fit"], sample.iloc[-1], np.arange(1, 53))
-        weekly = path.loc[np.arange(1, 53)]
+        path = forecast_path(app)
+        future = path[path.index > 0]
+        self.assertIn(52 / 12, future.index)
+        values, _ = models.conditional_distributions(state["fit"], sample.iloc[-1], future.index)
         np.testing.assert_allclose(path.History.dropna(), sample)
         self.assertEqual(path.History.loc[0], path.Mean.loc[0])
-        np.testing.assert_allclose(weekly.Mean, values["mean"])
-        np.testing.assert_allclose(weekly["+2 SD"], values["mean"] + 2 * values["sd"])
+        np.testing.assert_allclose(future.Mean, values["mean"])
+        np.testing.assert_allclose(future["+2 SD"], values["mean"] + 2 * values["sd"])
         np.testing.assert_allclose(path["Long-run mean"], state["fit"]["mu"])
-        long = app.dataframe[0].value.iloc[0]
-        self.assertAlmostEqual(long["Adverse band"], weekly["−2 SD"].iloc[0])
-        self.assertAlmostEqual(long["P&L at band"], long["Adverse band"] - sample.iloc[-1])
+        history = path.loc[path.History.notna(), "Hover"]
+        self.assertEqual(history.tolist(), [f"{date:%Y-%m-%d}\nObserved level  {x:.6g} bp"
+                                            for date, x in sample.items()])
+        for i, tip in enumerate(future.Hover):
+            self.assertIn(f"Expected gross P&L  {values['change'][i]:+.6g} bp", tip)
+            self.assertIn(f"Gross P&L at adverse band  {future['−2 SD'].iloc[i] - sample.iloc[-1]:+.6g} bp", tip)
+        self.assertIn(f"Observed level  {path.Observed.loc[1]:.6g} bp", future.Hover.iloc[0])
+        terminal = forecast_table(app)
+        gross = forecast_table(app, "Sharpe ratio")
         click(app, "passage")
         app.number_input(key="passage_count").set_value(100).run()
         click(app, "run_passage")
@@ -3825,10 +3890,20 @@ class PCAWorkflowChecks(unittest.TestCase):
         self.assertEqual(state["side"], "Long spread")
         click(app, "execution")
         self.assertEqual(state["side"], "Long spread")
-        app.number_input(key="carry").set_value(.5).run()
+        app.number_input(key="carry").set_value(.5)
+        app.number_input(key="cost").set_value(.15).run()
         select(app, "Stop type", "No stop")
         select(app, "Size rule", "One unit")
         click(app, "evaluate")
+        result = state["execution_result"]
+        click(app, "distributions")
+        self.assertFalse(app.number_input)
+        pd.testing.assert_frame_equal(gross, forecast_table(app, "Sharpe ratio"))
+        pd.testing.assert_series_equal(path.Hover, forecast_path(app).Hover)
+        click(app, "execution")
+        self.assertEqual(app.number_input(key="carry").value, .5)
+        self.assertEqual(app.number_input(key="cost").value, .15)
+        self.assertIs(state["execution_result"], result)
         click(app, "passage")
         click(app, "run_passage")
         self.assertIn("execution_result", state)
@@ -3837,8 +3912,9 @@ class PCAWorkflowChecks(unittest.TestCase):
         click(app, "sources")
         click(app, "distributions")
         app.checkbox(key="pc_overlay").check().run()
-        updated = plotted(app.echarts_chart(key="conditional_path")).set_index("index")
+        updated = forecast_path(app)
         self.assertTrue(np.isnan(updated.Observed.loc[1]))
+        self.assertNotIn("Observed level", updated.Hover.loc[1])
         self.assertTrue(np.isfinite(path.Observed.loc[1]))
         pd.testing.assert_series_equal(path.Mean, updated.Mean)
         self.assertEqual(state["confirmed"]["identity"], confirmed["identity"])
@@ -3879,23 +3955,25 @@ class PCAWorkflowChecks(unittest.TestCase):
             for key in ("execution_result", "carry", "stop_type", "size_rule"):
                 self.assertNotIn(key, state)
             click(app, "distributions")
-        self.assertIsNone(app.number_input(key="carry").value)
+        self.assertFalse(app.number_input)
+        self.assertEqual(state["cost"], .15)
         self.assertIs(state["confirmed"], confirmed)
         self.assertIs(state["fit"], fit)
-        short = app.dataframe[0].value.iloc[0]
-        self.assertAlmostEqual(short["Expected P&L"], -long["Expected P&L"])
-        self.assertAlmostEqual(short["Adverse band"], weekly["+2 SD"].iloc[0])
-        self.assertAlmostEqual(short["P&L at band"], sample.iloc[-1] - short["Adverse band"])
+        for i, tip in enumerate(forecast_path(app).Hover.loc[future.index]):
+            self.assertIn(f"Expected gross P&L  {-values['change'][i]:+.6g} bp", tip)
+            self.assertIn(f"Gross P&L at adverse band  {sample.iloc[-1] - future['+2 SD'].iloc[i]:+.6g} bp", tip)
+        pd.testing.assert_frame_equal(terminal, forecast_table(app))
+        np.testing.assert_allclose(forecast_table(app, "Sharpe ratio")[SHARPE_COLUMNS], -gross[SHARPE_COLUMNS])
         click(app, "hedge")
         select(app, "Direction", None)
         click(app, "distributions")
         self.assertEqual(len(app.metric), 2)
-        self.assertEqual(len(app.dataframe), 2)
-        self.assertIn("Observed", plotted(app.echarts_chart(key="conditional_path")))
-        outlook = app.dataframe[0].value
-        self.assertEqual(outlook.columns.tolist(), ["Horizon", "Expected level", "−2 SD", "+2 SD"])
+        self.assertEqual(len(app.dataframe), 1)
+        self.assertIn("Observed", forecast_path(app))
+        self.assertFalse(forecast_path(app).Hover.str.contains("P&L").any())
+        pd.testing.assert_frame_equal(terminal, forecast_table(app))
         app.checkbox(key="pc_overlay").uncheck().run()
-        pd.testing.assert_frame_equal(outlook, app.dataframe[0].value)
+        pd.testing.assert_frame_equal(terminal, forecast_table(app))
         click(app, "hedge")
         app.checkbox(key="pc_restrict").check().run()
         self.assertIsNone(app.selectbox(key="side").value)
@@ -3954,18 +4032,19 @@ class WorkflowChecks(unittest.TestCase):
                 click(app, "estimation")
                 click(app, "estimate")
                 click(app, "distributions")
-                week, table, ratios = [d.value for d in app.dataframe]
+                table, ratios = forecast_table(app), forecast_table(app, "Sharpe ratio")
                 self.assertEqual(ratios.columns.tolist(), ["Horizon", *SHARPE_COLUMNS])
+                self.assertEqual(ratios.Horizon.tolist(), table.Horizon.tolist())
                 weeks = [252/5, 252/10] if frequency == "Daily" else [52, 26]
                 factors = np.sqrt([*weeks, 12, 6, 4, 2, 4/3, 1])
                 raw = table["Expected change"] / table["Std. dev."]
                 np.testing.assert_allclose(ratios["Sharpe ratio"], raw)
                 np.testing.assert_allclose(ratios["Annualized Sharpe ratio"], raw * factors)
                 step = 5 if frequency == "Daily" else data.FREQUENCIES[frequency] / 52
-                path = plotted(app.echarts_chart(key="conditional_path")).set_index("index")
-                self.assertEqual(week.Horizon[0], "1 week")
-                self.assertAlmostEqual(week["Adverse band"][0], path.loc[step, "−2 SD"])
-                self.assertAlmostEqual(week["Expected P&L"][0], table["Expected change"][0])
+                path = forecast_path(app)
+                self.assertIn("Horizon  1W", path.at[step, "Hover"])
+                self.assertIn(f"Expected gross P&L  {table['Expected change'][0]:+.6g} bp", path.at[step, "Hover"])
+                self.assertFalse(any("Expected gross P&L" in m.value for m in app.markdown))
                 self.assertAlmostEqual(float(app.metric[2].value), app.session_state["fit"]["mu"] - 1, places=4)
 
     def test_distributions_and_sample_change(self):
@@ -3979,15 +4058,17 @@ class WorkflowChecks(unittest.TestCase):
             refit.assert_not_called()
             simulate.assert_not_called()
         self.assertNotIn("simulation", app.session_state)
-        self.assertTrue(any("between observations" in c.value for c in app.caption))
-        week, table = app.dataframe
+        self.assertFalse(any("One week" in c.value for c in app.caption))
+        self.assertTrue(any("between observations" in h.value for h in app.html))
         self.assertEqual(len(app.metric), 2)
-        self.assertEqual(week.value.columns.tolist(), ["Horizon", "Expected level", "−2 SD", "+2 SD"])
+        self.assertEqual([e.label for e in app.main.expander], ["Conditional densities and probabilities"])
+        self.assertEqual(len(app.dataframe), 1)
         self.assertNotIn("side", [w.key for w in app.selectbox])
         self.assertNotIn("run_forecast", [w.key for w in app.button])
         self.assertFalse(app.number_input)
-        rows = table.value
+        rows = forecast_table(app)
         self.assertEqual(rows.columns.tolist(), ["Horizon", *FORECAST_COLUMNS])
+        np.testing.assert_allclose(rows["P(increase)"] + rows["P(decrease)"], 1.)
         labels = ["1W", "2W", "1M", "2M", "3M", "6M", "9M", "1Y"]
         self.assertEqual(rows.Horizon.tolist(), labels)
         n = np.array([12/52, 24/52, 1, 2, 3, 6, 9, 12])
@@ -4008,21 +4089,32 @@ class WorkflowChecks(unittest.TestCase):
             self.assertAlmostEqual(x.iloc[y.argmax()], mean)
             self.assertAlmostEqual(y.max(), 1 / (sd * np.sqrt(2 * np.pi)))
             np.testing.assert_allclose([x.min(), x.max()], [mean - 4 * sd, mean + 4 * sd])
-        np.testing.assert_allclose(week.value.iloc[0, 1:].astype(float),
-                                   means[0] + np.array([0, -2, 2]) * sds[0])
+        path = forecast_path(app)
+        tooltip = app.echarts_chart(key="conditional_path").spec["tooltip"]
+        self.assertEqual(tooltip["trigger"], "axis")
+        self.assertEqual(tooltip["formatter"], "{@Hover}")
+        for step, label, mean, sd in zip(n, labels, means, sds):
+            self.assertEqual(path.at[step, "Hover"].splitlines(), [
+                f"Horizon  {label}", f"Expected level  {mean:.6g} bp",
+                f"Lower band (−2 SD)  {mean - 2*sd:.6g} bp", f"Upper band (+2 SD)  {mean + 2*sd:.6g} bp"])
+        self.assertIn("Horizon  5 months", path.at[5, "Hover"])
         app.session_state["side"] = "Long spread"
-        app.run()
-        app.number_input(key="carry").set_value(1.2)
-        app.number_input(key="cost").set_value(.15).run()
-        sharpe = app.dataframe[-1].value
-        expected = (rows["Expected change"] + 1.2 * n / 12 - .3) / rows["Std. dev."]
-        np.testing.assert_allclose(sharpe["Adjusted Sharpe"], expected)
-        np.testing.assert_allclose(sharpe["Adjusted annualized"], expected * np.sqrt(12/n))
+        with patch.object(models, "trade_ratios", wraps=models.trade_ratios) as ratios:
+            app.run()
+            ratios.assert_called_once()
+            self.assertEqual(len(ratios.call_args.args), 4)
+        self.assertFalse(app.number_input)
+        self.assertEqual([e.label for e in app.main.expander],
+                         ["Conditional densities and probabilities", "Ex ante Sharpe ratio"])
+        sharpe = forecast_table(app, "Sharpe ratio")
+        self.assertEqual(sharpe.Horizon.tolist(), labels)
         app.checkbox(key="show_sharpe").check().run()
         self.assertEqual(len(app.echarts_chart), 3)
+        np.testing.assert_allclose(plotted(app.echarts_chart[-1]), np.column_stack([n, sharpe[SHARPE_COLUMNS]]))
         app.session_state["fit"] = dict(fit, mu=1.)
         app.run()
-        np.testing.assert_array_equal(app.dataframe[-1].value[SHARPE_COLUMNS].to_numpy(), 0)
+        np.testing.assert_array_equal(forecast_table(app, "Sharpe ratio")[SHARPE_COLUMNS].to_numpy(), 0)
+        self.assertIn("Expected gross P&L  +0 bp", forecast_path(app).at[1, "Hover"])
         self.assertEqual(float(app.metric[2].value), 0)
         seed_spread(app, app.session_state["confirmed"]["series"].iloc[:-1])
         self.assertNotIn("fit", app.session_state)
@@ -4067,7 +4159,7 @@ class WorkflowChecks(unittest.TestCase):
             app.segmented_control(key="passage_view").set_value("Cumulative probability").run()
             self.assertEqual(app.echarts_chart(key="passage_plot").spec["yAxis"]["max"], 100)
             click(app, "distributions")
-            forecasts = app.dataframe[0].value
+            forecasts = forecast_table(app)
             refit.assert_not_called()
             click(app, "precision")
             app.number_input(key="simulations").set_value(20).run()
@@ -4099,7 +4191,7 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual(app.dataframe[1].value.Horizon.iloc[-1], "2Y")
             self.assertIs(app.session_state["simulation"], precision)
             click(app, "distributions")
-            pd.testing.assert_frame_equal(app.dataframe[0].value, forecasts)
+            pd.testing.assert_frame_equal(forecast_table(app), forecasts)
             refit.assert_not_called()
         click(app, "estimation")
         click(app, "estimate")

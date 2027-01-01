@@ -81,8 +81,13 @@ PAGES = {
         "Examine how much the parameter estimates could vary across samples under the fitted "
         "model. The position weights are held fixed."),
     "distributions": ("Mean Reversion", "Conditional Distributions",
-        "Compare convergence to the fitted mean with a one-week adverse move. Gross P&L uses the "
-        "direction chosen on Hedge Ratios and excludes carry and trading costs."),
+        "Gross P&L uses the direction chosen on Hedge Ratios and is per spread unit before carry and trading costs. "
+        "P&L at the mean assumes an exit at equilibrium with no fixed date. The ±2 SD bands cover about 95.45% "
+        "of the Gaussian forecast at each date given the fitted parameters. The spread can cross either band "
+        "earlier. The bands neither limit losses nor trigger exits. You can choose a moving stop on Execution Strategies. "
+        "The adverse band is the lower band for a long position and the upper band for a short position. "
+        "The model estimates the Sharpe ratio as expected gross P&L divided by its standard deviation. "
+        "Annualization assumes repeatable opportunities with comparable, independent returns."),
     "passage": ("Mean Reversion", "First Passage Times",
         "Estimate how long individual paths take to reach the fitted mean or another level. "
         "Half-life measures how long the expected gap takes to halve."),
@@ -1561,6 +1566,11 @@ def header():
                          "observation dates. Later prices are indicative marks for evaluation only.",
         }.get(page, help_text.replace("spread levels", "residual levels"))
     panel = state.get("panel", {})
+    if page == "distributions" and not issue_research:
+        if panel.get("frequency") == "Daily":
+            help_text += " One week represents five daily observations."
+        elif panel.get("frequency") in ("Monthly", "Quarterly", "Annual"):
+            help_text += " One week falls between observations. The forecast uses OU model interpolation."
     if panel.get("mode") == "Changes":
         if page == "idea":
             help_text = ("Choose a shock one standard deviation above or below the factor’s sample mean. "
@@ -1985,15 +1995,15 @@ def explore_external(panel, b):
     table, fits = external_comparison(scores, aligned)
     st.subheader("Correlations")
     main = table[factors[:3]].rename(columns=factor_name)
-    config = {c: st.column_config.NumberColumn(format="%+.2f") for c in main}
-    st.dataframe(main, placeholder="—", column_config=config, alt="Signed correlations with factors")
+    correlation_matrix(main, "Signed correlations with factors", row_height=None)
     st.caption(f"{chart_period(scores)} · Exact matches by variable. Dashes mean too little overlap or variation.")
     for name, last in table["Last match"].items():
         if pd.notna(last) and last < scores.index[-1]:
             st.warning(f"Stale comparison · {name} last matched on {last:%Y-%m-%d}.")
     with st.expander("Matching dates, counts and further factors"):
         details = table.drop(columns=factors[:3]).rename(columns=factor_name)
-        st.dataframe(details, placeholder="—", alt="Exact matched dates, sample sizes and remaining correlations")
+        correlation_matrix(details, "Exact matched dates, sample sizes and remaining correlations",
+                           columns=[factor_name(pc) for pc in factors[3:]], row_height=None)
         st.caption("Trending levels and searches across relationships can produce misleading correlations.")
     with st.container(horizontal=True):
         name = st.selectbox("Explanatory series", list(quotes), key="explore_series", persist_state="session")
@@ -3092,13 +3102,18 @@ def compare_series(panel):
 def correlation_color(r):
     if pd.isna(r):
         return ""
-    hue = 210 if r > 0 else 0
-    return f"background-color: hsl({hue}, 75%, {100 - 14 * abs(r):.1f}%); color: {diagnostics.INK}"
+    end = (0, 90, 60) if r > 0 else (172, 27, 42)
+    rgb = tuple(round(249 + abs(r) * (c - 249)) for c in end)
+    text = "#fff" if abs(r) > .75 else "#000"
+    return f"background-color: rgb{rgb}; color: {text}"
 
 
-def correlation_matrix(matrix, alt):
-    st.dataframe(matrix.style.apply(lambda col: col.map(correlation_color)), row_height=28, placeholder="—",
-                 column_config={c: st.column_config.NumberColumn(format="%.2f") for c in matrix}, alt=alt)
+def correlation_matrix(matrix, alt, *, columns=None, row_height=28):
+    columns = list(matrix) if columns is None else columns
+    if columns:
+        matrix = matrix.style.apply(lambda col: col.map(correlation_color), subset=columns).format(
+            lambda r: f"{r:+.2f}" if abs(r) >= .005 else "0.00", subset=columns, na_rep="—")
+    st.dataframe(matrix, row_height=row_height, placeholder="—", alt=alt)
 
 
 def show_individual(panel):
@@ -4246,7 +4261,7 @@ def intended_exit(series, steps):
     return pca.carry_date(day, steps, clock)
 
 
-def forecast_path(series, frame, chart):
+def forecast_path(series, frame, dates, pnl):
     if not issue_research and not state.panel["later"].empty:
         try:
             observed = pca.observed_path(state.panel, state.basis, state.confirmed, int(frame.index[-1]))
@@ -4257,9 +4272,14 @@ def forecast_path(series, frame, chart):
                                                   help="Entry weights, centring and fit stay fixed. Gaps mark missing quotes."):
                 frame = frame.assign(Observed=observed)
                 frame.loc[0, "Observed"] = series.iloc[-1]
-    figure = diagnostics.conditional_path(series, frame, observation_unit(series), state[model_key("fit")]["mu"])
-    chart.echarts_chart(figure, height=355, theme=None, key="conditional_path",
-                        alt="Historical levels, entry, long-run mean, conditional expectation and moving two-SD bands")
+    clock = observation_unit(series)
+    labels = None
+    if not issue_research:
+        labels = {n: duration(n, clock) for n in frame.index}
+        labels.update({n: label for label, n in dates.items()})
+    figure = diagnostics.conditional_path(series, frame, clock, state[model_key("fit")]["mu"], labels, pnl)
+    st.echarts_chart(figure, height=355, theme=None, key="conditional_path",
+                     alt="Historical levels, entry, long-run mean, conditional expectation and pointwise two-SD bands")
 
 
 def show_distributions(series):
@@ -4283,7 +4303,9 @@ def show_distributions(series):
     frame = frame.sort_index()
     indices = np.searchsorted(grid, steps)
     values = {name: v[indices] for name, v in forecast.items()}
-    pnl = models.trade_outcomes(fit, x, values, side)
+    pnl = models.trade_outcomes(fit, x, forecast, side)
+    if side:
+        ratios = models.trade_ratios(values, steps, year, side)
 
     row = st.columns(3 if side else 2)
     row[0].metric(f"Latest observation ({unit})", f"{x:+.5g}")
@@ -4292,11 +4314,9 @@ def show_distributions(series):
         row[2].metric("Convergence at the mean (bp)", f"{pnl['at_mean']:+.5g}")
     elif side:
         row[2].metric(f"Gross P&L at the mean ({change})", f"{pnl['at_mean']:+.5g}")
-    chart = st.container()
+    forecast_path(series, frame, dates, pnl)
 
     if issue_research:
-        if trade:
-            ratios = models.trade_ratios(values, steps, year, side)
         n = rv_steps(series)
         if n:
             i = steps.index(n)
@@ -4304,7 +4324,7 @@ def show_distributions(series):
                        "SD (bp)": values["sd"][i]}
             if trade:
                 summary["Residual Sharpe"] = ratios["sharpe"][i]
-                summary[f"Convergence estimate ({trade['currency']})"] = trade["scale"] * pnl["expected"][i]
+                summary[f"Convergence estimate ({trade['currency']})"] = trade["scale"] * pnl["expected"][indices[i]]
             st.caption(f"{state.rv_horizon} · {duration(n, observation_unit(series))} · "
                        f"Intended exit {intended_exit(series, n):%d %b %Y}")
             st.dataframe(pd.DataFrame([summary]), hide_index=True, alt="Selected horizon residual forecast")
@@ -4313,34 +4333,18 @@ def show_distributions(series):
         if trade:
             st.caption("The cash estimate is first-order residual convergence only. Curve moves, carry, financing "
                        "and costs also affect the bond return.")
-    elif side:
-        week = {"Expected P&L": pnl["expected"][0], "Adverse band": pnl["band"][0], "P&L at band": pnl["at_band"][0]}
-    else:
-        week = frame.loc[steps[0]].rename({"Mean": "Expected level"}).to_dict()
-    number = st.column_config.NumberColumn
-    if not issue_research:
-        columns = {name: number(f"{name} ({change if 'P&L' in name else unit})", format="%+.5g") for name in week}
-        label = "1 week" if "1W" in dates else duration(steps[0], observation_unit(series))
-        st.dataframe(pd.DataFrame([{"Horizon": label, **week}]), hide_index=True, column_config=columns,
-                     row_height=28, alt="Conditional outlook over the first forecast horizon")
-    if limit < year:
-        st.caption("Forecasts stop before redemption.")
-    if steps[0] < 1:
-        st.caption("One week falls between observations. The chart and table use OU model interpolation.")
-    elif frequency == "Daily" and "1W" in dates:
-        st.caption("One week represents five daily observations.")
-    if side and not issue_research:
-        st.caption("Gross P&L is per spread unit before carry and costs. Currency P&L requires sizing. "
-                   "The band is a possible moving stop. Losses can exceed the amount shown.")
-    forecast_path(series, frame, chart)
+        if limit < year:
+            st.caption("Forecasts stop before redemption.")
+        if frequency == "Daily" and "1W" in dates:
+            st.caption("One week represents five daily observations.")
 
-    with st.expander("Conditional and unconditional densities"):
+    number = st.column_config.NumberColumn
+    with st.expander("Conditional densities and probabilities"):
         curves = {name: models.normal_grid(m, sd) for name, m, sd in zip(dates, values["mean"], values["sd"])}
         curves["Unconditional"] = models.normal_grid(fit["mu"], math.sqrt(variance))
         st.echarts_chart(diagnostics.densities(curves, x, unit), height=405, theme=None, key="densities",
                          alt="Gaussian densities by horizon, with the current level and stationary density")
 
-    with st.expander("Conditional expectations and terminal probabilities"):
         table = pd.DataFrame(values)
         table.columns = ["Expected level", "Expected change", "Std. dev.", "P(increase)", "P(decrease)"]
         table.insert(0, "Horizon", list(dates))
@@ -4350,7 +4354,8 @@ def show_distributions(series):
                    "P(increase)": number(format="percent"), "P(decrease)": number(format="percent")}
         st.dataframe(table, hide_index=True, column_config=columns,
                      alt="Exact conditional moments and terminal probabilities by horizon")
-        st.caption("Probabilities compare the level at the horizon with entry. First passage also counts earlier hits.")
+        st.caption("P(increase) and P(decrease) compare the final level with entry. "
+                   "First Passage Times estimates the probability of reaching a level by that date.")
     if not side:
         return
     with st.expander("Ex ante Sharpe ratio"):
@@ -4360,17 +4365,11 @@ def show_distributions(series):
             st.dataframe(table, hide_index=True, placeholder="—", alt="Signed gross residual Sharpe for the confirmed trade")
             st.caption("Signed convergence gain divided by conditional SD. Annualization assumes repeatable opportunities.")
             return
-        carry, cost = trade_inputs(series)
-        ratios = models.trade_ratios(values, steps, year, side, carry, cost)
-        table = pd.DataFrame(ratios)
-        labels = ["Sharpe ratio", "Annualized Sharpe ratio", "Adjusted Sharpe", "Adjusted annualized"]
-        table.columns = labels[:len(table.columns)]
-        columns = {name: number(format="%.4g") for name in table}
-        table.insert(0, "Horizon", list(dates))
+        table = pd.DataFrame({"Horizon": list(dates), "Sharpe ratio": ratios["sharpe"],
+                              "Annualized Sharpe ratio": ratios["annualized_sharpe"]})
+        columns = {name: number(format="%.4g") for name in table.columns[1:]}
         st.dataframe(table, hide_index=True, column_config=columns, placeholder="—",
-                     alt="Gross and adjusted ex ante Sharpe ratios by holding period")
-        st.caption("The gross ratio divides expected gross P&L by conditional dispersion. Adjusted figures "
-                   "include prorated carry and two one-way costs. Annualization assumes repeatable opportunities.")
+                     alt="Signed gross ex ante Sharpe ratios by holding period")
         if st.checkbox("Show Sharpe curves", key="show_sharpe", persist_state="session"):
             st.echarts_chart(diagnostics.sharpe_chart(steps, ratios, observation_unit(series)),
                              height=280, theme=None, alt="Holding-period and annualized Sharpe by observation count")

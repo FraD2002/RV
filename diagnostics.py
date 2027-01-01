@@ -522,7 +522,7 @@ def scatter(x, y, xlabel, ylabel, fit=None, limits=None, *, xlimits=None, recent
     return figure
 
 
-def conditional_path(series, frame, clock, mu):
+def conditional_path(series, frame, clock, mu, horizons=None, pnl=None):
     """Align the past and future at step zero and retain fractional forecast horizons."""
     dates = series.index
     if series.attrs["frequency"] == "Daily":
@@ -549,6 +549,26 @@ def conditional_path(series, frame, clock, mu):
         observed = frame["Observed"].reindex(range(int(frame.index[-1]) + 1))
         points = [[i, y if pd.notna(y) else None] for i, y in observed.items()]
         lines[-2].update(data=points, encode=dict(x=0, y=1), showSymbol=True, symbolSize=4, symbol="diamond")
+    if horizons is not None:
+        # Keep hover fields out of the plotted series. The overlay has a separate, integer-only grid.
+        if "Observed" in frame:
+            lines[-2]["tooltip"] = dict(show=False)
+        unit, change = series.attrs["unit"], change_unit(series)
+        tips = {n: f"{date:%Y-%m-%d}\nObserved level  {x:.6g} {unit}"
+                for n, date, x in zip(steps, dates, series)}
+        future = frame.loc[frame.index > 0, ["Mean", "−2 SD", "+2 SD"]]
+        for i, (n, mean, lower, upper) in enumerate(future.itertuples(name=None)):
+            fields = [f"Horizon  {horizons[n]}", f"Expected level  {mean:.6g} {unit}"]
+            if pnl:
+                fields.append(f"Expected gross P&L  {pnl['expected'][i]:+z.6g} {change}")
+            fields.extend([f"Lower band (−2 SD)  {lower:.6g} {unit}", f"Upper band (+2 SD)  {upper:.6g} {unit}"])
+            if pnl:
+                fields.append(f"Gross P&L at adverse band  {pnl['at_band'][i]:+z.6g} {change}")
+            if "Observed" in frame and pd.notna(frame.at[n, "Observed"]):
+                fields.append(f"Observed level  {frame.at[n, 'Observed']:.6g} {unit}")
+            tips[n] = "\n".join(fields)
+        figure["dataset"]["source"]["Hover"] = frame.index.map(tips).fillna("")
+        figure["tooltip"].update(formatter="{@Hover}", extraCssText="white-space:pre")
     return figure
 
 
@@ -573,6 +593,13 @@ def sharpe_chart(steps, ratios, clock):
 
 def densities(curves, current, unit):
     """Compare exact conditional and unconditional densities with the entry level."""
+    styles = {
+        "1W": (PALETTE[0], "solid"), "2W": (PALETTE[1], "solid"),
+        "1M": (PALETTE[2], "solid"), "2M": (PALETTE[3], "solid"),
+        "3M": (PALETTE[0], [7, 5]), "6M": (PALETTE[1], [10, 5]),
+        "9M": (PALETTE[2], [6, 6]), "1Y": (PALETTE[3], [4, 6]),
+        "Unconditional": (INK, "dashed"),
+    }
     points, lines = {}, []
     low = high = current
     for name, (level, density) in curves.items():
@@ -581,14 +608,14 @@ def densities(curves, current, unit):
         low, high = min(low, level[0]), max(high, level[-1])
         x, y = f"{name} level", f"{name} density"
         points[x], points[y] = pd.Series(level), pd.Series(density)
-        style = dict(width=1.6, type=("solid", "dashed", "dotted")[len(lines) % 3])
-        if name == "Unconditional":
-            style = dict(width=2, type="dashed")
-        lines.append(dict(type="line", name=name, encode=dict(x=x, y=y), lineStyle=style,
-                          showSymbol=False, symbol="none"))
+        color, stroke = styles.get(name, (PALETTE[4], "dotted"))
+        reference = name == "Unconditional"
+        lines.append(dict(type="line", name=name, encode=dict(x=x, y=y), z=1 if reference else 2,
+                          lineStyle=dict(color=color, width=2.8 if reference else 2, type=stroke),
+                          itemStyle=dict(color=color), showSymbol=False, symbol="none"))
 
     # A separate, invisible series keeps the marker when any curve is hidden.
-    marker = dict(symbol="none", precision=-1, data=[dict(xAxis=current)], label=dict(formatter="Current"),
+    marker = dict(symbol="none", z=6, precision=-1, data=[dict(xAxis=current)], label=dict(formatter="Current"),
                   lineStyle=dict(color="#80868b", type="solid", width=2))
     lines.append(dict(type="scatter", data=[], silent=True, symbol="none", markLine=marker))
     margin = .01 * (high - low)
@@ -598,10 +625,10 @@ def densities(curves, current, unit):
     figure = _axes(axis, "Probability density")
     figure["grid"]["top"] = 58
     figure["yAxis"]["min"] = 0
-    figure.update(dataset=dict(source=pd.DataFrame(points)), series=lines,
+    figure.update(dataset=dict(source=pd.DataFrame(points)), series=lines, tooltip=dict(trigger="axis", confine=True),
                   legend=dict(type="scroll", top=0, data=list(curves), selectedMode="multiple",
-                              pageButtonPosition="start", itemWidth=22, itemStyle=dict(opacity=0)),
-                  color=[INK, ACCENT, "#7b8387", "#434d55"])
+                              pageButtonPosition="start", itemWidth=28, itemStyle=dict(opacity=0),
+                              lineStyle=dict(width="inherit")))
     return figure
 
 
