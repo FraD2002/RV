@@ -89,8 +89,11 @@ PAGES = {
         "The model estimates the Sharpe ratio as expected gross P&L divided by its standard deviation. "
         "Annualization assumes repeatable opportunities with comparable, independent returns."),
     "passage": ("Mean Reversion", "First Passage Times",
-        "Estimate how long individual paths take to reach the fitted mean or another level. "
-        "Half-life measures how long the expected gap takes to halve."),
+        "Time runs from entry to the first touch or crossing of each fixed level. Half-life measures how long "
+        "the expected gap takes to halve. Continuous means use the OU integral. Equilibrium probabilities and "
+        "percentiles use the exact OU distribution. Other continuous probabilities, inverse levels and densities "
+        "use simulated bridge crossings. Observation dates count only sampled levels. Target and stop levels "
+        "here do not set trade exits."),
     "bonds": ("Trade Implementation", "Bond Selection & Carry",
         "Compare issues near each target maturity, size the chosen bonds using observed BPVs and estimate "
         "dirty price change, coupons and funding under an unchanged curve. Issue forecasts are separate "
@@ -1511,14 +1514,14 @@ def clear_passage():
     if issue_research:
         state.pop(model_key("passage_result"), None)
         return
-    drop_keys("bond_cash")
+    drop_keys("bond_cash", "bond_date")
     state.pop("passage_result", None)
     clear_execution()
 
 
 def clear_results():
     change_direction(False)
-    drop_keys("passage_")
+    drop_keys("passage_", "bond_date")
     for key in ("fit", "simulation", "simulations", "parameter", "refit_seed", "pc_overlay",
                 "cost", "drawdown_limit", "tolerance", "show_sharpe"):
         state.pop(key, None)
@@ -3960,10 +3963,11 @@ def carry_horizon(series, paths, maturity):
         if paths:
             grid = state.get("passage_grid", False)
             stats, mean, slow = pca.carry_horizons(paths, grid)
-            method = "Observation dates" if grid or "bridge" not in paths else "Approximate continuous monitoring"
+            method = "Observation dates" if grid else "Continuous"
             st.caption(f"{method} · Portfolio equilibrium {paths['reference']:.7g} bp")
             if mean is None:
-                st.caption(f"Mean hitting time unavailable · {1-stats['fraction']:.2%} of paths censored.")
+                reason = stats.get("error") or "Some paths did not reach equilibrium. Extend the horizon."
+                st.caption(f"Mean hitting time unavailable · {reason}")
             else:
                 choices["Mean hitting time"] = mean
             if np.isfinite(slow):
@@ -3973,13 +3977,23 @@ def carry_horizon(series, paths, maturity):
         choices["Manual periods"] = None
     choices["Manual date"] = None
     reset = dict(on_change=drop_keys, args=("bond_cash", "bond_date"), persist_state="session")
-    choice = st.selectbox("Holding horizon", list(choices), key="bond_horizon", **reset)
+    if state.get("bond_horizon") not in choices:
+        state.pop("bond_horizon", None)
+    default = None if "90th percentile" in choices and "Mean hitting time" not in choices else 0
+    choice = st.selectbox("Holding horizon", list(choices), index=default, key="bond_horizon", **reset)
+    if choice is None:
+        return
     value = choices[choice]
     if choice == "Manual periods":
         value = st.number_input(f"Holding period ({unit})", min_value=0, step=1, value=None, key="bond_steps", **reset)
         if value is None:
             return
     steps = math.ceil(value) if value is not None else None
+    if choices[choice] is not None:
+        rounding = f", rounded up to {duration(steps, unit)}" if steps != value else ""
+        st.caption(f"{duration(value, unit)}{rounding}")
+    if steps and steps > pca.issue_horizon(start, maturity, frequency):
+        raise ValueError("Choose a horizon before the earliest redemption.")
     date_value = None
     if steps is None or frequency == "Daily" and steps:
         label = "Horizon quote date" if steps is None else f"Confirm date after {duration(steps, unit)}"
@@ -3991,9 +4005,6 @@ def carry_horizon(series, paths, maturity):
     end = pd.Timestamp(date_value) if steps is None else pca.carry_date(start, steps, frequency, date_value)
     if end >= maturity:
         raise ValueError("Choose a horizon before the earliest redemption.")
-    if choices[choice] is not None:
-        rounding = f", rounded up to {duration(steps, unit)}" if steps != value else ""
-        st.caption(f"{duration(value, unit)}{rounding}")
     st.caption(f"Quote dates · {start:%Y-%m-%d} to {end:%Y-%m-%d}")
     return end, steps, choice == "Mean hitting time" and "90th percentile" in choices
 
@@ -4107,7 +4118,7 @@ def show_bond_carry(series, positions, rows, market, spline, side, scale, confir
     st.subheader("Carry")
     fit = state.get("fit") if confirmed else None
     paths = state.get("passage_result") if fit else None
-    if paths and paths["reference"] != fit["mu"]:
+    if paths and paths.get("fit") != fit:
         paths = None
     horizon = carry_horizon(series, paths, positions.Maturity.min())
     if not horizon:
@@ -4376,32 +4387,23 @@ def show_distributions(series):
 
 
 def passage_summary(results, names, horizon, clock, unit):
-    cap = duration(horizon, clock)
     st.subheader(f"Summary statistics · {clock}")
     rows = []
-    for barrier, result in results.items():
-        median, slow = (f"{t:.5g}" if math.isfinite(t) else f"> {cap}" for t in result["quantiles"])
-        hit, mean = result["fraction"], result["mean"]
-        rows.append((names[barrier], barrier, mean if hit == 1 else None, median, slow, hit,
-                     mean if hit < 1 else None, 1 - hit))
-    table = pd.DataFrame(rows, columns=["Level", "Value", "Mean hitting time", "Median", "90th percentile",
-                                        "Hit by horizon", "Restricted mean", "Censored"])
-    number = st.column_config.NumberColumn
-    columns = {"Value": number(f"Value ({unit})", format="%.6g"), "Mean hitting time": number(format="%.5g"),
-               "Restricted mean": number(format="%.5g"), "Hit by horizon": number(f"Hit by {cap}", format="percent"),
-               "Censored": number(format="percent")}
-    censored = table.Censored.any()
-    if not censored:
-        table = table.drop(columns=["Restricted mean", "Censored"])
+    for barrier, r in results.items():
+        median, slow = (f"{t:.5g}" if math.isfinite(t) else f"> {duration(horizon, clock)}" for t in r["quantiles"])
+        rows.append((names[barrier], barrier, r["mean"], median, slow))
+    value = f"Value ({unit})"
+    table = pd.DataFrame(rows, columns=["Level", value, "Mean hitting time", "Median", "90th percentile"])
+    columns = {name: st.column_config.NumberColumn(format="%.6g") for name in (value, "Mean hitting time")}
     st.dataframe(table, hide_index=True, column_config=columns, placeholder="—",
-                 alt="First hitting times and fractions reaching each level by the horizon")
-    if censored:
-        st.caption(f"The restricted mean caps each waiting time at {cap}. "
-                   "The unrestricted mean is unavailable for levels with censored paths.")
-    if clock == "weeks":
-        days = [f"{names[b]} · {'Restricted mean' if r['fraction'] < 1 else 'Mean hitting time'} "
-                f"{duration(7*r['mean'], 'calendar days')}" for b, r in results.items()]
-        st.caption(" · ".join(days))
+                 alt=f"First hitting times in {clock} for each fixed level")
+    for barrier, r in results.items():
+        if r["error"]:
+            st.caption(f"{names[barrier]} · {r['error']}")
+    if any(r["mean"] is None and not r["error"] for r in results.values()):
+        st.caption("Means are unavailable where paths remain censored. Extend the horizon.")
+    elif any(not np.isfinite(r["quantiles"]).all() for r in results.values()):
+        st.caption("Extend the horizon to resolve the remaining percentiles.")
 
 
 def interval(rate, count):
@@ -4409,51 +4411,74 @@ def interval(rate, count):
     return f"{low:.2%} to {high:.2%}"
 
 
-def passage_details(series, paths, results, names, horizon, count, dates):
-    probabilities = pd.DataFrame({names[b]: r["probabilities"] for b, r in results.items()})
-    columns = {name: st.column_config.NumberColumn(format="percent") for name in probabilities}
-    probabilities.insert(0, "Horizon", list(dates))
-    st.dataframe(probabilities, hide_index=True, column_config=columns,
-                 alt="Probability of reaching each level at least once by the stated horizon")
-    if not issue_research:
-        st.caption("Each level is monitored separately. Execution Strategies compares the order of target and stop hits.")
-    st.subheader("First hits in a time interval")
+def passage_questions(series, paths, names, horizon, grid):
+    intervals = {}
+    clock = observation_unit(series)
+    st.markdown("**Probability between two dates**")
     with st.container(horizontal=True):
-        a = st.number_input("After observation", 0, horizon - 1, 0, key=model_key("passage_from"), persist_state="session")
-        b = st.number_input("Through observation", 1, horizon, horizon, key=model_key("passage_to"), persist_state="session")
+        start, end = (0, horizon) if grid else (0., float(horizon))
+        a = st.number_input(f"After ({clock})", start, end, start, key=model_key("passage_from"), persist_state="session")
+        b = st.number_input(f"Through ({clock})", start, end, end, key=model_key("passage_to"), persist_state="session")
     if a >= b:
         st.info("Choose an end after the start.")
-    else:
-        rows = []
-        for barrier, r in results.items():
+    elif paths:
+        rates = []
+        for barrier, r in paths["grid" if grid else "bridge"].items():
             rate = models.passage_interval(r["times"], a, b)
-            rows.append((names[barrier], rate, interval(rate, count), interval(r["fraction"], count), r["se"]))
-        table = pd.DataFrame(rows, columns=["Level", f"P({a} < τ ≤ {b})", "Interval hit · 95% CI", "Hit by H · 95% CI",
-                                            "Mean · MC SE"])
-        st.dataframe(table, hide_index=True, placeholder="—",
-                     column_config={table.columns[1]: st.column_config.NumberColumn(format="percent")},
-                     alt="First hits in the chosen interval and simulation uncertainty per level")
-        st.caption("Wilson intervals measure simulation uncertainty at fixed levels. Standard errors apply "
-                   "to the reported mean, restricted when censored. Parameters are fixed.")
+            intervals[barrier] = interval(rate, len(r["times"]))
+            if r["analytic"]:
+                lo, hi = models.equilibrium_cdf(paths["fit"], series.iloc[-1], [a, b])
+                rate = hi - lo
+            rates.append(f"{names[barrier]} {rate:.2%}")
+        st.caption(f"P({a:g} < τ ≤ {b:g}) · " + " · ".join(rates))
 
-    st.subheader("Level for a given hit probability")
-    st.caption("Observation dates including entry, ignoring other barriers. This estimate never sets a trade level.")
+    st.markdown("**Level for a given probability**")
+    method = "Observation dates" if grid else "Continuous · Bridge estimate"
+    st.caption(f"{method} · {duration(horizon, clock)}")
     with st.container(horizontal=True):
-        side = st.segmented_control("Level location", ["Upper", "Lower"], key=model_key("passage_direction"), persist_state="session")
-        p = st.number_input("Desired hit probability", min_value=0., max_value=1., value=.1,
-                            step=.01, format="%.4f", key=model_key("passage_probability"), persist_state="session")
-    if side is None:
-        return
+        side = st.segmented_control("Level location", ["Upper", "Lower"], key=model_key("passage_direction"),
+                                    persist_state="session")
+        p = st.number_input("Desired hit probability", 0., 1., .1, step=.01, format="%.4f",
+                            key=model_key("passage_probability"), persist_state="session")
+    if side is None or not paths:
+        return intervals
     if not 0 < p < 1:
         st.info("Choose a probability strictly between zero and one.")
-        return
-    level, rate = models.inverse_stop(paths, series.iloc[-1], p, side == "Upper")
+        return intervals
+    extrema = paths if grid else paths["bridge_extrema"]
+    level, rate = models.inverse_stop(extrema, series.iloc[-1], p, side == "Upper")
     if level is None:
         st.info(f"The quantile is at entry. At most {rate:.2%} of paths move strictly to that side.")
     else:
         st.text(f"{side} level {level:.7g} {series.attrs['unit']} · Achieved hit probability {rate:.2%}")
         if not math.isclose(rate, p):
-            st.caption("Finite samples and tied extremes can prevent an exact match. The rate includes ties.")
+            st.caption("The achieved probability includes ties.")
+    return intervals
+
+
+def passage_details(results, names, dates, clock, count, seed, resolution, intervals):
+    st.subheader("Hitting probabilities")
+    probabilities = pd.DataFrame({names[b]: r["probabilities"] for b, r in results.items()})
+    columns = {name: st.column_config.NumberColumn(format="percent") for name in probabilities}
+    probabilities.insert(0, "Horizon", dates)
+    st.dataframe(probabilities, hide_index=True, column_config=columns,
+                 alt="Probability of reaching each level at least once by the stated horizon")
+    st.caption("Each column shows the probability of reaching that level at least once by the stated time. "
+               "A path can reach more than one level.")
+    with st.expander("Simulation details", key=model_key("passage_details")):
+        method = f"Bridge step ≤ {duration(resolution, clock)}" if resolution else "Observation dates"
+        st.caption(f"{count:,} paths · Seed {seed} · {method}")
+        rows = [(names[b], r["restricted"], r["se"], 1 - r["fraction"], interval(r["fraction"], count))
+                for b, r in results.items()]
+        table = pd.DataFrame(rows, columns=["Level", "Restricted mean", "Restricted mean SE", "Censored",
+                                           "By horizon · 95% CI"])
+        if intervals:
+            table["In interval · 95% CI"] = list(intervals.values())
+        st.dataframe(table, hide_index=True, placeholder="—",
+                     column_config={"Censored": st.column_config.NumberColumn(format="percent")},
+                     alt="Simulated capped hitting times and Monte Carlo uncertainty")
+        st.caption(f"Restricted mean E[min(τ, H)] in {clock}. The Monte Carlo SE applies to capped times. "
+                   "Wilson intervals use simulated hits only.")
 
 
 def show_event(label, rate, count):
@@ -4667,79 +4692,101 @@ def rv_execution(position, end):
     show_observed(position, end, target, stop)
 
 
+def change_monitoring():
+    if not issue_research:
+        drop_keys("bond_cash", "bond_date")
+    key = model_key("passage_view")
+    if state.get(key) != "Cumulative probability":
+        state.pop(key, None)
+    for field in ("passage_from", "passage_to"):
+        key = model_key(field)
+        if key in state:
+            value = state[key]
+            if state[model_key("passage_grid")] and value != int(value):
+                state.pop(key)
+            else:
+                state[key] = int(value) if state[model_key("passage_grid")] else float(value)
+
+
 def show_passage(series):
     unit, clock = series.attrs["unit"], observation_unit(series)
     frequency = series.attrs["frequency"]
     periods = data.FREQUENCIES[frequency]
     x, fit = series.iloc[-1], state[model_key("fit")]
     reference = fit["mu"]
-    st.text(f"Entry {x:.7g} {unit} · Long-run mean {reference:.7g} {unit}")
-    run = st.button("Run Monte Carlo", key="run_passage", type="primary")
-    output = st.container()
-    with st.expander("Optional target and stop levels"):
-        with st.container(horizontal=True):
-            target = barrier_input(series, "Target level", "passage_target")
-            stop = barrier_input(series, "Stop level", "passage_stop")
-        if not issue_research or active_trade():
-            st.caption("These levels are for first passage analysis. Choose trade exits on Execution Strategies.")
+    entry, equilibrium, waiting = st.columns(3)
+    entry.metric(f"Entry ({unit})", f"{x:.7g}")
+    equilibrium.metric(f"Long-run mean ({unit})", f"{reference:.7g}")
+    grid = st.segmented_control(f"Monitoring · {frequency}", [False, True], default=False, required=True,
+                                format_func=lambda value: "Observation dates" if value else "Continuous",
+                                key=model_key("passage_grid"), on_change=change_monitoring, persist_state="session")
+    with st.expander("Target and stop levels", key=model_key("passage_levels")), st.container(horizontal=True):
+        target = barrier_input(series, "Target level", "passage_target")
+        stop = barrier_input(series, "Stop level", "passage_stop")
     levels = [(reference, "Long-run mean"), (target, "Target"), (stop, "Stop")]
     if issue_research:
         levels.append((0., "Zero residual"))
     names = {b: " / ".join(name for value, name in levels if value == b) for b, _ in levels if b is not None}
-    with st.expander("Simulation and monitoring settings"):
-        with st.container(horizontal=True):
-            horizon = horizon_input(series, "Maximum horizon")
-            count, seed = path_inputs("passage", clear_passage)
-        grid = st.toggle("Monitor at observation dates", key=model_key("passage_grid"), persist_state="session",
-                         on_change=drop_keys, args=("rv_ou_passage_view",) if issue_research else ("bond_cash", "passage_view"))
-        kind = "Probability mass" if grid else "Density"
-        view = st.segmented_control("First passage distribution", [kind, "Cumulative probability"],
-                                    default=kind, required=True, key=model_key("passage_view"), persist_state="session")
-        selected = reference
-        if len(names) > 1:
-            selected = st.selectbox("Show barrier", [*names, "All levels"], key=model_key("passage_level"),
-                                    format_func=lambda b: names.get(b, b), persist_state="session")
+    with st.expander("Simulation settings", key=model_key("passage_settings")), st.container(horizontal=True):
+        horizon = horizon_input(series, "Maximum horizon")
+        count, seed = path_inputs("passage", clear_passage)
+    questions = st.expander("Additional questions", key=model_key("passage_questions"))
     reports = {"bridge": horizons(frequency, horizon=horizon), "grid": horizons(frequency, True, horizon)}
     key = model_key("passage_result")
-    if run:
+    if key in state and state[key].get("fit") != fit:
+        clear_passage()
+    if st.button("Run Monte Carlo", key="run_passage", type="primary"):
         state.pop(key, None)
-        if not issue_research:
-            drop_keys("bond_cash")
         with st.spinner("Simulating first passage times…"):
             paths = models.monitored_passages(series, fit, names, horizon, count, seed)
-            for mode, dates in reports.items():
-                steps = list(dates.values())
-                times = paths["times"] if mode == "grid" else models.first_passage_times(
-                    fit, x, names, horizon, periods, count, [seed, 7, 1], reports=steps)
-                paths[mode] = {b: models.passage_statistics(t, horizon, steps, discrete=mode == "grid")
+            steps = list(reports["bridge"].values())
+            paths["bridge_extrema"] = {}
+            times = models.first_passage_times(fit, x, names, horizon, periods, count, [seed, 7, 1],
+                                               reports=steps, extrema=paths["bridge_extrema"])
+            paths["bridge"] = {b: models.passage_statistics(t, horizon, steps, fit=fit, current=x, barrier=b)
                                for b, t in times.items()}
-            paths["reference"] = reference
+            paths["grid"] = {b: models.passage_statistics(t, horizon, list(reports["grid"].values()), discrete=True)
+                             for b, t in paths["times"].items()}
+            paths.update(reference=reference, fit=fit.copy())
             state[key] = paths
-    if key not in state:
+
+    paths = state.get(key)
+    mode = "grid" if grid else "bridge"
+    results = paths[mode] if paths else None
+    mean = results[reference]["mean"] if results else None
+    waiting.metric(f"Mean time to equilibrium ({clock})", f"{mean:.6g}" if mean is not None else "—")
+    if frequency == "Weekly":
+        days = f"{mean * 7:.2f}" if mean is not None else "—"
+        waiting.caption(f"{days} calendar days")
+    with questions:
+        intervals = passage_questions(series, paths, names, horizon, grid)
+    if not results:
         return
 
-    paths = state[key]
-    mode = "grid" if grid else "bridge"
-    results = paths[mode]
-    method = "Observation dates" if grid else (
-        f"Approximate continuous monitoring · OU bridge hits recorded at intervals of at most "
-        f"{models.passage_step(fit, periods):.4g} {clock}")
-    with output:
-        st.caption(f"{method} · {count:,} paths · Horizon {duration(horizon, clock)}")
-        curves = {names[b]: stats for b, stats in results.items() if selected in ("All levels", b)}
-        figure = diagnostics.passage_chart(curves, horizon, clock, view == "Cumulative probability")
-        if figure is not None:
-            st.echarts_chart(figure, height=365, theme=None, key=model_key("passage_plot"),
-                             alt=f"{view} of first passage times in {clock} for the selected levels")
-        if x in results:
-            st.caption(f"{names[x]} is reached at entry. All its probability mass is at time zero.")
-        if view == "Density":
-            missing = [name for name, r in curves.items() if r["density"] is None and r["cdf"][1][0] == 0]
-            if missing:
-                st.caption(f"{', '.join(missing)} · Too few distinct hits for a smooth density.")
-        passage_summary(results, names, horizon, clock, unit)
-    with st.expander("Hitting probabilities and simulation uncertainty"):
-        passage_details(series, paths, results, names, horizon, count, reports[mode])
+    left, right = st.columns(2)
+    options = [*names, "All levels"] if len(names) > 1 else list(names)
+    selected = left.selectbox("Level", options, key=model_key("passage_level"),
+                              format_func=lambda b: names.get(b, b), persist_state="session")
+    kind = "Probability mass" if grid else "Density"
+    view = right.segmented_control("Distribution", [kind, "Cumulative probability"], default=kind,
+                                   required=True, key=model_key("passage_view"), persist_state="session")
+    curves = {names[b]: r for b, r in results.items() if selected in ("All levels", b)}
+    figure = diagnostics.passage_chart(curves, horizon, clock, view == "Cumulative probability")
+    if figure is not None:
+        st.echarts_chart(figure, height=365, theme=None, key=model_key("passage_plot"),
+                         alt=f"{view} of first passage times in {clock} for the selected levels")
+    elif grid:
+        st.caption("No simulated paths reached the selected levels by the horizon.")
+    if x in results:
+        st.caption(f"{names[x]} is reached at entry. All its probability mass is at time zero.")
+    if view == "Density":
+        missing = [name for name, r in curves.items() if r["density"] is None and r["cdf"][1][0] == 0]
+        if missing:
+            st.caption(f"{', '.join(missing)} · Too few distinct hits for a smooth density.")
+    passage_summary(results, names, horizon, clock, unit)
+    dates = [duration(n, clock) if grid or name.endswith("obs.") else name for name, n in reports[mode].items()]
+    resolution = None if grid else models.passage_step(fit, periods)
+    passage_details(results, names, dates, clock, count, seed, resolution, intervals)
 
 
 def time_ready(values):

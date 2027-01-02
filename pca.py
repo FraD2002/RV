@@ -255,11 +255,9 @@ def bond_size(weights, terms, side, amount, anchor=None):
 
 
 def carry_horizons(paths, grid):
-    """Use the first passage reference, retaining censored times as infinity in the inverse CDF."""
-    mode = "grid" if grid or "bridge" not in paths else "bridge"
-    stats = paths[mode][paths["reference"]]
-    slow = np.quantile(stats["times"], .9, method="inverted_cdf")
-    return stats, stats["mean"] if stats["fraction"] == 1 else None, slow
+    """Use the same unrestricted equilibrium estimates displayed on First Passage Times."""
+    stats = paths["grid" if grid else "bridge"][paths["reference"]]
+    return stats, stats["mean"], stats["quantiles"][1]
 
 
 def carry_date(start, steps, frequency, confirmed=None):

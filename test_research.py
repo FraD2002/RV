@@ -836,9 +836,16 @@ class CurveWorkflowChecks(unittest.TestCase):
         self.assertNotIn("Residual Sharpe", forecast_table(app, "Expected level (bp)"))
         click(app, "passage")
         app.number_input(key="rv_ou_passage_count").set_value(50)
-        app.number_input(key="rv_ou_passage_steps").set_value(3).run()
+        app.number_input(key="rv_ou_passage_steps").set_value(3)
+        app.number_input(key="rv_ou_passage_target").set_value(2.)
+        app.number_input(key="rv_ou_passage_stop").set_value(-2.).run()
         click(app, "run_passage")
         results = state["rv_ou_passage_result"]
+        app.selectbox(key="rv_ou_passage_level").select("All levels").run()
+        app.segmented_control(key="rv_ou_passage_view").set_value("Cumulative probability").run()
+        self.assertEqual(len(app.echarts_chart(key="rv_ou_passage_plot").spec["series"]), 4)
+        self.assertEqual(app.dataframe[0].value.Level.tolist(), ["Long-run mean", "Target", "Stop", "Zero residual"])
+        self.assertEqual(len(app.dataframe[1].value.columns), 5)
         self.assertTrue(blocked(app, "rv_carry", "execution"))
         self.assertFalse({"spread", "bonds", "next_execution", "next_bonds"} & {w.key for w in app.button})
         with patch.object(diag, "stationarity", side_effect=AssertionError):
@@ -976,7 +983,8 @@ class CurveWorkflowChecks(unittest.TestCase):
         self.assertIs(state["basis"], basis)
         self.assertEqual(state["panel"]["origin"], "Reference rates")
         self.assertNotIn("curve_pca_source", [w.key for w in app.selectbox])
-        confirm_portfolio(app, {"DGS2": 1., "DGS5": -1.})
+        with patch.object(diag, "stationarity", return_value=STATIONARY):
+            confirm_portfolio(app, {"DGS2": 1., "DGS5": -1.})
         click(app, "bonds")
         legs, ids = ["DGS2", "DGS5"], ["002", "004"]
         for leg in legs:
@@ -1019,6 +1027,30 @@ class CurveWorkflowChecks(unittest.TestCase):
         app.number_input(key="bond_repo").set_value(0.).run()
         self.assertTrue(any("Total carry" in w.value for w in app.markdown))
         self.assertIs(state["basis"], basis)
+
+        # Isolate the carry handoff using a known weekly fit on the confirmed portfolio.
+        entry = state["confirmed"]["series"].iloc[-1]
+        state["fit"] = dict(mu=entry - 10., k=.08, sigma=2., v=-25 * np.expm1(-.16))
+        app.run()
+        click(app, "passage")
+        app.number_input(key="passage_count").set_value(1000)
+        app.number_input(key="passage_target").set_value(entry - 5.).run()
+        click(app, "run_passage")
+        mean = app.dataframe[0].value.at[0, "Mean hitting time"]
+        app.selectbox(key="passage_level").select(entry - 5.).run()
+        self.assertAlmostEqual(float(app.metric[2].value), mean, places=4)
+        click(app, "bonds")
+        self.assertEqual(app.selectbox(key="bond_horizon").value, "Manual date")
+        app.selectbox(key="bond_horizon").select("Mean hitting time").run()
+        self.assertTrue(any(f"{mean:.5g} weeks, rounded up to 18 weeks" in w.value for w in app.caption))
+        click(app, "passage")
+        app.segmented_control(key="passage_grid").set_value(True).run()
+        self.assertEqual(app.metric[2].value, "—")
+        click(app, "bonds")
+        holding = app.selectbox(key="bond_horizon")
+        self.assertIsNone(holding.value)
+        self.assertNotIn("Mean hitting time", holding.options)
+        self.assertIn("90th percentile", holding.options)
         app.date_input(key="bond_latest").set_value(date(2027, 1, 1)).run()
         self.assertEqual(app.selectbox(key="bond_fit_DGS2").value, "002")
         self.assertIsNone(app.selectbox(key="bond_fit_DGS5").value)
@@ -2470,10 +2502,15 @@ class BondChecks(unittest.TestCase):
             return models.passage_statistics(t, 10, [10], discrete=True)
         paths: dict = dict(reference=3, grid={3: stats([1]*9 + [np.inf])}, bridge={3: stats([.5, .7])})
         restricted, mean, slow = pca.carry_horizons(paths, True)
-        self.assertEqual((restricted["mean"], mean, slow), (1.9, None, 1.))
+        self.assertEqual((restricted["restricted"], mean, slow), (1.9, None, 1.))
         self.assertEqual(pca.carry_horizons(paths, False)[1:], (.6, .7))
         paths["grid"][3] = stats([1]*8 + [np.inf]*2)
         self.assertEqual(pca.carry_horizons(paths, True)[1:], (None, np.inf))
+        fit = dict(mu=3., sigma=1., k=.05)
+        result = models.passage_statistics([np.inf]*10, 1, [1], fit=fit, current=7., barrier=3.)
+        paths["bridge"][3] = result
+        self.assertEqual(pca.carry_horizons(paths, False)[1:], (result["mean"], result["quantiles"][1]))
+        self.assertGreater(result["mean"], result["restricted"])
 
 
 class ModelChecks(unittest.TestCase):
@@ -2598,6 +2635,7 @@ class ModelChecks(unittest.TestCase):
         for level, expected in ((7., 11.3167982163), (mu, 34.1655930252)):
             exact[level] = quad(erfcx, (level - mu) * scale, hi)[0] * np.sqrt(np.pi) / k
             self.assertAlmostEqual(exact[level], expected)
+            self.assertAlmostEqual(models.mean_hitting_time(fit, x, level), exact[level])
 
         # The path reaches 7 before the mean, so this survival integral bounds both omitted tails.
         def survival(t):
@@ -2610,7 +2648,61 @@ class ModelChecks(unittest.TestCase):
             for level, reference in exact.items():
                 stats = models.passage_statistics(times[level], year, [year])
                 # Allow one grid step because hits are recorded at the right endpoint.
-                self.assertAlmostEqual(stats["mean"], reference, delta=5 * stats["se"] + step + tail)
+                self.assertAlmostEqual(stats["restricted"], reference, delta=5 * stats["se"] + step + tail)
+
+    def test_continuous_ou_first_hits(self):
+        x, mu = 9.7138607869, -.4777113733
+        fit = dict(mu=mu, k=.07732790559, sigma=2.15089461225)
+        for a, expected in ((mu, 17.66671), (4.618075, 6.59304), (13.09617, 229.39803)):
+            self.assertAlmostEqual(models.mean_hitting_time(fit, x, a), expected, places=5)
+            self.assertAlmostEqual(models.mean_hitting_time(dict(fit, mu=-mu), -x, -a), expected, places=5)
+        fit["v"] = fit["sigma"]**2 * -np.expm1(-2 * fit["k"]) / (2 * fit["k"])
+        for horizon, seed in ((13, 42), (52, 23)):
+            reports = [0, 13, horizon]
+            times = models.first_passage_times(fit, x, [mu], horizon, 52, 500, seed)[mu]
+            r = models.passage_statistics(times, horizon, reports, fit=fit, current=x, barrier=mu)
+            self.assertTrue(r["analytic"])
+            self.assertAlmostEqual(r["mean"], 17.66671, places=5)
+            np.testing.assert_allclose(r["quantiles"], [13.93753, 34.90117], atol=5e-6)
+            np.testing.assert_allclose(models.equilibrium_cdf(fit, x, r["quantiles"]), [.5, .9])
+            expected = [0., .463721, .463721 if horizon == 13 else .973337]
+            np.testing.assert_allclose(r["probabilities"], expected, atol=6e-7)
+            grid, cdf = r["cdf"]
+            np.testing.assert_equal(cdf[np.searchsorted(grid, reports)], r["probabilities"])
+            self.assertEqual(grid[-1], horizon)
+            self.assertEqual(r["empirical"][-1], r["fraction"])
+        self.assertEqual(models.equilibrium_cdf(fit, x, 1e6), 1.)
+        target = models.passage_statistics([1, np.inf], 13, [1, 13], fit=fit, current=x, barrier=4.618075)
+        self.assertFalse(target["analytic"])
+        self.assertAlmostEqual(target["mean"], 6.59304, places=5)
+        np.testing.assert_equal(target["probabilities"], [.5, .5])
+        np.testing.assert_equal(target["quantiles"], [1., np.inf])
+        sampled = models.monitored_passages([x], fit, [mu], 52)["times"][mu]
+        weekly = models.passage_statistics(sampled, 52, [13, 52], discrete=True, fit=fit, current=x, barrier=mu)
+        self.assertFalse(weekly["analytic"])
+        self.assertIsNone(weekly["mean"])
+        self.assertLessEqual(weekly["quantiles"][1], 52)
+        p = np.array([.3622, .9457])
+        self.assertTrue(np.all(abs(weekly["probabilities"] - p) <= 5 * np.sqrt(p * (1 - p) / len(sampled))))
+
+    def test_passage_entry_and_numerical_limits(self):
+        fit = dict(mu=1., k=.1, sigma=2.)
+        r = models.passage_statistics([0, 0], 3, [0, 1, 3], fit=fit, current=1., barrier=1.)
+        self.assertEqual(r["mean"], 0.)
+        np.testing.assert_array_equal(r["probabilities"], 1.)
+        np.testing.assert_array_equal(r["quantiles"], 0.)
+        self.assertEqual(models.passage_interval(r["times"], 0, 3), 0)
+        for invalid in (dict(mu=np.nan), dict(k=-1), dict(k=np.inf), dict(sigma=0), dict(sigma=np.nan)):
+            with self.assertRaises(ValueError):
+                models.mean_hitting_time(dict(fit, **invalid), 0, 1)
+        for current, barrier in ((np.nan, 0), (0, np.inf)):
+            with self.assertRaises(ValueError):
+                models.mean_hitting_time(fit, current, barrier)
+        extreme = models.passage_statistics([np.inf], 3, [3], fit=fit, current=0., barrier=1e6)
+        self.assertIsNone(extreme["mean"])
+        self.assertTrue(extreme["error"])
+        self.assertEqual(extreme["restricted"], 3)
+        np.testing.assert_array_equal(extreme["probabilities"], 0.)
 
     def test_fractional_steps_and_slow_reversion(self):
         near_unit = models.fit_ou([0., 1., 2., 3. - 2e-10])
@@ -2693,7 +2785,8 @@ class ModelChecks(unittest.TestCase):
         np.testing.assert_allclose(r["probabilities"], [0, .4, .6, .6, np.nan])
         np.testing.assert_array_equal(r["quantiles"], [2, np.inf])
         self.assertEqual(r["fraction"], .6)
-        self.assertEqual(r["mean"], 2)
+        self.assertIsNone(r["mean"])
+        self.assertEqual(r["restricted"], 2)
         self.assertIsNone(r["sd"])
         self.assertIsNone(r["mode"])
         self.assertIsNone(r["density"])
@@ -2717,12 +2810,18 @@ class ModelChecks(unittest.TestCase):
 
     def test_passage_density_and_empirical_cdf(self):
         times = np.r_[np.linspace(.1, 4, 80), np.full(20, np.inf)]
-        r = models.passage_statistics(times, 5, [1, 3, 5])
+        fit = dict(k=1., sigma=1., mu=0.)
+        r = models.passage_statistics(times, 5, [1, 3, 5], fit=fit, current=1., barrier=.5)
         x, y = r["density"]
         self.assertTrue(np.all((x >= 0) & (x <= 5) & (y >= 0)))
         self.assertAlmostEqual(np.sum(np.diff(x) * (y[1:] + y[:-1]) / 2), .8)
         chart = diag.passage_chart({"Target": r}, 5, "months")
         self.assertEqual([s["type"] for s in chart["series"]], ["bar", "line"])
+        self.assertEqual(chart["series"][1]["markLine"]["data"], [dict(xAxis=r["mean"])])
+        for mean in (None, np.inf, 1000.):
+            far = diag.passage_chart({"Target": dict(r, mean=mean)}, 5, "months")
+            self.assertNotIn("markLine", far["series"][1])
+            self.assertEqual(far["xAxis"]["max"], 5)
         bars = chart["dataset"][0]["source"]
         self.assertAlmostEqual(bars.density.sum() * 5 / len(bars), .8)
         cdf = diag.passage_chart({"Target": r}, 5, "months", cumulative=True)
@@ -2732,6 +2831,22 @@ class ModelChecks(unittest.TestCase):
         self.assertTrue(points.probability.between(0, 100).all())
         self.assertEqual(points.probability.iloc[-1], 100 * r["fraction"])
         self.assertEqual(r["probabilities"][-1], r["fraction"])
+        eq = models.passage_statistics(times, 5, [5], fit=fit, current=1., barrier=0.)
+        levels = {"Long-run mean": eq, "Target": r, "Stop": r, "Zero residual": r}
+        lines = diag.passage_chart(levels, 5, "months")["series"]
+        self.assertEqual([s["name"] for s in lines], list(levels))
+        self.assertTrue(all(s["type"] == "line" for s in lines))
+        self.assertEqual(lines[1]["lineStyle"], chart["series"][1]["lineStyle"])
+        cdf = diag.passage_chart(levels, 5, "months", True)
+        self.assertEqual([s["step"] for s in cdf["series"]], [False, "end", "end", "end"])
+        np.testing.assert_allclose(cdf["dataset"][0]["source"].probability, 100 * eq["cdf"][1])
+        sparse = models.passage_statistics([1., np.inf], 5, [])
+        self.assertEqual(diag.passage_chart({"Stop": sparse}, 5, "months")["series"][0]["type"], "bar")
+        empty = models.passage_statistics([np.inf], 5, [], fit=fit, current=1., barrier=0.)
+        self.assertIsNone(diag.passage_chart({"Long-run mean": empty}, 5, "months"))
+        entry = models.passage_statistics([0., 0.], 5, [])
+        point = diag.passage_chart({"Target / Stop": entry}, 5, "months")["dataset"][0]["source"]
+        np.testing.assert_array_equal(point, [[0., 100.]])
 
     def test_reject_invalid_ou(self):
         for levels, reason in [
@@ -4121,6 +4236,14 @@ class WorkflowChecks(unittest.TestCase):
         self.assertTrue(blocked(app, "distributions"))
 
     def test_passage_workflow(self):
+        def order(ran):
+            keys = ["passage_grid", "passage_levels", "passage_target", "passage_stop", "passage_settings",
+                    "passage_steps", "passage_count", "passage_seed", "passage_questions", "passage_from",
+                    "passage_to", "passage_direction", "passage_probability", "run_passage"]
+            if ran:
+                keys.extend(["passage_level", "passage_view", "passage_plot", "passage_details"])
+            self.assertEqual([w.key for w in app.main if w.key in keys], keys)
+
         app = self.spread("Monthly")
         self.assertTrue(blocked(app, "passage"))
         click(app, "estimation")
@@ -4130,6 +4253,9 @@ class WorkflowChecks(unittest.TestCase):
               patch.object(models, "fit_ou") as refit):
             click(app, "passage")
             self.assertEqual(app.button(key="passage").label, "First Passage Times")
+            order(False)
+            self.assertEqual(app.metric[2].value, "—")
+            self.assertFalse(app.segmented_control(key="passage_grid").value)
             for key, value in (("passage_target", None), ("passage_stop", None), ("passage_steps", 12),
                                ("passage_count", 10_000), ("passage_seed", 42)):
                 self.assertEqual(app.number_input(key=key).value, value)
@@ -4147,15 +4273,38 @@ class WorkflowChecks(unittest.TestCase):
             self.assertEqual(len(probabilities), 8)
             paths = app.session_state["passage_result"]
             stats = paths["bridge"][fit["mu"]]
-            self.assertAlmostEqual(summary["Hit by horizon"].iloc[0], stats["fraction"])
+            order(True)
+            self.assertEqual(summary.columns.tolist(),
+                             ["Level", "Value (bp)", "Mean hitting time", "Median", "90th percentile"])
+            self.assertEqual(summary["Mean hitting time"].iloc[0], stats["mean"])
+            self.assertAlmostEqual(float(app.metric[2].value), stats["mean"], places=5)
             self.assertAlmostEqual(float(summary.Median.iloc[0]), stats["quantiles"][0], places=4)
-            app.toggle(key="passage_grid").set_value(True).run()
+            self.assertEqual(pca.carry_horizons(paths, False)[1], stats["mean"])
+            mark = app.echarts_chart(key="passage_plot").spec["series"][-1]["markLine"]
+            self.assertAlmostEqual(mark["data"][0]["xAxis"], stats["mean"])
+            app.number_input(key="passage_from").set_value(.5)
+            app.number_input(key="passage_to").set_value(2.).run()
+            lo, hi = models.equilibrium_cdf(fit, 1., [.5, 2.])
+            self.assertTrue(any(f"Long-run mean {hi-lo:.2%}" in w.value for w in app.caption))
+            app.segmented_control(key="passage_direction").set_value("Upper").run()
+            for grid in (False, True):
+                if grid:
+                    app.session_state["bond_date"] = date(2026, 1, 1)
+                    app.session_state["bond_cash_scope"] = "old"
+                    app.segmented_control(key="passage_grid").set_value(True).run()
+                    self.assertNotIn("bond_date", app.session_state)
+                    self.assertNotIn("bond_cash_scope", app.session_state)
+                    self.assertIsInstance(app.number_input(key="passage_from").value, int)
+                level, rate = models.inverse_stop(paths if grid else paths["bridge_extrema"], 1., .1, True)
+                self.assertTrue(any(f"Upper level {level:.7g} bp" in w.value and f"{rate:.2%}" in w.value
+                                    for w in app.text))
+                order(True)
             self.assertEqual(app.segmented_control(key="passage_view").value, "Probability mass")
-            self.assertEqual(app.echarts_chart(key="passage_plot").spec["series"][0]["type"], "scatter")
+            self.assertEqual(app.echarts_chart(key="passage_plot").spec["series"][0]["type"], "bar")
             grid = paths["grid"][fit["mu"]]
-            self.assertAlmostEqual(app.dataframe[0].value["Hit by horizon"].iloc[0], grid["fraction"])
+            self.assertEqual(app.dataframe[1].value.iloc[-1, 1], grid["fraction"])
             self.assertIs(app.session_state["passage_result"], paths)
-            app.toggle(key="passage_grid").set_value(False).run()
+            app.segmented_control(key="passage_grid").set_value(False).run()
             app.segmented_control(key="passage_view").set_value("Cumulative probability").run()
             self.assertEqual(app.echarts_chart(key="passage_plot").spec["yAxis"]["max"], 100)
             click(app, "distributions")
@@ -4173,18 +4322,20 @@ class WorkflowChecks(unittest.TestCase):
                 app.number_input(key=key).set_value(value).run()
                 self.assertFalse(app.echarts_chart or app.dataframe)
                 click(app, "run_passage")
+            order(True)
             self.assertEqual(len(app.echarts_chart(key="passage_plot").spec["series"]), 1)
             app.selectbox(key="passage_level").select("All levels").run()
             self.assertEqual(len(app.echarts_chart(key="passage_plot").spec["series"]), 2)
             summary, probabilities = [table.value for table in app.dataframe[:2]]
             self.assertIn("Mean hitting time", summary.columns)
-            self.assertEqual(summary["Restricted mean"].iloc[-1], 6.)
+            self.assertEqual(app.dataframe[2].value["Restricted mean"].iloc[-1], 6.)
+            self.assertEqual(summary.Level.iloc[0], "Long-run mean / Target")
             self.assertTrue(pd.isna(summary["Mean hitting time"].iloc[-1]))
             self.assertEqual(summary.Median.iloc[-1], "> 6 months")
             self.assertEqual(probabilities.Horizon.tolist(), ["1W", "2W", "1M", "2M", "3M", "6M"])
             self.assertTrue(probabilities.iloc[:, -1].eq(0).all())
             self.assertEqual(summary["90th percentile"].iloc[-1], "> 6 months")
-            self.assertEqual(summary.Censored.iloc[-1], 1.)
+            self.assertEqual(app.dataframe[2].value.Censored.iloc[-1], 1.)
             self.assertNotIn("execution_result", app.session_state)
             app.number_input(key="passage_steps").set_value(24).run()
             click(app, "run_passage")
@@ -4220,7 +4371,8 @@ class WorkflowChecks(unittest.TestCase):
             np.testing.assert_array_equal(paths[mode][1.]["times"], 0.)
         summary = app.dataframe[0].value.iloc[0]
         self.assertEqual(summary["Mean hitting time"], 0.)
-        self.assertEqual(summary["Hit by horizon"], 1.)
+        self.assertEqual(app.dataframe[1].value.iloc[0, 1], 1.)
+        self.assertTrue(any("Long-run mean 0.00%" in w.value for w in app.caption))
         self.assertTrue(any("time zero" in c.value for c in app.caption))
         self.assertFalse(any("Target first" in table.value for table in app.dataframe))
         app.segmented_control(key="passage_direction").set_value("Upper").run()
@@ -4384,6 +4536,25 @@ class WorkflowChecks(unittest.TestCase):
 
 
 class PassageChecks(unittest.TestCase):
+    def test_inverse_levels_use_matching_full_horizon_extrema(self):
+        fit = dict(mu=0., k=.1, v=.4)
+        extrema = {}
+        entry = models.first_passage_times(fit, 0., [0.], 6, 252, 1000, extrema=extrema)
+        np.testing.assert_array_equal(entry[0], 0.)
+        for continuous in (False, True):
+            paths = extrema if continuous else models.monitored_passages([0.], fit, [0.], 6, 1000)
+            levels = dict(models.inverse_stop(paths, 0., .25, upper) for upper in (False, True))
+            if continuous:
+                again = {}
+                hits = models.first_passage_times(fit, 0., levels, 6, 252, 1000, extrema=again)
+                for side in extrema:
+                    np.testing.assert_array_equal(again[side], extrema[side])
+            else:
+                hits = models.monitored_passages([0.], fit, levels, 6, 1000)["times"]
+            for level, rate in levels.items():
+                self.assertEqual(rate, np.isfinite(hits[level]).mean())
+                self.assertEqual(rate, .25)
+
     def test_observation_hits_and_extrema(self):
         # Entry is 10. Include an overshoot, both exit orders, a final-date hit and no exit.
         paths = np.array([[10., 14., 6., 10.], [10., 7., 8., 13.],
@@ -4403,12 +4574,18 @@ class PassageChecks(unittest.TestCase):
         hits = [1., 1., 3., np.inf]
         r = models.passage_statistics(hits, 3, [0, 1, 2, 3, 4], discrete=True)
         self.assertEqual((r["mode"], r["sd"], r["density"]), (None, None, None))
-        self.assertEqual(r["mean"], 2.)
+        self.assertIsNone(r["mean"])
+        self.assertEqual(r["restricted"], 2.)
         self.assertAlmostEqual(r["se"], np.std([1., 1., 3., 3.], ddof=1) / 2)
         np.testing.assert_allclose(r["probabilities"], [0., .5, .5, .75, np.nan])
         chart = diag.passage_chart({"Target": r}, 3, "weeks")
-        self.assertEqual(chart["series"][0]["type"], "scatter")
+        self.assertEqual(chart["series"][0]["type"], "bar")
         self.assertEqual(chart["dataset"][0]["source"].probability.sum(), 75.)
+        levels = dict.fromkeys(["Long-run mean", "Target", "Stop", "Zero residual"], r)
+        points = diag.passage_chart(levels, 3, "weeks")["series"]
+        self.assertTrue(all(s["type"] == "scatter" for s in points))
+        self.assertEqual(len({s["symbol"] for s in points}), 4)
+        self.assertEqual(points[1]["itemStyle"], chart["series"][0]["itemStyle"])
         cdf = diag.passage_chart({"Target": r}, 3, "weeks", True)
         self.assertTrue(cdf["dataset"][0]["source"].probability.is_monotonic_increasing)
         self.assertEqual(cdf["series"][0]["step"], "end")

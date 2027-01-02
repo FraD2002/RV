@@ -1,10 +1,11 @@
 """Exact Ornstein–Uhlenbeck estimates, forecasts and simulation in observation time."""
 
 import math
+from functools import lru_cache
 
 import numpy as np
-from scipy.integrate import trapezoid
-from scipy.special import ndtr
+from scipy.integrate import quad, trapezoid
+from scipy.special import erfc, erfcinv, erfcx, ndtr
 from scipy.stats import gaussian_kde
 
 
@@ -200,13 +201,65 @@ def precision(series, fit, simulations=10_000, seed=42, *, progress=None):
     return dict(refits=refits, attempted=simulations, seed=seed, summary=summary, parameters=PARAMETERS)
 
 
+def _passage_scale(fit, current):
+    k = fit["k"]
+    if not np.isfinite([current, fit["mu"], k]).all() or k <= 0:
+        raise ValueError("Provide finite OU levels and a positive, finite speed.")
+    sigma = fit.get("sigma")
+    if sigma is None and fit.get("v", 0) > 0:
+        sigma = math.sqrt(fit["v"]) * math.sqrt(2 * k / -math.expm1(-2 * k))
+    if sigma is None or not math.isfinite(sigma) or sigma <= 0:
+        raise ValueError("The OU diffusion must be finite and positive.")
+    return math.sqrt(k) / sigma
+
+
+@lru_cache(maxsize=128)
+def _passage_integral(k, lower, upper):
+    if not -math.inf < lower < upper < math.inf:
+        return None
+    # With full_output, quad returns a message instead of emitting a convergence warning.
+    area, _, _, *failure = quad(erfcx, lower, upper, full_output=True)
+    mean = math.sqrt(math.pi) * area / k
+    return mean if not failure and 0 < mean < math.inf else None
+
+
+def mean_hitting_time(fit, current, barrier):
+    """Unrestricted continuous OU mean to a single fixed level, in observation units."""
+    scale = _passage_scale(fit, current)
+    if not math.isfinite(barrier):
+        raise ValueError("The barrier must be finite.")
+    if current == barrier:
+        return 0.
+    mu = float(fit["mu"])
+    if current < barrier:
+        scale = -scale
+    mean = _passage_integral(float(fit["k"]), (float(barrier) - mu) * scale, (float(current) - mu) * scale)
+    if mean is None:
+        raise ArithmeticError("The continuous OU mean could not be evaluated reliably.")
+    return mean
+
+
+def equilibrium_cdf(fit, current, t):
+    """Probability of a first continuous hit of the OU mean by time t."""
+    d = _passage_scale(fit, current) * abs(current - fit["mu"])
+    t = np.asarray(t, dtype=float)
+    if not np.isfinite(t).all() or np.any(t < 0):
+        raise ValueError("Elapsed time must be finite and nonnegative.")
+    if current == fit["mu"]:
+        return np.ones_like(t)
+    # Scale both numerator and denominator by exp(-kt) to avoid large positive exponents.
+    with np.errstate(divide="ignore", over="ignore"):
+        h = fit["k"] * t
+        return erfc(d * np.exp(-h) / np.sqrt(-np.expm1(-2 * h)))
+
+
 def passage_step(fit, periods):
     """Maximum interval for monitoring crossings, in observation steps."""
     return min(periods / 1008, .05 / fit["k"])
 
 
 def first_passage_times(fit, current, barriers, horizon, periods, simulations=10_000, seed=42,
-                        *, reports=(), max_step=None):
+                        *, reports=(), max_step=None, extrema=None):
     """Simulate marginal first hits in observation intervals. Infinite times are right-censored."""
     mu, k, v = fit["mu"], fit["k"], fit["v"]
     levels = dict.fromkeys(barriers)
@@ -217,13 +270,14 @@ def first_passage_times(fit, current, barriers, horizon, periods, simulations=10
 
     times = {b: np.full(simulations, 0. if b == current else np.inf) for b in levels}
     sides = [[b for b in levels if b < current], [b for b in levels if b > current]]
-    sides = [group for group in sides if group]
-    if not sides:
+    if extrema is None and not any(sides):
         return times
 
     rng = np.random.default_rng(seed)
     active = np.arange(simulations)
     y = np.full(simulations, current, dtype=float)
+    if extrema is not None:
+        extrema.update(minimum=y.copy(), maximum=y.copy())
     limit = passage_step(fit, periods)
     if max_step is not None:
         if not np.isfinite(max_step) or max_step <= 0:
@@ -243,20 +297,32 @@ def first_passage_times(fit, current, barriers, horizon, periods, simulations=10
             following = y + pull * (mu - y) + sd * rng.standard_normal(y.size)
             if not np.isfinite(following).all():
                 raise ValueError("A simulated OU level is nonfinite.")
-            waiting = np.zeros(y.size, dtype=bool)
-            for group in sides:
-                # Log form of the bridge test. Share a uniform across nested barriers.
+            middle, half = y / 2 + following / 2, y / 2 - following / 2
+            if extrema is None:
+                waiting = np.zeros(y.size, dtype=bool)
+            for upper, group in enumerate(sides):
+                if not group and extrema is None:
+                    continue
+                # Solve (y-a)(z-a) = threshold once per side, sharing the draw across nested barriers.
                 threshold = -scale * np.log1p(-rng.random(y.size))
+                radius = np.hypot(half, np.sqrt(threshold))
+                edge = middle + radius if upper else middle - radius
+                if extrema is not None:
+                    best = extrema["maximum" if upper else "minimum"]
+                    update = np.maximum if upper else np.minimum
+                    update(best, edge, out=best)
                 for b in group:
                     pending = np.isinf(times[b][active])
-                    # An endpoint crossing gives a nonpositive product and always counts.
-                    with np.errstate(over="ignore"):
-                        crossed = (y - b) * (following - b) <= threshold
+                    crossed = edge >= b if upper else edge <= b
                     times[b][active[pending & crossed]] = t
-                    waiting |= pending & ~crossed
-            active, y = active[waiting], following[waiting]
-            if not active.size:
-                return times
+                    if extrema is None:
+                        waiting |= pending & ~crossed
+            if extrema is not None:
+                y = following
+            else:
+                active, y = active[waiting], following[waiting]
+                if not active.size:
+                    return times
         start = end
     return times
 
@@ -282,7 +348,7 @@ def monitored_passages(series, fit, barriers, steps, simulations=10_000, seed=42
 
 
 def inverse_stop(paths, entry, probability, upper):
-    """Propose an adverse stop from extrema and count ties in the achieved rate."""
+    """Return a fixed level from path extrema and count ties in the achieved rate."""
     if not 0 < probability < 1:
         raise ValueError("The desired probability must be strictly between zero and one.")
     extrema = paths["maximum" if upper else "minimum"]
@@ -320,8 +386,8 @@ def _passage_density(hits, horizon, fraction):
     return (grid, density), mode
 
 
-def passage_statistics(times, horizon, reports, *, discrete=False):
-    """Use all paths for the empirical CDF, inverse CDF and mean capped at the horizon."""
+def passage_statistics(times, horizon, reports, *, discrete=False, fit=None, current=None, barrier=None):
+    """Keep simulated diagnostics separate from unrestricted continuous OU results."""
     times = np.asarray(times, dtype=float)
     if times.ndim != 1 or not times.size or np.isnan(times).any() or np.any(times < 0):
         raise ValueError("Invalid first passage times.")
@@ -330,12 +396,34 @@ def passage_statistics(times, horizon, reports, *, discrete=False):
     times = np.where(times > horizon, np.inf, times)
     hits = np.sort(times[np.isfinite(times)])
     fraction = len(hits) / len(times)
-    grid = np.unique(np.r_[0., hits, horizon])
-    cdf = np.searchsorted(hits, grid, side="right") / len(times)
     reports = np.asarray(reports, dtype=float)
-    probabilities = np.searchsorted(hits, reports, side="right") / len(times)
-    probabilities[reports > horizon] = np.nan
-    quantiles = np.quantile(times, [.50, .90], method="inverted_cdf")
+    empirical = np.searchsorted(hits, reports, side="right") / len(times)
+    empirical[reports > horizon] = np.nan
+    capped = np.minimum(times, horizon)
+    restricted = capped.mean()
+    mean = restricted if fraction == 1 else None
+    error = None
+    continuous = not discrete and fit is not None
+    if continuous:
+        try:
+            mean = mean_hitting_time(fit, current, barrier)
+        except ArithmeticError as exc:
+            mean, error = None, str(exc)
+    analytic = continuous and barrier == fit["mu"]
+    if analytic:
+        grid = np.unique(np.r_[np.linspace(0, horizon, 513), reports[reports <= horizon]])
+        cdf = equilibrium_cdf(fit, current, grid)
+        probabilities = np.where(reports <= horizon, equilibrium_cdf(fit, current, reports), np.nan)
+        d = _passage_scale(fit, current) * abs(current - fit["mu"])
+        z = erfcinv([.5, .9])
+        # Evaluate log(1 + (d/z)^2) without squaring a potentially huge ratio.
+        quantiles = (np.log1p((d/z)**2) if d <= 1 else
+                     2 * (math.log(d) - np.log(z)) + np.log1p((z/d)**2)) / (2 * fit["k"])
+    else:
+        grid = np.unique(np.r_[0., hits, horizon])
+        cdf = np.searchsorted(hits, grid, side="right") / len(times)
+        probabilities = empirical
+        quantiles = np.quantile(times, [.50, .90], method="inverted_cdf")
     mass = density = mode = None
     if discrete:
         dates, counts = np.unique(hits, return_counts=True)
@@ -344,12 +432,12 @@ def passage_statistics(times, horizon, reports, *, discrete=False):
             mode = dates[counts.argmax()]
     else:
         density, mode = _passage_density(hits, horizon, fraction)
-    capped = np.minimum(times, horizon)
     sd = capped.std(ddof=1) if len(times) > 1 else None
     se = sd / np.sqrt(len(times)) if sd is not None else None
     if fraction < 1:
         mode = sd = None
     elif hits[-1] == 0:
         mode = 0.
-    return dict(times=times, cdf=(grid, cdf), probabilities=probabilities, fraction=fraction,
-                mean=capped.mean(), se=se, sd=sd, quantiles=quantiles, density=density, mass=mass, mode=mode)
+    return dict(times=times, cdf=(grid, cdf), analytic=analytic, probabilities=probabilities,
+                empirical=empirical, fraction=fraction, mean=mean, restricted=restricted, error=error,
+                se=se, sd=sd, quantiles=quantiles, density=density, mass=mass, mode=mode)

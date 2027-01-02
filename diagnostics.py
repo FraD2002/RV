@@ -634,63 +634,68 @@ def densities(curves, current, unit):
 
 def passage_chart(results, horizon, unit, cumulative=False):
     """Plot marginal hitting times, keeping censored paths in the histogram denominator."""
-    axis = dict(type="value", name=f"First passage time ({unit})", nameLocation="middle", nameGap=34,
-                min=0, max=horizon, axisLabel=dict(hideOverlap=True))
+    styles = {
+        "Long-run mean": (PALETTE[0], "solid", "circle"),
+        "Target": (PALETTE[2], "dashed", "diamond"),
+        "Stop": (PALETTE[4], "dotted", "triangle"),
+        "Zero residual": (PALETTE[3], [9, 4, 2, 4], "rect"),
+    }
+    single = len(results) == 1
+    entry = single and next(iter(results.values()))["cdf"][1][0] == 1
     discrete = any(result["mass"] is not None for result in results.values())
+    density = not (cumulative or discrete or entry)
+    axis = dict(type="value", name=f"Elapsed time ({unit})", nameLocation="middle", nameGap=34,
+                min=0, max=horizon, axisPointer=dict(label=dict(formatter="%.4g")))
     if discrete:
         axis["minInterval"] = 1
-    label = "Probability mass (%)" if discrete else "Probability density"
+    label = "Probability density" if density else "Probability mass (%)"
     figure = _axes(axis, "Cumulative probability (%)" if cumulative else label)
-    figure["grid"]["top"] = 48
+    figure["grid"]["top"] = 56
     figure["yAxis"]["min"] = 0
-    datasets, series = [], []
-    if cumulative:
+    if cumulative or entry:
         figure["yAxis"]["max"] = 100
-    elif not discrete:
-        # A jump at entry is a point mass. Only positive first passage times belong in a histogram.
-        observed = [(name, r) for name, r in results.items() if r["cdf"][1][-1] > r["cdf"][1][0]]
-        if len(observed) == 1:
-            name, result = observed[0]
+    datasets, series = [], []
+    for name, result in results.items():
+        color, style, marker = styles[name.split(" / ")[0]]
+        if density and single:
             times = result["times"]
             hits = times[np.isfinite(times) & (times > 0)]
-            # With no censoring, use the observed range so a long horizon does not hide early hits.
-            end = min(horizon, ceil(hits.max())) if result["fraction"] == 1 else horizon
-            figure["xAxis"]["max"] = end
-            counts, edges = np.histogram(hits, bins=ceil(2 * np.cbrt(len(hits))), range=(0, end))
-            density = counts / (len(times) * np.diff(edges))
-            samples = pd.DataFrame(dict(time=(edges[:-1] + edges[1:]) / 2, density=density))
-            datasets.append(dict(source=samples))
+            if not len(hits):
+                continue
+            counts, edges = np.histogram(hits, bins=ceil(2 * np.cbrt(len(hits))), range=(0, horizon))
+            samples = dict(time=(edges[:-1] + edges[1:]) / 2, density=counts / (len(times) * np.diff(edges)))
+            datasets.append(dict(source=pd.DataFrame(samples)))
             label = "Histogram" if result["density"] is not None else f"{name} histogram"
-            series.append(dict(type="bar", name=label, datasetIndex=0, barWidth="100%", itemStyle=dict(color="#bcc6c6")))
-
-    styles = [(INK, "solid", "circle"), (ACCENT, "dashed", "diamond"), ("#7b8387", "dotted", "triangle")]
-    for (name, result), (color, style, marker) in zip(results.items(), styles):
-        if discrete and not cumulative:
-            dates, mass = result["mass"]
-            if len(dates):
-                samples = pd.DataFrame(dict(time=dates, probability=100 * mass))
-                series.append(dict(type="scatter", name=name, datasetIndex=len(datasets), symbol=marker,
-                                   symbolSize=8, clip=False, itemStyle=dict(color=color)))
-                datasets.append(dict(source=samples))
-            continue
-        curve = result["cdf" if cumulative else "density"]
-        if curve is None:
-            continue
-        x, y = curve
-        samples = pd.DataFrame(dict(time=x, probability=100 * y) if cumulative else dict(time=x, density=y))
-        series.append(dict(type="line", name=name, datasetIndex=len(datasets), step="end" if cumulative else False,
-                           showSymbol=False, symbol="none", itemStyle=dict(color=color),
-                           lineStyle=dict(width=1.7, type=style)))
-        datasets.append(dict(source=samples))
+            series.append(dict(type="bar", name=label, datasetIndex=0, barWidth="100%",
+                               itemStyle=dict(color=color, opacity=.22)))
+        if not (cumulative or density):
+            x, y = result["mass"] if discrete else ([0], np.array([1.]))
+            if not len(x):
+                continue
+            layer = (dict(type="bar", barMaxWidth=22) if single else
+                     dict(type="scatter", symbol=marker, symbolSize=8, clip=False))
+        else:
+            curve = result["cdf" if cumulative else "density"]
+            if curve is None:
+                continue
+            x, y = curve
+            step = "end" if cumulative and not result.get("analytic") else False
+            layer = dict(type="line", step=step, showSymbol=False, symbol="none",
+                         lineStyle=dict(width=2, color=color, type=style))
+        series.append(dict(**layer, name=name, datasetIndex=len(datasets), itemStyle=dict(color=color)))
+        samples = dict(time=x, density=y) if density else dict(time=x, probability=100 * y)
+        datasets.append(dict(source=pd.DataFrame(samples)))
     if not series:
         return None
-    if len(results) == 1 and not cumulative:
-        result = next(iter(results.values()))
-        if result.get("fraction") == 1 and result.get("mean", 0) > 0:
-            mean = result["mean"]
+    if single and density:
+        mean = next(iter(results.values()))["mean"]
+        if mean is not None and np.isfinite(mean) and 0 < mean <= horizon:
             series[-1]["markLine"] = dict(symbol="none", precision=-1, data=[dict(xAxis=mean)],
-                lineStyle=dict(color=ACCENT, type="solid", width=1.5),
-                label=dict(formatter=f"Mean {mean:.3g} {unit}", position="end"))
-    figure["tooltip"] = dict(trigger="axis", confine=True)
+                lineStyle=dict(color=INK, type="solid", width=1.5),
+                label=dict(formatter=f"Mean {mean:.4g} {unit}", position="end",
+                           align="left" if mean < horizon / 2 else "right"))
+    for layer in series:
+        layer["encode"] = dict(x=0, y=1, tooltip=1)
+    figure["tooltip"] = dict(trigger="axis", confine=True, valueFormatter="%.4g" if density else "%.2f%%")
     figure.update(dataset=datasets, series=series, legend=dict(type="scroll", top=0, pageButtonPosition="start"))
     return figure
